@@ -30,6 +30,7 @@ function cannedReport(overrides: Partial<ReviewReport> = {}): ReviewReport {
     snapshot: { files: 2, bytes: 100, skipped: [] },
     compatibilityRisks: [],
     review: {
+      routing: { deep: false, changedLines: 2, secondPass: null },
       passes: [],
       tests: [],
       candidates: [],
@@ -66,6 +67,7 @@ async function harness(
     report?: ReviewReport;
     hasObject?: (sha: string) => boolean;
     commentError?: Error;
+    permission?: string;
   } = {},
 ): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), "ntreview-gh-"));
@@ -79,6 +81,12 @@ async function harness(
     draft: false,
   };
   const octokit = {
+    repos: {
+      getCollaboratorPermissionLevel: async (target: unknown) => {
+        expect(target).toEqual({ owner: "octo", repo: "demo", username: "alex" });
+        return { data: { permission: overrides.permission ?? "none" } };
+      },
+    },
     pulls: {
       get: async () => ({ data: prData }),
       createReview: async (params: Record<string, unknown>) => {
@@ -299,4 +307,48 @@ test("publication keeps an audit report without posting compatibility risks or r
   expect(comments[0]?.comments).toHaveLength(1);
   expect(JSON.stringify(comments)).not.toContain("advisory only");
   expect(JSON.stringify(comments)).not.toContain("rejected locally");
+});
+
+const command = { owner: "octo", repo: "demo", number: 42, requester: "alex" };
+test("deep review requires repository write access before spending any quota", async () => {
+  for (const permission of ["none", "read", "write", "admin"]) {
+    const { deps, reviewCalls, comments } = await harness({ permission });
+    const result = await reviewPullRequest(deps, command);
+    const allowed = permission === "write" || permission === "admin";
+    expect(result.status).toBe(allowed ? "dry-run" : "skipped");
+    expect(reviewCalls).toHaveLength(allowed ? 1 : 0);
+    if (allowed) expect(reviewCalls[0]).toMatchObject({ deep: true, head: HEAD, base: BASE });
+    expect(comments).toHaveLength(0);
+  }
+});
+
+test("one deep upgrade per revision, without repeating inline comments", async () => {
+  const report = cannedReport();
+  const { deps, reviewCalls, comments } = await harness({
+    permission: "write",
+    publish: true,
+    report,
+  });
+  expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+  report.findings.push({ ...report.findings[0]!, line: 8 });
+  const result = await reviewPullRequest(deps, command);
+  expect(result.comments).toEqual(["src/limits.ts:8"]);
+  expect((await reviewPullRequest(deps, command)).status).toBe("skipped");
+  expect((await reviewPullRequest(deps, REF)).status).toBe("skipped");
+  expect(reviewCalls.map((r) => r.deep)).toEqual([false, true]);
+  expect(comments).toHaveLength(2);
+  expect(comments[1]!.comments).toHaveLength(1);
+});
+
+test("automatic two-pass reviews already cover the deep request", async () => {
+  const report = cannedReport();
+  report.review.passes = ["mistral", "deepseek"].map((model) => ({
+    model,
+    inspections: 1,
+    submissions: 0,
+  }));
+  const { deps, reviewCalls } = await harness({ permission: "write", report });
+  expect((await reviewPullRequest(deps, REF)).status).toBe("dry-run");
+  expect((await reviewPullRequest(deps, command)).status).toBe("skipped");
+  expect(reviewCalls).toHaveLength(1);
 });

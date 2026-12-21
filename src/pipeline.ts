@@ -1,5 +1,4 @@
-// Only a clean empty review triggers a second reviewer. Verify candidates
-// individually and retain the decisions even when a later session fails.
+// Verify candidates individually and retain decisions even when a later session fails.
 // Publishable findings and compatibility risks require the whole batch to succeed.
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,13 +15,14 @@ import {
   type ReviewProvider,
   type SessionMode,
 } from "./provider.ts";
-import type { TraceEntry } from "./snapshot.ts";
+import { isTestFile, type TraceEntry } from "./snapshot.ts";
 
 export interface RunReviewOptions {
   repo: string;
   base: string;
   head: string;
   goal?: string;
+  deep?: boolean;
   model?: string;
   verifyModel?: string;
   reviewTimeoutMs?: number;
@@ -50,6 +50,7 @@ export interface ReviewReport {
   diff: { files: string[]; addedLines: number; truncated: boolean; chars: number };
   snapshot: { files: number; bytes: number; skipped: { path: string; reason: string }[] };
   review: {
+    routing: { deep: boolean; changedLines: number; secondPass: "manual" | "complex" | null };
     tests: { file: string; line: number; name: string }[];
     passes: { model: string; inspections: number; submissions: number }[];
     candidates: Finding[];
@@ -80,6 +81,24 @@ function fail(report: ReviewReport, error: string): ReviewReport {
   return report;
 }
 
+const COMPLEX_CHANGE_LINES = 300;
+
+// Count churn outside common test, documentation and dependency lock files.
+function reviewSize(changes: Map<string, number>): number {
+  let lines = 0;
+  for (const [file, count] of changes) {
+    if (
+      isTestFile(file) ||
+      /(^|\/)docs?\/|\.(mdx?|rst|lock)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|bun\.lockb)$/i.test(
+        file,
+      )
+    )
+      continue;
+    lines += count;
+  }
+  return lines;
+}
+
 export async function runReview(options: RunReviewOptions): Promise<ReviewReport> {
   const model = options.model ?? DEFAULT_REVIEW_MODEL;
   const verifyModel = options.verifyModel ?? DEFAULT_VERIFY_MODEL;
@@ -95,6 +114,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     diff: { files: [], addedLines: 0, truncated: false, chars: 0 },
     snapshot: { files: 0, bytes: 0, skipped: [] },
     review: {
+      routing: { deep: options.deep ?? false, changedLines: 0, secondPass: null },
       tests: [],
       passes: [],
       candidates: [],
@@ -128,7 +148,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       chars: diff.text.length,
     };
     if (diff.truncated) return fail(report, "Diff exceeds the review size limit");
-    if (parsed.files.length === 0) return report; // empty diff: nothing to review
+    const routing = report.review.routing;
+    routing.changedLines = reviewSize(parsed.changes);
+    if (parsed.files.length === 0) return report; // empty diff or only deleted files
 
     const snapshot = await readSnapshot(options.repo, headSha, { prioritize: parsed.files });
     report.snapshot = {
@@ -156,10 +178,17 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       head: headSha,
       maxFindings,
     });
-    // A successful explicit empty result is the only trigger. Never retry
-    // invalid submissions or provider errors as if the first review were clean.
+    const seen = new Set<string>();
     const models = model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
     for (const [index, reviewer] of models.entries()) {
+      if (index === 1) {
+        if (
+          !routing.deep &&
+          (routing.changedLines < COMPLEX_CHANGE_LINES || report.review.candidates.length)
+        )
+          break;
+        routing.secondPass = routing.deep ? "manual" : "complex";
+      }
       const workDir = join(work, index === 0 ? "review" : "review-second");
       await mkdir(workDir);
       await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
@@ -183,7 +212,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       report.review.inspections.push(...session.trace);
       if (!session.submissions.length) continue;
       const candidates = report.review.candidates;
-      const seen = new Set<string>();
+      let valid = false;
       for (const raw of session.submissions) {
         const parsedFinding = parseFinding(raw);
         if (!parsedFinding.ok) {
@@ -197,13 +226,13 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           });
           continue;
         }
+        valid = true;
         const key = `${finding.file}:${finding.line}`;
         if (seen.has(key)) continue;
         seen.add(key);
         candidates.push(finding);
       }
-      if (!candidates.length) return fail(report, "No valid finding submitted");
-      break;
+      if (!valid) return fail(report, "No valid finding submitted");
     }
     const candidates = report.review.candidates;
     const capped = candidates.slice(0, maxFindings);

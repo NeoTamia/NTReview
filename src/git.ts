@@ -79,6 +79,7 @@ export interface ParsedDiff {
   /** New-side paths of the changed files, in diff order. */
   files: string[];
   addedLines: number;
+  changes: Map<string, number>;
 }
 
 /** Unquote a C-style quoted Git path ("b/pa\\303\\261th"). */
@@ -117,10 +118,13 @@ export function parseDiff(diff: string): ParsedDiff {
   let newLine = 0;
   let inHunk = false;
   let addedLines = 0;
+  const changes = new Map<string, number>();
+  let oldFile = "";
   for (const row of diff.split("\n")) {
     if (row.startsWith("diff --git ")) {
       inHunk = false;
       file = "";
+      oldFile = "";
       continue;
     }
     const hunk = row.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
@@ -129,13 +133,21 @@ export function parseDiff(diff: string): ParsedDiff {
       inHunk = true;
       continue;
     }
+    if (!inHunk && row.startsWith("--- ")) {
+      oldFile = unquotePath(row.slice(4).replace(/\t$/, "")).replace(/^a\//, "");
+      continue;
+    }
     if (!inHunk && row.startsWith("+++ ")) {
       const path = unquotePath(row.slice(4).replace(/\t$/, ""));
       file = path === "/dev/null" ? "" : path.replace(/^b\//, "");
       if (file && !files.includes(file)) files.push(file);
       continue;
     }
-    if (!inHunk || !file) continue;
+    if (!inHunk) continue;
+    const path = file || oldFile;
+    if (path && (row.startsWith("+") || row.startsWith("-")))
+      changes.set(path, (changes.get(path) ?? 0) + 1);
+    if (!file) continue;
     if (row.startsWith("+")) {
       anchors.add(`${file}:${newLine}`);
       newLine++;
@@ -148,7 +160,7 @@ export function parseDiff(diff: string): ParsedDiff {
       inHunk = false;
     }
   }
-  return { anchors, files, addedLines };
+  return { anchors, files, addedLines, changes };
 }
 
 export interface TreeEntry {

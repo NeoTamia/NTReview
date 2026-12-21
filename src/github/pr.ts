@@ -101,7 +101,7 @@ function formatComment(finding: ReviewReport["findings"][number]): string {
 
 export async function reviewPullRequest(
   deps: GitHubReviewDeps,
-  ref: PullRequestRef,
+  ref: PullRequestRef | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string }),
 ): Promise<PullRequestResult> {
   const fullName = `${ref.owner}/${ref.repo}`;
   const runReviewFn = deps.runReview ?? runReview;
@@ -109,12 +109,23 @@ export async function reviewPullRequest(
   const fetchRefs = deps.fetchRefs ?? defaultFetchRefs;
   const hasObject = deps.hasObject ?? defaultHasObject;
 
+  const deep = "requester" in ref;
+  if (deep) {
+    const { data } = await deps.octokit.repos.getCollaboratorPermissionLevel({
+      owner: ref.owner,
+      repo: ref.repo,
+      username: ref.requester,
+    });
+    if (data.permission !== "write" && data.permission !== "admin")
+      return { status: "skipped", reason: "deep review requires write access" };
+  }
+
   // Fresh read through Octokit; the webhook payload is only a hint.
   const target = { owner: ref.owner, repo: ref.repo, pull_number: ref.number };
   const pr = await deps.octokit.pulls.get(target);
   const headSha = pr.data.head.sha;
   const baseSha = pr.data.base.sha;
-  if (headSha !== ref.headSha) {
+  if (!deep && headSha !== ref.headSha) {
     return {
       status: "stale",
       reason: `head moved from ${ref.headSha} to ${headSha}; waiting for the next webhook`,
@@ -124,11 +135,8 @@ export async function reviewPullRequest(
   if (pr.data.draft) return { status: "skipped", reason: "draft pull request" };
 
   const previous = await deps.store.get(fullName, ref.number);
-  if (
-    previous?.headSha === headSha &&
-    previous.baseSha === baseSha &&
-    (!deps.publish || previous.publish)
-  ) {
+  const sameRevision = previous?.headSha === headSha && previous.baseSha === baseSha;
+  if (sameRevision && (!deep || previous.deep) && (!deps.publish || previous.publish)) {
     return { status: "skipped", reason: `head ${headSha} already reviewed` };
   }
 
@@ -152,7 +160,13 @@ export async function reviewPullRequest(
   }
 
   const base = await (deps.mergeBase ?? defaultMergeBase)(mirror, baseSha, headSha);
-  const report = await runReviewFn({ ...deps.reviewOptions, repo: mirror, base, head: headSha });
+  const report = await runReviewFn({
+    ...deps.reviewOptions,
+    deep,
+    repo: mirror,
+    base,
+    head: headSha,
+  });
   await deps.saveReport?.(report);
   if (report.status !== "ok") {
     return { status: "error", reason: report.error ?? "review failed", report };
@@ -166,14 +180,18 @@ export async function reviewPullRequest(
   ) {
     return { status: "stale", reason: "pull request changed during review" };
   }
-  if (deps.publish && report.findings.length > 0) {
+  // Upgrading a normal review must not repost its inline comments.
+  const posted = new Set(sameRevision ? previous.publishedLines : []);
+  const anchor = (f: ReviewReport["findings"][number]) => `${f.file}:${f.line}`;
+  const fresh = report.findings.filter((f) => !posted.has(anchor(f)));
+  if (deps.publish && fresh.length > 0) {
     try {
       await deps.octokit.pulls.createReview({
         ...target,
         commit_id: headSha,
         event: "COMMENT",
-        body: "NTReview · " + report.findings.length + " confirmed finding(s)",
-        comments: report.findings.map((f) => ({
+        body: "NTReview · " + fresh.length + " confirmed finding(s)",
+        comments: fresh.map((f) => ({
           path: f.file,
           line: f.line,
           side: "RIGHT",
@@ -188,12 +206,20 @@ export async function reviewPullRequest(
       };
     }
   }
-  await deps.store.set(fullName, ref.number, headSha, baseSha, deps.publish);
+  if (deps.publish) for (const f of fresh) posted.add(anchor(f));
+  await deps.store.set(
+    fullName,
+    ref.number,
+    headSha,
+    baseSha,
+    deps.publish,
+    deep || report.review.passes.length > 1,
+    [...posted],
+  );
   if (!deps.publish) {
     return { status: "dry-run", report };
   }
-  if (!report.findings.length)
-    return { status: "ok", reason: "no confirmed finding to publish", report };
-  const comments = report.findings.map((f) => `${f.file}:${f.line}`);
+  if (!fresh.length) return { status: "ok", reason: "no confirmed finding to publish", report };
+  const comments = fresh.map(anchor);
   return { status: "published", report, comments };
 }

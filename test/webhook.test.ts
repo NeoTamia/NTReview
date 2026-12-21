@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { createWebhookServer, type WebhookConfig } from "../src/github/server.ts";
 import {
+  parseDeepComment,
   parsePullRequestEvent,
   verifySignature,
   type PullRequestEvent,
@@ -172,6 +173,58 @@ test("two signed deliveries cannot race on the same review state", async () => {
     expect(started).toBe(2);
   } finally {
     release.resolve();
+    server.close();
+  }
+});
+
+const deepPayload = {
+  action: "created",
+  repository: { full_name: "octo/demo" },
+  installation: { id: 1234 },
+  issue: { number: 42, pull_request: {} },
+  comment: { body: "/review deep", user: { login: "alex", type: "User" } },
+};
+
+test("only an exact new command from a human on a PR is accepted", () => {
+  for (const override of [
+    { action: "edited" },
+    { issue: { number: 42 } },
+    { issue: { number: 0, pull_request: {} } },
+    { comment: { ...deepPayload.comment, body: "please /review deep" } },
+    { comment: { ...deepPayload.comment, body: "/review deep\nother" } },
+    { comment: { ...deepPayload.comment, user: { login: "alex", type: "Bot" } } },
+    { repository: { full_name: "octo/.." } },
+    { installation: null },
+  ])
+    expect(parseDeepComment({ ...deepPayload, ...override })).toBeNull();
+});
+
+test("dispatches a signed issue_comment command and ignores other headers", async () => {
+  const handled = Promise.withResolvers<PullRequestEvent>();
+  const server = createWebhookServer(config, {
+    handleEvent: async (event) => handled.resolve(event),
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const body = JSON.stringify(deepPayload);
+  const send = (kind: string, signature = sign(body)) =>
+    fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: "POST",
+      body,
+      headers: { "x-github-event": kind, "x-hub-signature-256": signature },
+    });
+  try {
+    expect((await send("issue_comment", sign("bad"))).status).toBe(401);
+    expect(await (await send("pull_request")).text()).toBe("ignored");
+    expect(await (await send("issue_comment")).text()).toBe("accepted");
+    expect(await handled.promise).toEqual({
+      action: "deep",
+      number: 42,
+      repoFullName: "octo/demo",
+      installationId: 1234,
+      requester: "alex",
+    });
+  } finally {
     server.close();
   }
 });

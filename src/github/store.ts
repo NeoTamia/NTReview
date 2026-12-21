@@ -8,6 +8,8 @@ interface Entry {
   baseSha: string;
   publish: boolean;
   reviewedAt: string;
+  deep?: boolean;
+  publishedLines?: string[];
 }
 
 export class ReviewStore {
@@ -32,12 +34,16 @@ export class ReviewStore {
     headSha: string,
     baseSha: string,
     publish: boolean,
+    deep = false,
+    publishedLines: string[] = [],
   ): Promise<void> {
     const data = await this.read();
     data[`${repoFullName}#${pr}`] = {
       headSha,
       baseSha,
       publish,
+      deep,
+      publishedLines,
       reviewedAt: new Date().toISOString(),
     };
     await mkdir(dirname(this.path), { recursive: true });

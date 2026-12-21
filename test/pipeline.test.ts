@@ -300,7 +300,13 @@ describe("independent review and verification records", () => {
         { file: VALID_FINDING.file, line: 2, verdict: "confirm", reason: "fails on the last seat" },
       ],
     });
-    const report = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+    const report = await runReview({
+      repo: dir,
+      base,
+      head,
+      deep: true,
+      providerFactory: () => provider,
+    });
     expect(report.status).toBe("ok");
     expect(provider.requests.map((r) => r.model)).toEqual([
       "mistral-5-0-flash",
@@ -322,6 +328,7 @@ describe("independent review and verification records", () => {
       base,
       head,
       model: deepseek,
+      deep: true,
       providerFactory: () => provider,
     });
     expect(result.status).toBe("ok");
@@ -333,7 +340,13 @@ describe("independent review and verification records", () => {
     const provider = new FakeProvider({
       review: ({ model }) => (model === deepseek ? new Error("unavailable") : []),
     });
-    const result = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+    const result = await runReview({
+      repo: dir,
+      base,
+      head,
+      deep: true,
+      providerFactory: () => provider,
+    });
     expect(result.status).toBe("error");
     expect(result.error).toContain(deepseek);
     expect(result.findings).toEqual([]);
@@ -399,4 +412,92 @@ test("late verification failure preserves prior decisions for audit but exposes 
     "decision 3",
   ]);
   expect(result.verification.errors[0]).toContain("offline");
+});
+
+describe("selective second pass", () => {
+  test("counts removed files and additions, ignoring docs, tests and lock files", async () => {
+    for (const size of [299, 300]) {
+      const padding = "padding\n".repeat(350);
+      const { dir, base, head } = await makeRepo(
+        { "removed.ts": "old\n".repeat(100) },
+        {
+          "lib.ts": "new\n".repeat(size - 100),
+          "lib.test.ts": padding,
+          "README.md": padding,
+          "docs/page.html": padding,
+          "pnpm-lock.yaml": padding,
+        },
+      );
+      const provider = new FakeProvider();
+      const result = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+      expect(result.status).toBe("ok");
+      expect(result.review.routing).toEqual({
+        deep: false,
+        changedLines: size,
+        secondPass: size === 300 ? "complex" : null,
+      });
+      expect(result.review.passes).toHaveLength(size === 300 ? 2 : 1);
+    }
+  });
+
+  test("deletion-only diffs report size but have no reviewable anchors", async () => {
+    const { dir, base, head } = await makeRepo({ "old.ts": "gone\n".repeat(300) }, {});
+    const provider = new FakeProvider();
+    const result = await runReview({
+      repo: dir,
+      base,
+      head,
+      deep: true,
+      providerFactory: () => provider,
+    });
+    expect(result.review.routing.changedLines).toBe(300);
+    expect(result.review.passes).toHaveLength(0);
+    expect(provider.requests).toHaveLength(0);
+  });
+
+  test("large reviews stop on candidates unless forced, then merge and deduplicate by line", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, {
+      ...LIMITS_HEAD,
+      "other.ts": "x\n".repeat(310),
+    });
+    for (const deep of [false, true]) {
+      const provider = new FakeProvider({
+        review: ({ model }) =>
+          model.startsWith("deepseek")
+            ? [VALID_FINDING, { ...VALID_FINDING, file: "other.ts" }]
+            : [VALID_FINDING],
+        verify: ({ finding }) => [
+          { file: finding!.file, line: 2, verdict: "confirm", reason: "reproduced" },
+        ],
+      });
+      const result = await runReview({
+        repo: dir,
+        base,
+        head,
+        deep,
+        providerFactory: () => provider,
+      });
+      expect(result.status).toBe("ok");
+      expect(result.review.routing.secondPass).toBe(deep ? "manual" : null);
+      expect(result.review.passes).toHaveLength(deep ? 2 : 1);
+      expect(result.verification.attempted).toBe(deep ? 2 : 1);
+    }
+  });
+
+  test("an invalid second pass cannot silently reuse the first findings", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const provider = new FakeProvider({
+      review: ({ model }) => (model.startsWith("deepseek") ? [{}] : [VALID_FINDING]),
+    });
+    const result = await runReview({
+      repo: dir,
+      base,
+      head,
+      deep: true,
+      providerFactory: () => provider,
+    });
+    expect(result.status).toBe("error");
+    expect(result.findings).toHaveLength(0);
+    expect(result.verification.attempted).toBe(0);
+  });
 });

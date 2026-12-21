@@ -1,6 +1,5 @@
-// GitHub webhook signature verification and pull_request event parsing.
-// Only opened / synchronize / ready_for_review are handled; everything else is
-// ignored. The payload is untrusted data: it is parsed, never executed.
+// Parse signed pull request events and explicit deep-review commands.
+// Check the requester’s repository permissions separately before running a review.
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 export function verifySignature(
@@ -14,43 +13,32 @@ export function verifySignature(
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-export interface PullRequestEvent {
-  action: "opened" | "synchronize" | "ready_for_review";
+interface EventTarget {
   number: number;
-  headSha: string;
-  baseSha: string;
   repoFullName: string;
   installationId: number;
-  draft: boolean;
 }
 
-const HANDLED_ACTIONS = new Set(["opened", "synchronize", "ready_for_review"]);
+export type PullRequestEvent = EventTarget &
+  (
+    | {
+        action: "opened" | "synchronize" | "ready_for_review";
+        headSha: string;
+        baseSha: string;
+        draft: boolean;
+      }
+    | { action: "deep"; requester: string }
+  );
+
 const SHA = /^[0-9a-f]{40}$/;
 
-export function parsePullRequestEvent(payload: unknown): PullRequestEvent | null {
-  if (typeof payload !== "object" || payload === null) return null;
-  const record = payload as Record<string, unknown>;
-  const action = record.action;
-  if (typeof action !== "string" || !HANDLED_ACTIONS.has(action)) return null;
-  const pr = record.pull_request as Record<string, unknown> | undefined;
-  const repo = record.repository as Record<string, unknown> | undefined;
-  const installation = record.installation as Record<string, unknown> | undefined;
-  if (!pr || !repo || !installation) return null;
-  const head = pr.head as Record<string, unknown> | undefined;
-  const base = pr.base as Record<string, unknown> | undefined;
-  const number = pr.number;
-  const headSha = head?.sha;
-  const baseSha = base?.sha;
-  const fullName = repo.full_name;
-  const installationId = installation.id;
+function target(record: Record<string, unknown>, number: unknown): EventTarget | null {
+  const fullName = (record.repository as { full_name?: unknown })?.full_name;
+  const installationId = (record.installation as { id?: unknown })?.id;
   if (
     typeof number !== "number" ||
     !Number.isSafeInteger(number) ||
     number < 1 ||
-    typeof headSha !== "string" ||
-    !SHA.test(headSha) ||
-    typeof baseSha !== "string" ||
-    !SHA.test(baseSha) ||
     typeof fullName !== "string" ||
     !/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/.test(fullName) ||
     fullName.endsWith("/..") ||
@@ -58,16 +46,47 @@ export function parsePullRequestEvent(payload: unknown): PullRequestEvent | null
     typeof installationId !== "number" ||
     !Number.isSafeInteger(installationId) ||
     installationId < 1
-  ) {
+  )
     return null;
-  }
-  return {
-    action: action as PullRequestEvent["action"],
-    number,
-    headSha,
-    baseSha,
-    repoFullName: fullName,
-    installationId,
-    draft: pr.draft === true,
-  };
+  return { number, repoFullName: fullName, installationId };
+}
+
+export function parsePullRequestEvent(payload: unknown): PullRequestEvent | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const record = payload as Record<string, unknown>;
+  const action = record.action;
+  if (action !== "opened" && action !== "synchronize" && action !== "ready_for_review") return null;
+  const pr = record.pull_request as Record<string, unknown> | undefined;
+  const ref = target(record, pr?.number);
+  const headSha = (pr?.head as { sha?: unknown })?.sha;
+  const baseSha = (pr?.base as { sha?: unknown })?.sha;
+  if (
+    !ref ||
+    typeof headSha !== "string" ||
+    !SHA.test(headSha) ||
+    typeof baseSha !== "string" ||
+    !SHA.test(baseSha)
+  )
+    return null;
+  return { ...ref, action, headSha, baseSha, draft: pr?.draft === true };
+}
+
+export function parseDeepComment(payload: unknown): PullRequestEvent | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const record = payload as Record<string, unknown>;
+  const issue = record.issue as { number?: unknown; pull_request?: unknown };
+  const comment = record.comment as { body?: unknown; user?: { login?: unknown; type?: unknown } };
+  const requester = comment?.user?.login;
+  if (
+    record.action !== "created" ||
+    !issue?.pull_request ||
+    typeof comment?.body !== "string" ||
+    comment.body.trim() !== "/review deep" ||
+    comment.user?.type !== "User" ||
+    typeof requester !== "string" ||
+    !requester
+  )
+    return null;
+  const ref = target(record, issue.number);
+  return ref ? { ...ref, action: "deep", requester } : null;
 }

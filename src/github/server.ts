@@ -1,5 +1,5 @@
 // HTTP entry point for the GitHub App webhook. Verifies the HMAC-SHA256
-// signature of every POST /webhook, filters pull_request events, answers 202
+// signature of every POST /webhook, filters PR events and review commands, answers 202
 // immediately and processes the review asynchronously. Configuration comes
 // from the environment; publishing inline comments requires the explicit
 // NTREVIEW_PUBLISH=1 at runtime (dry-run otherwise).
@@ -9,7 +9,12 @@ import { join } from "node:path";
 import { installationOctokit } from "./auth.ts";
 import { reviewPullRequest } from "./pr.ts";
 import { ReviewStore } from "./store.ts";
-import { parsePullRequestEvent, verifySignature, type PullRequestEvent } from "./webhook.ts";
+import {
+  parseDeepComment,
+  parsePullRequestEvent,
+  verifySignature,
+  type PullRequestEvent,
+} from "./webhook.ts";
 
 export interface WebhookConfig {
   secret: string;
@@ -81,7 +86,8 @@ async function defaultHandleEvent(event: PullRequestEvent, config: WebhookConfig
       saveReport: async (report) => {
         const dir = join(config.cacheDir, "reports", owner, repo);
         await mkdir(dir, { recursive: true, mode: 0o700 });
-        const output = join(dir, `${event.number}-${event.headSha}.json`);
+        const suffix = event.action === "deep" ? "-deep" : "";
+        const output = join(dir, `${event.number}-${report.head}${suffix}.json`);
         await writeFile(output, JSON.stringify(report, null, 2), { mode: 0o600 });
         console.error(`[ntreview] report saved to ${output}`);
       },
@@ -90,8 +96,9 @@ async function defaultHandleEvent(event: PullRequestEvent, config: WebhookConfig
       owner,
       repo,
       number: event.number,
-      headSha: event.headSha,
-      baseSha: event.baseSha,
+      ...(event.action === "deep"
+        ? { requester: event.requester }
+        : { headSha: event.headSha, baseSha: event.baseSha }),
     },
   );
   console.error(
@@ -145,7 +152,8 @@ export function createWebhookServer(
       res.end("invalid signature");
       return;
     }
-    if (req.headers["x-github-event"] !== "pull_request") {
+    const kind = req.headers["x-github-event"];
+    if (kind !== "pull_request" && kind !== "issue_comment") {
       res.writeHead(202);
       res.end("ignored");
       return;
@@ -158,7 +166,8 @@ export function createWebhookServer(
       res.end("invalid JSON");
       return;
     }
-    const event = parsePullRequestEvent(payload);
+    const event =
+      kind === "issue_comment" ? parseDeepComment(payload) : parsePullRequestEvent(payload);
     if (!event) {
       res.writeHead(202);
       res.end("ignored");

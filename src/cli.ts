@@ -21,7 +21,8 @@ Usage:
 
 Review options:
   --goal TEXT           goal of the change, given to the reviewer
-  --model ALIAS         primary model (default: mistral-5-0-flash, DeepSeek on empty)
+  --model ALIAS         primary model (default: mistral-5-0-flash)
+  --deep                request an independent DeepSeek pass even on small changes
   --verify-model ALIAS  verification model (default: zai-glm-5-3)
   --review-timeout MS   review session budget (default: 360000)
   --verify-timeout MS   per-finding verification budget (default: 240000)
@@ -44,6 +45,11 @@ function parseFlags(args: string[]): Record<string, string> {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (!arg.startsWith("--")) throw new Error(`Unexpected argument: ${arg}`);
+    if (arg === "--deep") {
+      flags.deep = "true";
+      continue;
+    }
+    if (arg.startsWith("--deep=")) throw new Error("--deep takes no value");
     const eq = arg.indexOf("=");
     if (eq > 2) {
       flags[arg.slice(2, eq)] = arg.slice(eq + 1);
@@ -78,6 +84,7 @@ function summarize(report: ReviewReport): string {
     `status: ${report.status}`,
     `revisions: ${short(report.base)}..${short(report.head)}`,
     `diff: ${report.diff.files.length} file(s), ${report.diff.addedLines} added line(s)${report.diff.truncated ? " (truncated)" : ""}`,
+    `routing: ${report.review.routing.changedLines} changed line(s), second pass: ${report.review.routing.secondPass ?? "none"}`,
     `snapshot: ${report.snapshot.files} file(s), ${report.snapshot.skipped.length} skipped`,
     `review (${report.review.passes.map((p) => p.model).join(" → ") || report.model}): ${report.review.candidates.length} candidate(s), ${report.review.invalid.length} invalid submission(s), ${report.review.inspections.length} inspection(s)`,
     `verification (${report.verifyModel}): ${report.verification.confirmed} confirmed, ${report.compatibilityRisks.length} compatibility risk(s), ${report.verification.rejected} rejected, ${report.verification.errors.length} error(s)`,
@@ -113,6 +120,7 @@ async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
       base,
       head,
       goal: flags.goal,
+      deep: flags.deep === "true",
       model: flags.model,
       verifyModel: flags["verify-model"],
       reviewTimeoutMs: intFlag(flags, "review-timeout"),

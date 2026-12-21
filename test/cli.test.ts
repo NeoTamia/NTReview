@@ -109,3 +109,18 @@ describe("CLI review", () => {
     expect(streams.err()).toContain("Usage:");
   });
 });
+
+test("--deep requests both reviewers and accepts no value", async () => {
+  const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+  const streams = io();
+  const provider = new FakeProvider();
+  const deps = { ...streams, providerFactory: () => provider };
+  const args = ["review", "--repo", dir, "--base", base, "--head", head];
+  expect(await main([...args, "--deep=false"], deps)).toBe(2);
+  expect(await main([...args, "--deep"], deps)).toBe(0);
+  expect(provider.requests.map((r) => r.model)).toEqual([
+    "mistral-5-0-flash",
+    "deepseek-v4-1-flash-1017",
+  ]);
+  expect(JSON.parse(streams.out()).review.routing.secondPass).toBe("manual");
+});

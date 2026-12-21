@@ -1,6 +1,6 @@
 # NTReview
 
-NTReview relit une pull request ou deux révisions Git locales. Mistral 5 Flash cherche les régressions. Si la première analyse ne signale rien, DeepSeek V4.1 Flash examine indépendamment la même révision. GLM 5.3 vérifie ensuite chaque alerte dans une session séparée. Seules les alertes confirmées sur des lignes ajoutées figurent dans `findings`.
+NTReview relit une pull request ou deux révisions Git locales. Mistral 5 Flash cherche les régressions. DeepSeek V4.1 Flash donne un second avis indépendant sur les changements importants sans alerte ou sur demande. GLM 5.3 vérifie ensuite chaque alerte dans une session séparée. Seules les alertes confirmées sur des lignes ajoutées figurent dans `findings`.
 
 ## Démarrage local
 
@@ -33,6 +33,7 @@ Le rapport JSON est envoyé sur la sortie standard ou dans le fichier indiqué p
 | Option | Valeur par défaut |
 | --- | --- |
 | `--model` | `mistral-5-0-flash` |
+| `--deep` | Désactivé. Force une seconde passe DeepSeek après une première analyse valide |
 | `--verify-model` | `zai-glm-5-3` |
 | `--review-timeout` | 360 000 ms par passe |
 | `--verify-timeout` | 240 000 ms par alerte |
@@ -40,14 +41,21 @@ Le rapport JSON est envoyé sur la sortie standard ou dans le fichier indiqué p
 
 Les autres modèles autorisés sont `deepseek-v4-1-flash-1017`, `zai-glm-5-3-flash`, `mistral-5-0-nano` et `mistral-large-4-0`. La disponibilité dépend du compte. NTReview utilise uniquement Vibe ACP. Il ne transmet pas la variable `MISTRAL_API_KEY` et ne bascule vers aucune autre API. Vibe gère lui-même l’authentification et la facturation. Vérifiez le compte actif avant un déploiement.
 
+## Quand DeepSeek intervient
+
+En mode automatique, une première passe valide et vide déclenche DeepSeek à partir de **300 lignes ajoutées et supprimées au total**. Un remplacement compte pour deux lignes. Ce seuil est une heuristique de taille. Le calcul exclut les fichiers de tests reconnus, les répertoires `doc/` et `docs/`, les fichiers Markdown et reStructuredText, les fichiers `*.lock`, `bun.lockb`, `package-lock.json` et `pnpm-lock.yaml`. Les tests intégrés à un fichier source restent comptés. Ces exclusions ne réduisent pas le diff fourni aux modèles.
+
+Pour demander les deux avis indépendamment de la taille et des premières alertes, ajoutez `--deep` à la commande locale ou envoyez `/review deep` sur GitHub. Les propositions visant la même ligne du même fichier sont regroupées avant la vérification. La première est conservée. Le plafond de vérification reste commun aux deux passes.
+
 ## Interpréter le rapport
 
-- `review.passes` indique pour chaque analyse terminée le modèle, le nombre de consultations et les propositions reçues. DeepSeek reçoit les mêmes éléments dans un répertoire neuf et n’a pas accès à la réponse précédente. Si DeepSeek est déjà le premier modèle, une seule passe a lieu. Une erreur ou une soumission invalide ne déclenche pas la seconde passe. Les rejets de GLM non plus.
+- `review.routing` indique si le mode approfondi a été demandé (`deep`), la taille retenue (`changedLines`) et la raison d’une deuxième passe (`secondPass` vaut `manual`, `complex` ou `null` en son absence).
+- `review.passes` indique pour chaque analyse terminée le modèle, le nombre de consultations et les propositions reçues. DeepSeek reçoit les mêmes éléments dans un répertoire neuf et n’a pas accès à la réponse précédente. Si DeepSeek est déjà le premier modèle, une seule passe a lieu. Une erreur ou une réponse composée uniquement de propositions invalides interrompt la review. Un rejet de GLM ne relance aucune analyse.
 - `review.tests` donne les fichiers, lignes et noms des tests fournis avec le diff. La sélection tient compte des noms, des appels et des messages de diagnostic communs aux tests. Elle prend notamment en charge les méthodes annotées JUnit et Kotlin, ainsi que les tests Rust intégrés aux modules. Les extraits proviennent exclusivement de la révision analysée. Pour un champ booléen inversé entre deux lignes adjacentes du diff, NTReview joint jusqu’à huit conditions susceptibles de le lire, sur trois champs au maximum. Ce rapprochement textuel peut inclure des homonymes. Le modèle doit vérifier que le code est accessible.
 - `verification.verdicts` conserve le fichier, la ligne, le verdict et la justification de GLM pour chaque proposition examinée. Retrouvez la proposition dans `review.candidates` par fichier et ligne. Les verdicts déjà reçus restent disponibles pour le diagnostic même si une vérification ultérieure échoue.
 - `confirm` alimente `findings` pour les régressions confirmées. `compatibility` alimente `compatibilityRisks` pour les changements observables dont le périmètre de prise en charge reste incertain. `reject` conserve uniquement la décision et sa justification. Seul `findings` peut déclencher une publication GitHub avec un rapport réussi.
 
-Chaque passe dispose de son propre budget. Une analyse sans alerte peut donc mobiliser deux sessions de review et jusqu’à 40 consultations. La limite `--max-findings` concerne le nombre de propositions envoyées à GLM pour toute la PR.
+Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mobiliser deux sessions de review et jusqu’à 40 consultations. La limite `--max-findings` concerne le nombre de propositions envoyées à GLM pour toute la PR.
 
 ## GitHub App
 
@@ -69,6 +77,12 @@ Chaque passe dispose de son propre budget. Une analyse sans alerte peut donc mob
 **Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après avoir activé la publication, une nouvelle livraison du même événement peut publier les résultats. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR.
 
 Le serveur vérifie la signature HMAC-SHA256 et accepte les actions `opened`, `synchronize` et `ready_for_review`. Il relit la PR via Octokit avant et après l’analyse, ignore les brouillons, les PR fermées et les révisions périmées, puis mémorise les analyses réussies. Le jeton d’installation sert à lire les références GitHub, y compris pour les dépôts privés. Git ne le stocke pas dans l’URL du dépôt. Le diff commence à l’ancêtre commun des deux branches.
+
+### Commande facultative `/review deep`
+
+Activez la permission **Issues** en lecture et abonnez l’application à [Issue comment](https://docs.github.com/en/webhooks/webhook-events-and-payloads#issue_comment). Un utilisateur disposant au minimum du [droit d’écriture sur le dépôt](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user) peut publier un nouveau commentaire contenant uniquement `/review deep` dans la conversation d’une PR. Les modifications de commentaire, les bots, les issues, les brouillons et les PR fermées sont ignorés.
+
+La commande cible la révision courante au traitement de l’événement. Elle relance une analyse complète après une review simple, avec un rapport distinct suffixé `-deep.json`. Les demandes répétées sur la même paire de révisions sont ignorées après une analyse à deux passes réussie, y compris si elle était automatique. En publication, les lignes déjà commentées et enregistrées pour ces révisions sont ignorées. La commande respecte le mode dry-run.
 
 ## Fonctionnement et limites
 
