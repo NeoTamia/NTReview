@@ -1,0 +1,148 @@
+// Finding and verdict schemas shared by the MCP tools, the pipeline
+// validation and the report. A finding must point at an ADDED line of the new
+// side of the diff; the pipeline checks that against the parsed anchors.
+export interface Finding {
+  file: string;
+  line: number;
+  problem: string;
+  example: string;
+  suggestion: string;
+}
+
+export interface Verdict {
+  file: string;
+  line: number;
+  verdict: "confirm" | "reject";
+  reason: string;
+}
+
+export const findingInputSchema = {
+  type: "object",
+  properties: {
+    file: { type: "string", description: "Repository-relative path of the changed file" },
+    line: { type: "integer", description: "1-based line number of an ADDED line in the new file" },
+    problem: { type: "string", description: "What regresses and why" },
+    example: { type: "string", description: "Concrete failing input and observable impact" },
+    suggestion: {
+      type: "string",
+      description: "Minimal fix compatible with the intended behavior",
+    },
+  },
+  required: ["file", "line", "problem", "example", "suggestion"],
+  additionalProperties: false,
+} as const;
+
+export const verdictInputSchema = {
+  type: "object",
+  properties: {
+    file: { type: "string" },
+    line: { type: "integer" },
+    verdict: { type: "string", enum: ["confirm", "reject"] },
+    reason: { type: "string", description: "Evidence for the decision" },
+  },
+  required: ["file", "line", "verdict", "reason"],
+  additionalProperties: false,
+} as const;
+
+export const inspectInputSchema = {
+  type: "object",
+  properties: {
+    query: { type: "string", description: "Literal case-insensitive search query" },
+    path: { type: "string", description: "Path prefix (search) or exact file path (read)" },
+    offset: { type: "integer", description: "Zero-based result offset for search pagination" },
+    start: { type: "integer", description: "1-based first line to read" },
+    end: { type: "integer", description: "1-based last line to read (inclusive)" },
+  },
+  additionalProperties: false,
+} as const;
+
+type Result<T> = { ok: true; value: T } | { ok: false; error: string };
+
+const MAX_FILE = 300;
+const MAX_TEXT = 1500;
+
+function checkString(value: unknown, field: string, max: number): string | null {
+  if (typeof value !== "string") return `${field} must be a string`;
+  if (!value.trim()) return `${field} must not be empty`;
+  if (value.length > max) return `${field} exceeds ${max} characters`;
+  return null;
+}
+
+function checkLine(value: unknown): string | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 10_000_000) {
+    return "line must be an integer between 1 and 10000000";
+  }
+  return null;
+}
+
+function exactKeys(raw: Record<string, unknown>, keys: string[]): string | null {
+  for (const key of Object.keys(raw)) {
+    if (!keys.includes(key)) return `unexpected key ${JSON.stringify(key)}`;
+  }
+  for (const key of keys) {
+    if (!(key in raw)) return `missing key ${JSON.stringify(key)}`;
+  }
+  return null;
+}
+
+export function parseFinding(raw: unknown): Result<Finding> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false, error: "finding must be an object" };
+  }
+  const record = raw as Record<string, unknown>;
+  const keysError = exactKeys(record, ["file", "line", "problem", "example", "suggestion"]);
+  if (keysError) return { ok: false, error: keysError };
+  for (const [field, max] of [
+    ["file", MAX_FILE],
+    ["problem", MAX_TEXT],
+    ["example", MAX_TEXT],
+    ["suggestion", MAX_TEXT],
+  ] as const) {
+    const error = checkString(record[field], field, max);
+    if (error) return { ok: false, error };
+  }
+  const lineError = checkLine(record.line);
+  if (lineError) return { ok: false, error: lineError };
+  return {
+    ok: true,
+    value: {
+      file: (record.file as string).trim(),
+      line: record.line as number,
+      problem: (record.problem as string).trim(),
+      example: (record.example as string).trim(),
+      suggestion: (record.suggestion as string).trim(),
+    },
+  };
+}
+
+export function parseVerdict(raw: unknown): Result<Verdict> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false, error: "verdict must be an object" };
+  }
+  const record = raw as Record<string, unknown>;
+  const keysError = exactKeys(record, ["file", "line", "verdict", "reason"]);
+  if (keysError) return { ok: false, error: keysError };
+  const fileError = checkString(record.file, "file", MAX_FILE);
+  if (fileError) return { ok: false, error: fileError };
+  const lineError = checkLine(record.line);
+  if (lineError) return { ok: false, error: lineError };
+  if (record.verdict !== "confirm" && record.verdict !== "reject") {
+    return { ok: false, error: 'verdict must be "confirm" or "reject"' };
+  }
+  const reasonError = checkString(record.reason, "reason", MAX_TEXT);
+  if (reasonError) return { ok: false, error: reasonError };
+  return {
+    ok: true,
+    value: {
+      file: (record.file as string).trim(),
+      line: record.line as number,
+      verdict: record.verdict,
+      reason: (record.reason as string).trim(),
+    },
+  };
+}
+
+/** True when file:line is an added line of the new side of the diff. */
+export function isAddedLine(anchors: Set<string>, file: string, line: number): boolean {
+  return anchors.has(`${file}:${line}`);
+}

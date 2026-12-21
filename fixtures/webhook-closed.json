@@ -1,0 +1,22 @@
+{
+  "action": "closed",
+  "number": 42,
+  "installation": { "id": 1234 },
+  "repository": {
+    "full_name": "octo/demo",
+    "name": "demo",
+    "owner": { "login": "octo" }
+  },
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {
+      "sha": "1111111111111111111111111111111111111111",
+      "ref": "feature"
+    },
+    "base": {
+      "sha": "2222222222222222222222222222222222222222",
+      "ref": "main"
+    }
+  }
+}

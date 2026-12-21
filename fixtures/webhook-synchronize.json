@@ -1,0 +1,22 @@
+{
+  "action": "synchronize",
+  "number": 42,
+  "installation": { "id": 1234 },
+  "repository": {
+    "full_name": "octo/demo",
+    "name": "demo",
+    "owner": { "login": "octo" }
+  },
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {
+      "sha": "3333333333333333333333333333333333333333",
+      "ref": "feature"
+    },
+    "base": {
+      "sha": "2222222222222222222222222222222222222222",
+      "ref": "main"
+    }
+  }
+}

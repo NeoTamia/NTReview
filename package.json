@@ -1,0 +1,27 @@
+{
+  "name": "ntreview",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted pull request reviewer: local Git review CLI plus an optional signed GitHub App webhook entry point. Models come from an existing Mistral Vibe subscription through vibe-acp; there is no paid API fallback.",
+  "scripts": {
+    "review": "bun src/cli.ts review",
+    "serve": "bun src/cli.ts serve",
+    "handshake": "bun scripts/acp-handshake.ts",
+    "test": "bun test",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.15.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@octokit/rest": "^21.1.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "@types/node": "^26.0.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  }
+}

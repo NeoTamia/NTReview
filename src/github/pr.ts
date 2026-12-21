@@ -1,0 +1,199 @@
+// Pull request review orchestration for the GitHub App entry point. Reads the
+// PR through Octokit, checks the head SHA against the webhook payload (stale
+// detection), deduplicates on the reviewed head SHA, mirrors the repository
+// locally, runs the same local pipeline as the CLI, and publishes inline
+// comments ONLY when publish was explicitly enabled at runtime. Dry-run is the
+// default. Git operations and the review runner are injectable for offline
+// tests; nothing here is ever tested by publishing.
+import { execFile } from "node:child_process";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import type { Octokit } from "@octokit/rest";
+import { runReview, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
+import type { ReviewStore } from "./store.ts";
+
+const execFileAsync = promisify(execFile);
+
+export interface PullRequestRef {
+  owner: string;
+  repo: string;
+  number: number;
+  headSha: string;
+  baseSha: string;
+}
+
+export interface GitHubReviewDeps {
+  octokit: Octokit;
+  gitToken?: string;
+  mergeBase?: (mirror: string, base: string, head: string) => Promise<string>;
+  store: ReviewStore;
+  cacheDir: string;
+  publish: boolean;
+  runReview?: (options: RunReviewOptions) => Promise<ReviewReport>;
+  reviewOptions?: Partial<RunReviewOptions>;
+  ensureMirror?: (cacheDir: string, fullName: string) => Promise<string>;
+  fetchRefs?: (mirror: string, refspecs: string[], url: string, token?: string) => Promise<void>;
+  hasObject?: (mirror: string, sha: string) => Promise<boolean>;
+  saveDryRun?: (report: ReviewReport) => Promise<void>;
+}
+
+export interface PullRequestResult {
+  status: "skipped" | "stale" | "error" | "dry-run" | "ok" | "published";
+  reason?: string;
+  report?: ReviewReport;
+  comments?: string[];
+}
+
+async function defaultEnsureMirror(cacheDir: string, fullName: string): Promise<string> {
+  const dir = join(cacheDir, fullName + ".git");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await execFileAsync("git", ["init", "--bare", "--quiet", dir]);
+  return dir;
+}
+
+async function defaultFetchRefs(mirror: string, refspecs: string[], url: string, token?: string) {
+  // Scope the installation credential to this fetch only. Never persist it in a remote URL.
+  const env = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "credential.helper",
+    GIT_CONFIG_VALUE_0: "",
+    GIT_CONFIG_KEY_1: "http.https://github.com/.extraHeader",
+    GIT_CONFIG_VALUE_1: token
+      ? "Authorization: Basic " + Buffer.from("x-access-token:" + token).toString("base64")
+      : "",
+  };
+  await execFileAsync("git", ["-C", mirror, "fetch", "--no-tags", url, ...refspecs], {
+    env,
+    timeout: 180_000,
+  });
+}
+
+async function defaultMergeBase(mirror: string, base: string, head: string) {
+  const { stdout } = await execFileAsync("git", ["-C", mirror, "merge-base", base, head]);
+  return stdout.trim();
+}
+
+async function defaultHasObject(mirror: string, sha: string): Promise<boolean> {
+  try {
+    await execFileAsync("git", ["-C", mirror, "cat-file", "-e", sha]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatComment(finding: ReviewReport["findings"][number]): string {
+  return [
+    "**NTReview** — finding confirmed by an independent verification session.",
+    "",
+    finding.problem,
+    "",
+    `Example: ${finding.example}`,
+    "",
+    `Suggested fix: ${finding.suggestion}`,
+    "",
+    `Verification: ${finding.verification}`,
+  ].join("\n");
+}
+
+export async function reviewPullRequest(
+  deps: GitHubReviewDeps,
+  ref: PullRequestRef,
+): Promise<PullRequestResult> {
+  const fullName = `${ref.owner}/${ref.repo}`;
+  const runReviewFn = deps.runReview ?? runReview;
+  const ensureMirror = deps.ensureMirror ?? defaultEnsureMirror;
+  const fetchRefs = deps.fetchRefs ?? defaultFetchRefs;
+  const hasObject = deps.hasObject ?? defaultHasObject;
+
+  // Fresh read through Octokit; the webhook payload is only a hint.
+  const target = { owner: ref.owner, repo: ref.repo, pull_number: ref.number };
+  const pr = await deps.octokit.pulls.get(target);
+  const headSha = pr.data.head.sha;
+  const baseSha = pr.data.base.sha;
+  if (headSha !== ref.headSha) {
+    return {
+      status: "stale",
+      reason: `head moved from ${ref.headSha} to ${headSha}; waiting for the next webhook`,
+    };
+  }
+  if (pr.data.state === "closed") return { status: "skipped", reason: "closed pull request" };
+  if (pr.data.draft) return { status: "skipped", reason: "draft pull request" };
+
+  const previous = await deps.store.get(fullName, ref.number);
+  if (
+    previous?.headSha === headSha &&
+    previous.baseSha === baseSha &&
+    (!deps.publish || previous.publish)
+  ) {
+    return { status: "skipped", reason: `head ${headSha} already reviewed` };
+  }
+
+  const mirror = await ensureMirror(deps.cacheDir, fullName);
+  await fetchRefs(
+    mirror,
+    [
+      `+refs/pull/${ref.number}/head:refs/ntreview/pr-${ref.number}-head`,
+      `+refs/heads/${pr.data.base.ref}:refs/ntreview/pr-${ref.number}-base`,
+    ],
+    `https://github.com/${fullName}.git`,
+    deps.gitToken,
+  );
+  for (const [label, sha] of [
+    ["head", headSha],
+    ["base", baseSha],
+  ] as const) {
+    if (!(await hasObject(mirror, sha))) {
+      return { status: "error", reason: `${label} object ${sha} unavailable in the local mirror` };
+    }
+  }
+
+  const base = await (deps.mergeBase ?? defaultMergeBase)(mirror, baseSha, headSha);
+  const report = await runReviewFn({ ...deps.reviewOptions, repo: mirror, base, head: headSha });
+  if (report.status !== "ok") {
+    return { status: "error", reason: report.error ?? "review failed", report };
+  }
+  const { data: current } = await deps.octokit.pulls.get(target);
+  if (
+    current.draft ||
+    current.state === "closed" ||
+    current.head.sha !== headSha ||
+    current.base.sha !== baseSha
+  ) {
+    return { status: "stale", reason: "pull request changed during review" };
+  }
+  if (deps.publish && report.findings.length > 0) {
+    try {
+      await deps.octokit.pulls.createReview({
+        ...target,
+        commit_id: headSha,
+        event: "COMMENT",
+        body: "NTReview · " + report.findings.length + " confirmed finding(s)",
+        comments: report.findings.map((f) => ({
+          path: f.file,
+          line: f.line,
+          side: "RIGHT",
+          body: formatComment(f),
+        })),
+      });
+    } catch (error) {
+      return {
+        status: "error",
+        reason: "GitHub review failed: " + (error instanceof Error ? error.message : String(error)),
+        report,
+      };
+    }
+  }
+  if (!deps.publish) await deps.saveDryRun?.(report);
+  await deps.store.set(fullName, ref.number, headSha, baseSha, deps.publish);
+  if (!deps.publish) {
+    return { status: "dry-run", report };
+  }
+  if (!report.findings.length)
+    return { status: "ok", reason: "no confirmed finding to publish", report };
+  const comments = report.findings.map((f) => `${f.file}:${f.line}`);
+  return { status: "published", report, comments };
+}

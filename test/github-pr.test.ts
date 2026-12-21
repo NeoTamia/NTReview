@@ -1,0 +1,273 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Octokit } from "@octokit/rest";
+import { reviewPullRequest, type GitHubReviewDeps } from "../src/github/pr.ts";
+import { git, makeRepo, LIMITS_BASE, LIMITS_HEAD } from "./helpers.ts";
+import { ReviewStore } from "../src/github/store.ts";
+import type { ReviewReport, RunReviewOptions } from "../src/pipeline.ts";
+
+const HEAD = "1111111111111111111111111111111111111111";
+const BASE = "2222222222222222222222222222222222222222";
+const OTHER = "3333333333333333333333333333333333333333";
+const REF = { owner: "octo", repo: "demo", number: 42, headSha: HEAD, baseSha: BASE };
+
+const dirs: string[] = [];
+afterAll(async () => {
+  for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+});
+
+function cannedReport(overrides: Partial<ReviewReport> = {}): ReviewReport {
+  return {
+    status: "ok",
+    repo: "/mirror",
+    base: BASE,
+    head: HEAD,
+    model: "m",
+    verifyModel: "v",
+    diff: { files: ["src/limits.ts"], addedLines: 1, truncated: false, chars: 100 },
+    snapshot: { files: 2, bytes: 100, skipped: [] },
+    review: { candidates: [], invalid: [], inspections: [], droppedByCap: 0 },
+    verification: { attempted: 1, confirmed: 1, rejected: 0, errors: [] },
+    findings: [
+      {
+        file: "src/limits.ts",
+        line: 2,
+        problem: "Rejects the last seat",
+        example: "canInvite(4, 5)",
+        suggestion: "restore <=",
+        verification: "reproduced",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+interface Harness {
+  deps: GitHubReviewDeps;
+  comments: Record<string, unknown>[];
+  reviewCalls: RunReviewOptions[];
+  store: ReviewStore;
+}
+
+async function harness(
+  overrides: {
+    publish?: boolean;
+    prData?: Record<string, unknown>;
+    report?: ReviewReport;
+    hasObject?: (sha: string) => boolean;
+    commentError?: Error;
+  } = {},
+): Promise<Harness> {
+  const dir = await mkdtemp(join(tmpdir(), "ntreview-gh-"));
+  dirs.push(dir);
+  const store = new ReviewStore(join(dir, "state.json"));
+  const comments: Record<string, unknown>[] = [];
+  const reviewCalls: RunReviewOptions[] = [];
+  const prData = overrides.prData ?? {
+    head: { sha: HEAD },
+    base: { sha: BASE, ref: "main", repo: { clone_url: "https://example.com/octo/demo.git" } },
+    draft: false,
+  };
+  const octokit = {
+    pulls: {
+      get: async () => ({ data: prData }),
+      createReview: async (params: Record<string, unknown>) => {
+        if (overrides.commentError) throw overrides.commentError;
+        comments.push(params);
+        return { data: {} };
+      },
+    },
+  } as unknown as Octokit;
+  const deps: GitHubReviewDeps = {
+    octokit,
+    store,
+    cacheDir: dir,
+    publish: overrides.publish ?? false,
+    runReview: async (options) => {
+      reviewCalls.push(options);
+      return overrides.report ?? cannedReport();
+    },
+    ensureMirror: async () => "/mirror",
+    fetchRefs: async () => {},
+    mergeBase: async () => BASE,
+    hasObject: async (_mirror, sha) => (overrides.hasObject ? overrides.hasObject(sha) : true),
+  };
+  return { deps, comments, reviewCalls, store };
+}
+
+describe("reviewPullRequest", () => {
+  test("dry-run reviews, records the SHA and publishes nothing", async () => {
+    const { deps, comments, reviewCalls, store } = await harness({ publish: false });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("dry-run");
+    expect(comments).toHaveLength(0);
+    expect(reviewCalls).toHaveLength(1);
+    expect(reviewCalls[0]).toMatchObject({ repo: "/mirror", base: BASE, head: HEAD });
+    expect((await store.get("octo/demo", 42))?.headSha).toBe(HEAD);
+  });
+
+  test("publish posts one inline comment per confirmed finding on the right side", async () => {
+    const { deps, comments } = await harness({ publish: true });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("published");
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toMatchObject({
+      owner: "octo",
+      repo: "demo",
+      pull_number: 42,
+      event: "COMMENT",
+      comments: [
+        {
+          path: "src/limits.ts",
+          line: 2,
+          side: "RIGHT",
+          body: expect.stringContaining("Rejects the last seat"),
+        },
+      ],
+      commit_id: HEAD,
+    });
+    expect(result.comments).toEqual(["src/limits.ts:2"]);
+  });
+
+  test("a failed publication remains retryable", async () => {
+    const { deps, comments } = await harness({
+      publish: true,
+      commentError: new Error("validation failed"),
+    });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("error");
+    expect(comments).toHaveLength(0);
+    expect(result.reason).toContain("validation failed");
+    expect(await deps.store.get("octo/demo", 42)).toBeUndefined();
+  });
+
+  test("dedup skips a head SHA that was already reviewed", async () => {
+    const { deps, reviewCalls, store } = await harness();
+    await store.set("octo/demo", 42, HEAD, BASE, false);
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("skipped");
+    expect(result.reason).toContain("already reviewed");
+    expect(reviewCalls).toHaveLength(0);
+  });
+
+  test("a stale head SHA aborts before any review", async () => {
+    const { deps, reviewCalls } = await harness({
+      prData: {
+        head: { sha: OTHER },
+        base: { sha: BASE, ref: "main", repo: { clone_url: "https://example.com/x.git" } },
+        draft: false,
+      },
+    });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("stale");
+    expect(reviewCalls).toHaveLength(0);
+  });
+
+  test("draft pull requests are skipped", async () => {
+    const { deps, reviewCalls } = await harness({
+      prData: {
+        head: { sha: HEAD },
+        base: { sha: BASE, ref: "main", repo: { clone_url: "https://example.com/x.git" } },
+        draft: true,
+      },
+    });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("skipped");
+    expect(result.reason).toContain("draft");
+    expect(reviewCalls).toHaveLength(0);
+  });
+
+  test("a review error does not mark the SHA as reviewed", async () => {
+    const { deps, store } = await harness({
+      report: cannedReport({ status: "error", error: "boom", findings: [] }),
+    });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("error");
+    expect(result.reason).toBe("boom");
+    expect(await store.get("octo/demo", 42)).toBeUndefined();
+  });
+
+  test("a missing head object in the mirror is an error", async () => {
+    const { deps, reviewCalls } = await harness({ hasObject: (sha) => sha !== HEAD });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("error");
+    expect(result.reason).toContain("head object");
+    expect(reviewCalls).toHaveLength(0);
+  });
+
+  test("publish with no confirmed finding posts nothing", async () => {
+    const { deps, comments, store } = await harness({
+      publish: true,
+      report: cannedReport({
+        findings: [],
+        verification: { attempted: 1, confirmed: 0, rejected: 1, errors: [] },
+      }),
+    });
+    const result = await reviewPullRequest(deps, REF);
+    expect(result.status).toBe("ok");
+    expect(result.reason).toContain("no confirmed finding");
+    expect(comments).toHaveLength(0);
+    // The SHA is still recorded: the review happened.
+    expect((await store.get("octo/demo", 42))?.headSha).toBe(HEAD);
+  });
+});
+
+describe("ReviewStore", () => {
+  test("persists entries across instances", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ntreview-store-"));
+    dirs.push(dir);
+    const path = join(dir, "nested", "state.json");
+    const first = new ReviewStore(path);
+    expect(await first.get("o/r", 1)).toBeUndefined();
+    await first.set("o/r", 1, HEAD, BASE, false);
+    const second = new ReviewStore(path);
+    expect((await second.get("o/r", 1))?.headSha).toBe(HEAD);
+    expect(await second.get("o/r", 2)).toBeUndefined();
+  });
+});
+
+test("switching from dry-run to publication reviews the same SHA once", async () => {
+  const { deps, comments } = await harness();
+  expect((await reviewPullRequest(deps, REF)).status).toBe("dry-run");
+  deps.publish = true;
+  expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+  expect((await reviewPullRequest(deps, REF)).status).toBe("skipped");
+  expect(comments).toHaveLength(1);
+});
+
+test("do not publish or mark reviewed when a PR moves during verification", async () => {
+  const data = { head: { sha: HEAD }, base: { sha: BASE, ref: "main" }, draft: false };
+  const { deps, comments, store } = await harness({ publish: true, prData: data });
+  deps.runReview = async () => {
+    data.head.sha = OTHER;
+    return cannedReport();
+  };
+  expect((await reviewPullRequest(deps, REF)).status).toBe("stale");
+  expect(await store.get("octo/demo", 42)).toBeUndefined();
+  expect(comments).toHaveLength(0);
+});
+
+test("bare fetch reviews the merge base of diverged branches without storing a credential", async () => {
+  const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+  git(dir, "update-ref", "refs/pull/42/head", head);
+  git(dir, "switch", "-q", "-C", "main", base);
+  git(dir, "commit", "-q", "--allow-empty", "-m", "unrelated main change");
+  const baseSha = git(dir, "rev-parse", "HEAD").trim();
+  const { deps, reviewCalls } = await harness({
+    prData: { head: { sha: head }, base: { sha: baseSha, ref: "main" }, state: "open" },
+  });
+  const mirror = join(deps.cacheDir, "octo", "demo.git");
+  git(dir, "init", "-q", "--bare", mirror);
+  git(mirror, "config", "url." + dir + ".insteadOf", "https://github.com/octo/demo.git");
+  delete deps.ensureMirror;
+  delete deps.fetchRefs;
+  delete deps.mergeBase;
+  delete deps.hasObject;
+  deps.gitToken = "fixture-token";
+  const result = await reviewPullRequest(deps, { ...REF, headSha: head, baseSha });
+  expect(result.status).toBe("dry-run");
+  expect(reviewCalls[0]).toMatchObject({ repo: mirror, base, head });
+  expect(await readFile(join(mirror, "config"), "utf8")).not.toContain("fixture-token");
+});
