@@ -86,6 +86,14 @@ La commande cible la révision courante au traitement de l’événement. Elle r
 
 ## Dashboard local
 
+Avec Nook et Caddy déjà configurés, lancer `nook run` depuis la racine du dépôt
+puis ouvrir [NTReview](https://ntreview.localhost) ou l’URL annoncée par Nook.
+Le port interne est attribué au lancement. Le dashboard utilise les rapports
+locaux sans charger `.env`. Ctrl+C arrête cette session et retire sa route.
+Seul le dashboard passe par Nook. Le webhook GitHub garde son service séparé.
+
+### Lancement direct et import
+
 Le dashboard est un service HTTP séparé du webhook GitHub. Il écoute sur `127.0.0.1:8788` (loopback forcé) et ne nécessite aucun identifiant GitHub. L’interface en français affiche les statistiques et l’historique filtrable. Chaque rapport détaille les régressions, les verdicts GLM et les faux positifs signalés localement.
 
 ```sh

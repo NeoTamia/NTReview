@@ -1,0 +1,8 @@
+format_version = 1
+name = "ntreview"
+command = ["bun", "--no-env-file", "src/cli.ts", "dashboard", "--port", "{port}"]
+run_bind_address = "127.0.0.1"
+tls = true
+lan = false
+tailscale = false
+funnel = false

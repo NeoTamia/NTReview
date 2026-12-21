@@ -34,6 +34,8 @@ export interface DashboardConfig {
   dataDir: string;
   host: string;
   port: number;
+  /** Exact local route announced by Nook, if launched through Nook. */
+  nookUrl?: string;
   /** Optional GitHub cache dir to scan periodically for new reports. */
   githubCacheDir?: string;
   /** Scan interval in ms (default 30s). Set to 0 to disable. */
@@ -107,6 +109,11 @@ function annotatableKeys(report: ReviewReport | null): Set<string> {
 
 export function createDashboardServer(config: DashboardConfig): Server {
   const store = new DashboardStore(config.dataDir);
+  const nook = config.nookUrl ? new URL(config.nookUrl) : undefined;
+  if (nook && (nook.protocol !== "https:" || !nook.hostname.endsWith(".localhost")
+      || nook.username || nook.password || nook.pathname !== "/" || nook.search || nook.hash)) {
+    throw new Error("Expected an HTTPS .localhost origin for NOOK_URL");
+  }
   const sessions = new Map<string, Session>();
   const scanIntervalMs = config.scanIntervalMs ?? 30_000;
   let scanTimer: ReturnType<typeof setInterval> | null = null;
@@ -138,14 +145,18 @@ export function createDashboardServer(config: DashboardConfig): Server {
     return match?.[1] ?? null;
   }
 
-  /** Validate Host header against the configured listen address. */
-  function hostAllowed(req: IncomingMessage): boolean {
-    return /^(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$/i.test(req.headers.host ?? "");
-  }
-
-  function originAllowed(req: IncomingMessage): boolean {
-    const origin = req.headers.origin;
-    return !origin || origin === `http://${req.headers.host}`;
+  // Caddy normally rewrites Host to the loopback upstream. Forwarding
+  // headers may select the configured Nook origin, never supply a new one.
+  function requestOrigin(req: IncomingMessage): string | null {
+    const host = req.headers.host ?? "";
+    const loopback = /^(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$/i.test(host);
+    const forwarded = req.headers["x-forwarded-host"];
+    if (nook && (forwarded !== undefined || host === nook.host)) {
+      if (!loopback && host !== nook.host) return null;
+      if ((forwarded ?? host) !== nook.host || req.headers["x-forwarded-proto"] !== "https") return null;
+      return nook.origin;
+    }
+    return loopback ? `http://${host}` : null;
   }
 
   function checkCsrf(req: IncomingMessage): boolean {
@@ -196,7 +207,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
         sessions.set(newId, session);
         res.setHeader(
           "Set-Cookie",
-          `ntreview_session=${newId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}`,
+          `ntreview_session=${newId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${url.protocol === "https:" ? "; Secure" : ""}`,
         );
       }
       sendJson(res, 200, { csrfToken: session!.csrfToken });
@@ -236,10 +247,6 @@ export function createDashboardServer(config: DashboardConfig): Server {
 
     // --- POST /api/annotations — create or update an annotation -----------
     if (req.method === "POST" && path === "/api/annotations") {
-      if (!originAllowed(req)) {
-        sendError(res, 403, "origin not allowed");
-        return;
-      }
       if (!checkCsrf(req)) {
         sendError(res, 403, "invalid CSRF token");
         return;
@@ -290,10 +297,6 @@ export function createDashboardServer(config: DashboardConfig): Server {
     // --- DELETE /api/annotations/:id — cancel an annotation ---------------
     const cancelMatch = path.match(/^\/api\/annotations\/(.+)$/);
     if (req.method === "DELETE" && cancelMatch) {
-      if (!originAllowed(req)) {
-        sendError(res, 403, "origin not allowed");
-        return;
-      }
       if (!checkCsrf(req)) {
         sendError(res, 403, "invalid CSRF token");
         return;
@@ -381,11 +384,16 @@ export function createDashboardServer(config: DashboardConfig): Server {
 
   const server = createServer(async (req, res) => {
     try {
-      if (!hostAllowed(req)) {
+      const origin = requestOrigin(req);
+      if (!origin) {
         sendError(res, 403, "host not allowed");
         return;
       }
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      if (req.method !== "GET" && req.headers.origin !== undefined && req.headers.origin !== origin) {
+        sendError(res, 403, "origin not allowed");
+        return;
+      }
+      const url = new URL(req.url ?? "/", origin);
       if (url.pathname.startsWith("/api/")) {
         await handleApi(req, res, url);
       } else if (req.method === "GET") {

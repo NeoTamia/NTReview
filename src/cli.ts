@@ -232,6 +232,7 @@ async function dashboardCommand(args: string[], deps: CliDeps): Promise<number> 
     dataDir,
     host,
     port,
+    nookUrl: process.env.NOOK_URL,
     githubCacheDir: githubCacheDir ? resolve(githubCacheDir) : undefined,
   });
 

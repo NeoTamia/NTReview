@@ -10,3 +10,4 @@ coverage/
 *.sqlite*
 *.db*
 .ntreview/
+nook.local.toml

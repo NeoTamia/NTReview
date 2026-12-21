@@ -19,7 +19,12 @@ beforeEach(async () => {
   store = new DashboardStore(join(dir, "dashboard"));
   await mkdir(join(dir, "dashboard", "reports"), { recursive: true });
 
+  await listen();
+});
+
+async function listen(nookUrl?: string) {
   server = createDashboardServer({
+    nookUrl,
     dataDir: join(dir, "dashboard"),
     host: "127.0.0.1",
     port: 0,
@@ -32,7 +37,7 @@ beforeEach(async () => {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing test server address");
   baseUrl = `http://127.0.0.1:${address.port}`;
-});
+}
 
 afterEach(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -145,6 +150,46 @@ describe("dashboard server", () => {
   test("GET /api/reviews/:id returns 404 for unknown id", async () => {
     const res = await fetch(`${baseUrl}/api/reviews/nonexistent`);
     expect(res.status).toBe(404);
+  });
+
+  test("Nook accepts annotations only from its own HTTPS origin", async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const origin = "https://ntreview.localhost";
+    await listen(origin);
+    const reviewId = await seedReview();
+    const proxy = { "X-Forwarded-Host": "ntreview.localhost", "X-Forwarded-Proto": "https" };
+    const session = await fetch(`${baseUrl}/api/csrf`, { headers: proxy });
+    const cookie = session.headers.get("set-cookie") ?? "";
+    expect(cookie).toContain("; Secure");
+    const { csrfToken } = await session.json() as { csrfToken: string };
+    const headers = { ...proxy, Origin: origin, "X-CSRF-Token": csrfToken, Cookie: cookie.split(";")[0]! };
+    const mark = (override: Record<string, string>) => fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: { ...headers, ...override },
+      body: JSON.stringify({ reviewId, file: "src/a.ts", line: 3, kind: "false-positive", note: "" }),
+    });
+    expect((await mark({ Origin: "https://other.localhost" })).status).toBe(403);
+    expect((await mark({ "X-Forwarded-Host": "other.localhost" })).status).toBe(403);
+    expect((await mark({ "X-Forwarded-Proto": "http" })).status).toBe(403);
+    expect((await mark({ "X-CSRF-Token": "" })).status).toBe(403);
+    const res = await mark({});
+    expect(res.status).toBe(200);
+    const { id } = await res.json() as Annotation;
+    const url = `${baseUrl}/api/annotations/${encodeURIComponent(id)}`;
+    expect((await fetch(url, { method: "DELETE", headers })).status).toBe(200);
+  });
+
+  test("ignores forwarded origins outside Nook", async () => {
+    const { token, cookie } = await getCsrf();
+    const res = await fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: {
+        "X-Forwarded-Host": "ntreview.localhost", "X-Forwarded-Proto": "https",
+        Origin: "https://ntreview.localhost", "X-CSRF-Token": token, Cookie: cookie,
+      },
+      body: "{}",
+    });
+    expect(res.status).toBe(403);
   });
 
   test("rejects invalid Host header", async () => {
