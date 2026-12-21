@@ -1,11 +1,17 @@
 #!/usr/bin/env bun
 // NTReview command line entry point.
-//   review — local review of a Git repository between two revisions
-//   serve  — GitHub App webhook server (see README for the required env)
+//   review    — local review of a Git repository between two revisions
+//   serve     — GitHub App webhook server (see README for the required env)
+//   dashboard — local read-only dashboard for review history
+//   import    — import historical reports into the dashboard store
 import { writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { configFromEnv, createWebhookServer } from "./github/server.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "./pipeline.ts";
 import type { ReviewProvider, SessionMode } from "./provider.ts";
+import { createDashboardServer } from "./dashboard/server.ts";
+import { defaultDataDir, DashboardStore } from "./dashboard/store.ts";
+import { importGithubCache, importResultsFile, importSingleReport } from "./dashboard/import.ts";
 
 export interface CliDeps {
   providerFactory?: (mode: SessionMode, model: string) => ReviewProvider;
@@ -18,6 +24,8 @@ const USAGE = `NTReview — self-hosted pull request reviewer (models via your V
 Usage:
   ntreview review --repo PATH --base REV --head REV [options]
   ntreview serve [--port N] [--host H]
+  ntreview dashboard [--port N] [--host H] [--data DIR] [--github-cache DIR]
+  ntreview import (--from DIR | --github-cache DIR | --report FILE) [--data DIR]
 
 Review options:
   --goal TEXT           goal of the change, given to the reviewer
@@ -29,6 +37,18 @@ Review options:
   --max-findings N      maximum candidates to verify (default: 5)
   --out FILE            write the JSON report to FILE instead of stdout
 
+Dashboard options:
+  --port N              listen port (default: 8788)
+  --host H              listen address (default: 127.0.0.1)
+  --data DIR            dashboard data directory (default: ./.ntreview/dashboard)
+  --github-cache DIR    GitHub cache dir to scan for new reports
+
+Import options:
+  --from DIR            directory containing results.json + report files
+  --github-cache DIR    import from a GitHub App cache directory
+  --report FILE         import a single report JSON file
+  --data DIR            dashboard data directory (default: ./.ntreview/dashboard)
+
 Serve environment:
   NTREVIEW_WEBHOOK_SECRET            HMAC secret of the GitHub webhook (required)
   NTREVIEW_GITHUB_APP_ID             GitHub App id (required)
@@ -38,6 +58,11 @@ Serve environment:
   NTREVIEW_PUBLISH=1                 enable inline comment publication (default: dry-run)
   NTREVIEW_PORT / NTREVIEW_HOST      listen address (default 127.0.0.1:8787)
   NTREVIEW_MODEL / NTREVIEW_VERIFY_MODEL
+
+Dashboard environment:
+  NTREVIEW_DASHBOARD_PORT            listen port (default: 8788)
+  NTREVIEW_DASHBOARD_DATA            data directory (default: ./.ntreview/dashboard)
+  NTREVIEW_DASHBOARD_GITHUB_CACHE    GitHub cache dir to auto-scan
 `;
 
 function parseFlags(args: string[]): Record<string, string> {
@@ -175,6 +200,112 @@ async function serveCommand(args: string[], deps: CliDeps): Promise<number> {
   return 0;
 }
 
+async function dashboardCommand(args: string[], deps: CliDeps): Promise<number> {
+  const err = deps.stderr ?? ((text: string) => process.stderr.write(text));
+  let flags: Record<string, string>;
+  try {
+    flags = parseFlags(args);
+  } catch (error) {
+    err(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    return 2;
+  }
+
+  const dataDir = resolve(flags.data ?? process.env.NTREVIEW_DASHBOARD_DATA ?? defaultDataDir());
+  // Force loopback: the dashboard has no authentication and must never be
+  // exposed on a non-loopback interface.
+  const host = "127.0.0.1";
+  const port = Number(flags.port ?? process.env.NTREVIEW_DASHBOARD_PORT ?? 8788);
+  const githubCacheDir = flags["github-cache"] ?? process.env.NTREVIEW_DASHBOARD_GITHUB_CACHE
+    ?? process.env.NTREVIEW_CACHE_DIR ?? ".ntreview/cache";
+
+  if (flags.host && flags.host !== "127.0.0.1" && flags.host !== "localhost" && flags.host !== "::1") {
+    err("dashboard: refusing non-loopback host (the dashboard has no authentication)\n");
+    return 2;
+  }
+
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    err("dashboard: invalid port\n");
+    return 2;
+  }
+
+  const server = createDashboardServer({
+    dataDir,
+    host,
+    port,
+    githubCacheDir: githubCacheDir ? resolve(githubCacheDir) : undefined,
+  });
+
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      err(`ntreview dashboard listening on http://${host}:${port} (data: ${dataDir})\n`);
+    });
+    process.once("SIGINT", () => server.close(() => resolvePromise()));
+    process.once("SIGTERM", () => server.close(() => resolvePromise()));
+  });
+  return 0;
+}
+
+async function importCommand(args: string[], deps: CliDeps): Promise<number> {
+  const out = deps.stdout ?? ((text: string) => process.stdout.write(text));
+  const err = deps.stderr ?? ((text: string) => process.stderr.write(text));
+  let flags: Record<string, string>;
+  try {
+    flags = parseFlags(args);
+  } catch (error) {
+    err(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    return 2;
+  }
+
+  const dataDir = resolve(flags.data ?? process.env.NTREVIEW_DASHBOARD_DATA ?? defaultDataDir());
+  const store = new DashboardStore(dataDir);
+
+  let totalImported = 0;
+  let totalErrors = 0;
+
+  const printResult = (label: string, result: { imported: number; skipped: { path: string; reason: string }[]; errors: { path: string; reason: string }[] }) => {
+    out(`${label}: ${result.imported} imported, ${result.skipped.length} skipped, ${result.errors.length} error(s)\n`);
+    for (const s of result.skipped) err(`  skip: ${s.path} — ${s.reason}\n`);
+    for (const e of result.errors) err(`  error: ${e.path} — ${e.reason}\n`);
+    totalImported += result.imported;
+    totalErrors += result.errors.length;
+  };
+
+  if (flags.from) {
+    const result = await importResultsFile({
+      sourceDir: resolve(flags.from),
+      store,
+      source: "import",
+    });
+    printResult(`import --from ${flags.from}`, result);
+  }
+
+  if (flags["github-cache"]) {
+    const result = await importGithubCache({
+      cacheDir: resolve(flags["github-cache"]),
+      store,
+    });
+    printResult(`import --github-cache ${flags["github-cache"]}`, result);
+  }
+
+  if (flags.report) {
+    const result = await importSingleReport({
+      reportPath: resolve(flags.report),
+      store,
+      source: "cli",
+    });
+    printResult(`import --report ${flags.report}`, result);
+  }
+
+  if (!flags.from && !flags["github-cache"] && !flags.report) {
+    err("import requires --from DIR, --github-cache DIR or --report FILE\n\n" + USAGE);
+    return 2;
+  }
+
+  out(`Total: ${totalImported} imported, ${totalErrors} error(s). Data: ${dataDir}\n`);
+  return totalErrors > 0 ? 1 : 0;
+}
+
 export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
   const err = deps.stderr ?? ((text: string) => process.stderr.write(text));
   const [command, ...rest] = argv;
@@ -184,6 +315,8 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   }
   if (command === "review") return reviewCommand(rest, deps);
   if (command === "serve") return serveCommand(rest, deps);
+  if (command === "dashboard") return dashboardCommand(rest, deps);
+  if (command === "import") return importCommand(rest, deps);
   err(USAGE);
   return command === undefined || command === "--help" || command === "-h" ? 0 : 2;
 }

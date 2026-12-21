@@ -1,0 +1,333 @@
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Server } from "node:http";
+import { createDashboardServer } from "../src/dashboard/server.ts";
+import { DashboardStore } from "../src/dashboard/store.ts";
+import { entryFromReport } from "../src/dashboard/types.ts";
+import type { ReviewReport } from "../src/pipeline.ts";
+import type { Annotation, ReviewEntry } from "../src/dashboard/types.ts";
+
+let dir: string;
+let server: Server;
+let baseUrl: string;
+let store: DashboardStore;
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "ntreview-server-test-"));
+  store = new DashboardStore(join(dir, "dashboard"));
+  await mkdir(join(dir, "dashboard", "reports"), { recursive: true });
+
+  server = createDashboardServer({
+    dataDir: join(dir, "dashboard"),
+    host: "127.0.0.1",
+    port: 0,
+    scanIntervalMs: 0, // disable background scan in tests
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing test server address");
+  baseUrl = `http://127.0.0.1:${address.port}`;
+});
+
+afterEach(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await rm(dir, { recursive: true, force: true });
+});
+
+function makeReport(): ReviewReport {
+  return {
+    status: "ok",
+    repo: "test-repo",
+    base: "a".repeat(40),
+    head: "b".repeat(40),
+    model: "mistral-5-0-flash",
+    verifyModel: "zai-glm-5-3",
+    diff: { files: ["src/a.ts"], addedLines: 10, truncated: false, chars: 500 },
+    snapshot: { files: 5, bytes: 1000, skipped: [] },
+    review: {
+      routing: { deep: false, changedLines: 10, secondPass: null },
+      tests: [],
+      passes: [{ model: "mistral-5-0-flash", inspections: 5, submissions: 1 }],
+      candidates: [{ file: "src/a.ts", line: 3, problem: "p", example: "e", suggestion: "s" }],
+      invalid: [],
+      inspections: [],
+      droppedByCap: 0,
+    },
+    compatibilityRisks: [],
+    verification: { verdicts: [], attempted: 1, confirmed: 1, rejected: 0, errors: [] },
+    findings: [{ file: "src/a.ts", line: 3, problem: "p", example: "e", suggestion: "s", verification: "v" }],
+  };
+}
+
+async function seedReview(): Promise<string> {
+  const report = makeReport();
+  const entry = entryFromReport(report, {
+    source: "import",
+    repo: "test-repo",
+    prNumber: 1,
+    reviewedAt: "2026-01-01T00:00:00Z",
+    reportPath: "reports/test.json",
+  });
+  await writeFile(join(dir, "dashboard", "reports", "test.json"), JSON.stringify(report));
+  await store.upsertReview(entry);
+  return entry.id;
+}
+
+async function getCsrf(): Promise<{ token: string; cookie: string }> {
+  const res = await fetch(`${baseUrl}/api/csrf`);
+  const data = (await res.json()) as { csrfToken: string };
+  const cookie = res.headers.get("set-cookie")?.split(";")[0] ?? "";
+  return { token: data.csrfToken, cookie };
+}
+
+interface StatsResponse {
+  totalReviews: number;
+  totalConfirmed: number;
+  totalRisks: number;
+  totalRejected: number;
+  totalErrors: number;
+  totalFalsePositives: number;
+  totalTokens: number | null;
+  totalDurationSeconds: number | null;
+}
+
+interface ReviewsResponse {
+  reviews: (ReviewEntry & { falsePositives: number })[];
+}
+
+interface DetailResponse {
+  entry: ReviewEntry;
+  report: ReviewReport | null;
+  annotations: Annotation[];
+}
+
+describe("dashboard server", () => {
+  test("GET / serves the HTML dashboard", async () => {
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const text = await res.text();
+    expect(text).toContain("NTReview");
+  });
+
+  test("GET /api/stats returns aggregate metrics", async () => {
+    await seedReview();
+    const res = await fetch(`${baseUrl}/api/stats`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as StatsResponse;
+    expect(data.totalReviews).toBe(1);
+    expect(data.totalConfirmed).toBe(1);
+  });
+
+  test("GET /api/reviews lists reviews", async () => {
+    await seedReview();
+    const res = await fetch(`${baseUrl}/api/reviews`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as ReviewsResponse;
+    expect(data.reviews.length).toBe(1);
+  });
+
+  test("GET /api/reviews/:id returns detail with report", async () => {
+    const id = await seedReview();
+    const res = await fetch(`${baseUrl}/api/reviews/${encodeURIComponent(id)}`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as DetailResponse;
+    expect(data.entry.id).toBe(id);
+    expect(data.report).not.toBeNull();
+    expect(data.report!.findings.length).toBe(1);
+  });
+
+  test("GET /api/reviews/:id returns 404 for unknown id", async () => {
+    const res = await fetch(`${baseUrl}/api/reviews/nonexistent`);
+    expect(res.status).toBe(404);
+  });
+
+  test("rejects invalid Host header", async () => {
+    const res = await fetch(`${baseUrl}/api/stats`, {
+      headers: { Host: "evil.example.com" },
+    });
+    expect(res.status).toBe(403);
+  });
+
+  test("POST /api/annotations requires CSRF token", async () => {
+    const id = await seedReview();
+    const res = await fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        reviewId: id,
+        file: "src/a.ts",
+        line: 3,
+        kind: "false-positive",
+        note: "test",
+      }),
+    });
+    expect(res.status).toBe(403);
+  });
+
+  test("rejects a different loopback origin even with valid CSRF credentials", async () => {
+    const id = await seedReview();
+    const { token, cookie } = await getCsrf();
+    const res = await fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: { Origin: "http://127.0.0.1:42", "X-CSRF-Token": token, Cookie: cookie },
+      body: JSON.stringify({ reviewId: id, file: "src/a.ts", line: 3, kind: "false-positive" }),
+    });
+    expect(res.status).toBe(403);
+  });
+
+  test("serves the dashboard with a matching script nonce", async () => {
+    const res = await fetch(baseUrl);
+    const html = await res.text();
+    const nonce = html.match(/<script nonce="([^"]+)">/)?.[1];
+    expect(nonce).toBeTruthy();
+    expect(res.headers.get("content-security-policy")).toContain(`script-src 'nonce-${nonce}'`);
+  });
+
+  test("POST /api/annotations works with CSRF token", async () => {
+    const id = await seedReview();
+    const { token, cookie } = await getCsrf();
+    const res = await fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": token,
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        reviewId: id,
+        file: "src/a.ts",
+        line: 3,
+        kind: "false-positive",
+        note: "not a real bug",
+      }),
+    });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as Annotation;
+    expect(data.kind).toBe("false-positive");
+    expect(data.note).toBe("not a real bug");
+  });
+
+  test("POST /api/annotations rejects file:line not in confirmed findings", async () => {
+    const id = await seedReview();
+    const { token, cookie } = await getCsrf();
+    const res = await fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": token,
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        reviewId: id,
+        file: "src/other.ts",
+        line: 99,
+        kind: "false-positive",
+        note: "test",
+      }),
+    });
+    expect(res.status).toBe(400);
+    const data = (await res.json()) as { error: string };
+    expect(data.error).toContain("not a confirmed finding");
+  });
+
+  test("POST /api/annotations rejects path traversal in file", async () => {
+    const id = await seedReview();
+    const { token, cookie } = await getCsrf();
+    const res = await fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": token,
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        reviewId: id,
+        file: "../../../etc/passwd",
+        line: 1,
+        kind: "false-positive",
+        note: "test",
+      }),
+    });
+    expect(res.status).toBe(400);
+  });
+
+  test("DELETE /api/annotations/:id cancels annotation", async () => {
+    const id = await seedReview();
+    const { token, cookie } = await getCsrf();
+
+    // Create annotation
+    const createRes = await fetch(`${baseUrl}/api/annotations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": token,
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        reviewId: id,
+        file: "src/a.ts",
+        line: 3,
+        kind: "false-positive",
+        note: "test",
+      }),
+    });
+    const annotation = (await createRes.json()) as Annotation;
+
+    // Cancel it
+    const deleteRes = await fetch(
+      `${baseUrl}/api/annotations/${encodeURIComponent(annotation.id)}`,
+      {
+        method: "DELETE",
+        headers: { "X-CSRF-Token": token, Cookie: cookie },
+      },
+    );
+    expect(deleteRes.status).toBe(200);
+    const data = (await deleteRes.json()) as Annotation;
+    expect(data.cancelledAt).not.toBeNull();
+  });
+
+  test("static file serving does not expose files outside public dir", async () => {
+    // The URL parser normalizes plain ../ away before the request reaches the
+    // server. Verify that traversal attempts never return file contents.
+    const res = await fetch(`${baseUrl}/../etc/passwd`);
+    expect(res.status).not.toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain("root:");
+  });
+
+  test("non-GET non-API returns 405", async () => {
+    const res = await fetch(`${baseUrl}/`, { method: "POST" });
+    expect(res.status).toBe(405);
+  });
+
+  test("security headers are present on static files", async () => {
+    const res = await fetch(`${baseUrl}/`);
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    expect(res.headers.get("content-security-policy")).toBeTruthy();
+  });
+
+  test("stats counts failed sessions as errors", async () => {
+    const report = makeReport();
+    report.status = "error";
+    report.error = "Review session failed";
+    report.findings = [];
+    report.verification = { verdicts: [], attempted: 0, confirmed: 0, rejected: 0, errors: [] };
+    const entry = entryFromReport(report, {
+      source: "import",
+      repo: "test-repo",
+      reviewedAt: "2026-01-01T00:00:00Z",
+    });
+    await store.upsertReview(entry);
+
+    const res = await fetch(`${baseUrl}/api/stats`);
+    const data = (await res.json()) as StatsResponse;
+    expect(data.totalErrors).toBe(1);
+  });
+});

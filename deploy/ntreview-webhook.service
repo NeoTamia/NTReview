@@ -1,0 +1,21 @@
+[Unit]
+Description=NTReview GitHub App webhook server
+After=network.target
+
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=%h/Dev/NeoTamia/NTReview
+EnvironmentFile=%h/Dev/NeoTamia/NTReview/.env
+ExecStart=/usr/bin/env bun --no-env-file src/cli.ts serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/Dev/NeoTamia/NTReview/.ntreview
+ReadWritePaths=%h/.vibe
+
+[Install]
+WantedBy=default.target

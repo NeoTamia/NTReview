@@ -84,6 +84,32 @@ Activez la permission **Issues** en lecture et abonnez l’application à [Issue
 
 La commande cible la révision courante au traitement de l’événement. Elle relance une analyse complète après une review simple, avec un rapport distinct suffixé `-deep.json`. Les demandes répétées sur la même paire de révisions sont ignorées après une analyse à deux passes réussie, y compris si elle était automatique. En publication, les lignes déjà commentées et enregistrées pour ces révisions sont ignorées. La commande respecte le mode dry-run.
 
+## Dashboard local
+
+Le dashboard est un service HTTP séparé du webhook GitHub. Il écoute sur `127.0.0.1:8788` (loopback forcé) et ne nécessite aucun identifiant GitHub. L’interface en français affiche les statistiques et l’historique filtrable. Chaque rapport détaille les régressions, les verdicts GLM et les faux positifs signalés localement.
+
+```sh
+# Importer les rapports historiques (idempotent, originaux préservés)
+bun src/cli.ts import --from .ntreview/selective-20261221
+bun src/cli.ts import --github-cache .ntreview/cache
+
+# Lancer le dashboard
+bun src/cli.ts dashboard
+# Ouvrir http://127.0.0.1:8788
+```
+
+Les nouvelles reviews GitHub apparaissent automatiquement (scan périodique du cache). Les durées proviennent du lot ou des fichiers `*.timing.json`. Le nombre de tokens hors cache vient de `usage.json` ou des champs du lot importé. Quand une mesure n'est pas disponible, le dashboard affiche « indisponible » au lieu d'inventer une valeur.
+
+Les annotations (faux positifs) sont stockées dans `.ntreview/dashboard/annotations.json` et ne quittent jamais la machine. Seuls les `file:line` présents dans les findings confirmés ou les risques de compatibilité peuvent être annotés. Les rejets GLM (verdict `reject`) sont affichés séparément des annotations humaines.
+
+| Variable | Rôle |
+| --- | --- |
+| `NTREVIEW_DASHBOARD_PORT` | Port d'écoute (défaut : 8788) |
+| `NTREVIEW_DASHBOARD_DATA` | Répertoire de données (défaut : `./.ntreview/dashboard`) |
+| `NTREVIEW_DASHBOARD_GITHUB_CACHE` | Cache GitHub à scanner automatiquement |
+
+Voir [deploy/README.md](deploy/README.md) pour la procédure de déploiement systemd --user + Caddy.
+
 ## Fonctionnement et limites
 
 - NTReview lit les objets Git sans checkout ni exécution des tests du projet. Les modèles reçoivent le diff et des extraits de tests sélectionnés par heuristique. L’outil MCP de consultation travaille sur une copie en lecture seule de la révision examinée. Chaque session dispose de 20 consultations et de 60 000 caractères au total.

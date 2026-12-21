@@ -7,6 +7,8 @@
   "scripts": {
     "review": "bun src/cli.ts review",
     "serve": "bun src/cli.ts serve",
+    "dashboard": "bun src/cli.ts dashboard",
+    "import": "bun src/cli.ts import",
     "handshake": "bun scripts/acp-handshake.ts",
     "test": "bun test",
     "check": "tsc --noEmit"

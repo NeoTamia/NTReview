@@ -1,0 +1,127 @@
+# Déployer NTReview sur un PC Linux
+
+Le dashboard écoute sur `127.0.0.1:8788`. Le webhook écoute sur `127.0.0.1:8787`.
+Caddy transmet uniquement les requêtes `POST /webhook` reçues en HTTPS.
+Les services tournent sous le compte de l’utilisateur connecté à Mistral Vibe.
+Le mode dry-run laisse les résultats sur le PC.
+
+## 1. Préparer le compte et les dossiers
+
+Utiliser un compte Linux avec une session systemd utilisateur active, Bun ≥ 1.2
+et `vibe-acp` dans le PATH. Pour recevoir les événements GitHub, prévoir Caddy,
+un domaine qui pointe vers la machine et un accès HTTPS entrant.
+
+```sh
+cd ~/Dev/NeoTamia/NTReview
+bun install --frozen-lockfile
+bun run check
+bun test
+install -d -m 700 .ntreview .ntreview/dashboard
+bun run handshake
+```
+
+Le dernier contrôle vérifie la connexion ACP et le modèle sans envoyer de prompt.
+La session Vibe et le trousseau doivent rester accessibles au service. Si le PC
+se met en veille, le webhook devient indisponible.
+
+## 2. Essayer le dashboard sans identifiants GitHub
+
+```sh
+# Facultatif, si le lot historique existe sur cette machine
+bun src/cli.ts import --from .ntreview/selective-20261221
+
+# Le cache GitHub est aussi détecté automatiquement toutes les 30 secondes
+bun --no-env-file src/cli.ts dashboard
+```
+
+Ouvrir [le dashboard](http://127.0.0.1:8788) puis arrêter le processus avec
+Ctrl+C avant de lancer son service. Pour un accès distant, utiliser
+`ssh -N -L 8788:127.0.0.1:8788 user@hote` sur le poste client.
+**Ne pas exposer le dashboard sur Internet.** Il ne demande aucune authentification.
+
+L’import conserve les originaux et déduplique les rapports par source, dépôt,
+PR, révisions et mode. Les copies et les annotations restent dans
+`.ntreview/dashboard`. Les fichiers `*.timing.json` donnent la durée des
+nouvelles reviews. Le nombre de tokens reste indisponible si le rapport
+n’est pas accompagné de mesures de consommation.
+
+## 3. Configurer la GitHub App en lecture seule
+
+Installer l’application sur les dépôts choisis. Accorder **Contents** et
+**Pull requests** en lecture et souscrire à `pull_request`. Pour autoriser
+`/review deep`, ajouter **Issues** en lecture et souscrire à `issue_comment`.
+Choisir le format JSON et l’URL `https://votre-domaine.example/webhook`.
+Configurer un secret partagé pour la signature HMAC et générer la clé privée de l’application.
+
+```sh
+test -e .env || install -m 600 deploy/env.example .env
+chmod 600 .env
+# Adapter le chemin source à la clé téléchargée
+install -m 600 /chemin/vers/la-cle.pem .ntreview/github-app.pem
+```
+
+Renseigner `NTREVIEW_WEBHOOK_SECRET` et `NTREVIEW_GITHUB_APP_ID` dans `.env`.
+Vérifier `NTREVIEW_GITHUB_PRIVATE_KEY_PATH`. Les chemins sont relatifs au dossier du
+projet. Laisser **`NTREVIEW_PUBLISH=0`**. La publication nécessite à la fois
+`NTREVIEW_PUBLISH=1` et le droit d’écriture sur **Pull requests**.
+
+Tester avec `bun run serve`. Dans un autre terminal, vérifier
+`curl -fsS http://127.0.0.1:8787/health`, puis arrêter le processus avec Ctrl+C.
+
+## 4. Installer les services systemd utilisateur
+
+Si le projet est ailleurs que dans `~/Dev/NeoTamia/NTReview`, adapter
+`WorkingDirectory`, `ReadWritePaths` et `EnvironmentFile` dans les unités copiées.
+
+```sh
+install -d ~/.config/systemd/user
+install -m 644 deploy/ntreview-*.service ~/.config/systemd/user/
+systemd-analyze --user verify ~/.config/systemd/user/ntreview-*.service
+systemctl --user daemon-reload
+systemctl --user enable --now ntreview-dashboard ntreview-webhook
+systemctl --user status ntreview-dashboard ntreview-webhook
+```
+
+Le webhook lit `.env` et peut écrire dans `.ntreview` et `~/.vibe`.
+Le dashboard ignore `.env` pour éviter de charger les secrets GitHub.
+Il peut écrire dans `.ntreview/dashboard`. Si le cache du webhook change,
+aligner les chemins avec `systemctl --user edit ntreview-dashboard` et redémarrer
+le service. Exemple de configuration pour les valeurs par défaut
+
+```ini
+[Service]
+Environment=NTREVIEW_DASHBOARD_PORT=8788
+Environment=NTREVIEW_DASHBOARD_GITHUB_CACHE=.ntreview/cache
+```
+
+## 5. Raccorder Caddy et vérifier le routage
+
+Intégrer le bloc de [Caddyfile](Caddyfile) dans la configuration existante en
+remplaçant `review.example.com` par le domaine choisi. Conserver les autres sites.
+
+```sh
+sudoedit /etc/caddy/Caddyfile
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+curl -fsS http://127.0.0.1:8788/api/stats
+curl -fsS http://127.0.0.1:8787/health
+
+# Ces quatre requêtes GET doivent toutes renvoyer 404
+for path in / /api/reviews /health /webhook; do
+  curl -sS -o /dev/null -w "%{http_code}\n" "https://votre-domaine.example$path"
+done
+journalctl --user -u ntreview-dashboard -u ntreview-webhook -f
+```
+
+Vérifier la livraison signée dans GitHub, puis contrôler le rapport de la
+première PR dans le dashboard après actualisation. En dry-run, aucun commentaire
+ne doit apparaître sur GitHub.
+
+## Arrêter les services
+
+```sh
+systemctl --user disable --now ntreview-dashboard ntreview-webhook
+```
+
+Retirer également le bloc du domaine de Caddy et valider avant de recharger.
+Les données locales sont conservées.

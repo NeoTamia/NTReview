@@ -75,6 +75,7 @@ async function defaultHandleEvent(event: PullRequestEvent, config: WebhookConfig
     event.installationId,
   );
   const store = new ReviewStore(config.statePath);
+  const startTime = Date.now() / 1000;
   const result = await reviewPullRequest(
     {
       octokit,
@@ -89,6 +90,20 @@ async function defaultHandleEvent(event: PullRequestEvent, config: WebhookConfig
         const suffix = event.action === "deep" ? "-deep" : "";
         const output = join(dir, `${event.number}-${report.head}${suffix}.json`);
         await writeFile(output, JSON.stringify(report, null, 2), { mode: 0o600 });
+        // Write a timing sidecar so the dashboard can show real duration
+        // without re-running the review.
+        const endTime = Date.now() / 1000;
+        const timing = {
+          start: startTime,
+          end: endTime,
+          elapsed: endTime - startTime,
+          code: report.status === "ok" ? 0 : 1,
+        };
+        await writeFile(
+          output.replace(/\.json$/, ".timing.json"),
+          JSON.stringify(timing),
+          { mode: 0o600 },
+        );
         console.error(`[ntreview] report saved to ${output}`);
       },
     },
