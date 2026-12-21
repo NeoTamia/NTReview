@@ -142,3 +142,25 @@ describe("review-mcp stdio server", () => {
     ]);
   });
 });
+
+test("the verification MCP tool advertises and records compatibility decisions", async () => {
+  const dir = await makeWorkDir();
+  const client = await connect(dir, "verify");
+  const decision = {
+    file: "a.ts",
+    line: 2,
+    verdict: "compatibility",
+    reason: "Legacy client depends on the default",
+  };
+  try {
+    const tool = (await client.listTools()).tools.find((t) => t.name === TOOL_SUBMIT_VERDICT);
+    expect(tool?.inputSchema.properties?.verdict).toMatchObject({
+      enum: ["confirm", "compatibility", "reject"],
+    });
+    const result = await client.callTool({ name: TOOL_SUBMIT_VERDICT, arguments: decision });
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(await readFile(join(dir, "submissions.jsonl"), "utf8"))).toEqual(decision);
+  } finally {
+    await client.close();
+  }
+});

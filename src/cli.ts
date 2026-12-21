@@ -21,7 +21,7 @@ Usage:
 
 Review options:
   --goal TEXT           goal of the change, given to the reviewer
-  --model ALIAS         review model (default: mistral-5-0-flash)
+  --model ALIAS         primary model (default: mistral-5-0-flash, DeepSeek on empty)
   --verify-model ALIAS  verification model (default: zai-glm-5-3)
   --review-timeout MS   review session budget (default: 360000)
   --verify-timeout MS   per-finding verification budget (default: 240000)
@@ -79,12 +79,14 @@ function summarize(report: ReviewReport): string {
     `revisions: ${short(report.base)}..${short(report.head)}`,
     `diff: ${report.diff.files.length} file(s), ${report.diff.addedLines} added line(s)${report.diff.truncated ? " (truncated)" : ""}`,
     `snapshot: ${report.snapshot.files} file(s), ${report.snapshot.skipped.length} skipped`,
-    `review (${report.model}): ${report.review.candidates.length} candidate(s), ${report.review.invalid.length} invalid submission(s), ${report.review.inspections.length} inspection(s)`,
-    `verification (${report.verifyModel}): ${report.verification.confirmed} confirmed, ${report.verification.rejected} rejected, ${report.verification.errors.length} error(s)`,
+    `review (${report.review.passes.map((p) => p.model).join(" → ") || report.model}): ${report.review.candidates.length} candidate(s), ${report.review.invalid.length} invalid submission(s), ${report.review.inspections.length} inspection(s)`,
+    `verification (${report.verifyModel}): ${report.verification.confirmed} confirmed, ${report.compatibilityRisks.length} compatibility risk(s), ${report.verification.rejected} rejected, ${report.verification.errors.length} error(s)`,
   ];
   for (const finding of report.findings) {
     lines.push(`finding: ${finding.file}:${finding.line} — ${finding.problem}`);
   }
+  for (const risk of report.compatibilityRisks)
+    lines.push(`compatibility: ${risk.file}:${risk.line} — ${risk.verification}`);
   if (report.error) lines.push(`error: ${report.error}`);
   return lines.join("\n") + "\n";
 }

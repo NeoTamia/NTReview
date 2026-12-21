@@ -78,12 +78,12 @@ async function defaultHandleEvent(event: PullRequestEvent, config: WebhookConfig
       cacheDir: config.cacheDir,
       publish: config.publish,
       reviewOptions: { model: config.model, verifyModel: config.verifyModel },
-      saveDryRun: async (report) => {
+      saveReport: async (report) => {
         const dir = join(config.cacheDir, "reports", owner, repo);
         await mkdir(dir, { recursive: true, mode: 0o700 });
         const output = join(dir, `${event.number}-${event.headSha}.json`);
         await writeFile(output, JSON.stringify(report, null, 2), { mode: 0o600 });
-        console.error(`[ntreview] dry-run report saved to ${output}`);
+        console.error(`[ntreview] report saved to ${output}`);
       },
     },
     {

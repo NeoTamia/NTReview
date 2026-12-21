@@ -54,7 +54,12 @@ describe("runReview pipeline", () => {
       ...VALID_FINDING,
       verification: "reproduced on the base revision",
     });
-    expect(report.verification).toEqual({ attempted: 1, confirmed: 1, rejected: 0, errors: [] });
+    expect(report.verification).toMatchObject({
+      attempted: 1,
+      confirmed: 1,
+      rejected: 0,
+      errors: [],
+    });
 
     // The review prompt carries the skill, the diff and the qualified tool names.
     const reviewReq = review.requests[0]!;
@@ -101,6 +106,7 @@ describe("runReview pipeline", () => {
     expect(report.status).toBe("error");
     expect(report.error).toContain("Review session failed");
     expect(report.error).toContain("boom");
+    expect(review.requests).toHaveLength(1);
     expect(report.findings).toEqual([]);
     expect(verify.requests).toHaveLength(0);
   });
@@ -167,7 +173,12 @@ describe("runReview pipeline", () => {
     });
     expect(report.status).toBe("ok");
     expect(report.findings).toEqual([]);
-    expect(report.verification).toEqual({ attempted: 1, confirmed: 0, rejected: 1, errors: [] });
+    expect(report.verification).toMatchObject({
+      attempted: 1,
+      confirmed: 0,
+      rejected: 1,
+      errors: [],
+    });
   });
 
   test("no candidate means no verification session", async () => {
@@ -274,6 +285,118 @@ describe("runReview pipeline", () => {
     expect(report.status).toBe("error");
     expect(report.review.candidates).toEqual([]);
     expect(report.review.invalid).toHaveLength(3);
+    expect(review.requests).toHaveLength(1);
     expect(report.findings).toEqual([]);
   });
+});
+
+describe("independent review and verification records", () => {
+  const deepseek = "deepseek-v4-1-flash-1017";
+  test("DeepSeek gets the same evidence in a fresh session after an empty review, then GLM verifies", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const provider = new FakeProvider({
+      review: ({ model }) => (model === deepseek ? [VALID_FINDING] : []),
+      verify: () => [
+        { file: VALID_FINDING.file, line: 2, verdict: "confirm", reason: "fails on the last seat" },
+      ],
+    });
+    const report = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+    expect(report.status).toBe("ok");
+    expect(provider.requests.map((r) => r.model)).toEqual([
+      "mistral-5-0-flash",
+      deepseek,
+      "zai-glm-5-3",
+    ]);
+    expect(provider.requests[0]!.prompt).toEqual(provider.requests[1]!.prompt);
+    expect(new Set(provider.requests.map((r) => r.workDir)).size).toBe(3);
+    expect(report.review.passes.map((p) => p.submissions)).toEqual([0, 1]);
+    expect(report.review.tests[0]?.file).toBe("src/limits.test.ts");
+    expect(report.findings[0]?.verification).toBe("fails on the last seat");
+  });
+
+  test("DeepSeek as the primary model never retries itself", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const provider = new FakeProvider();
+    const result = await runReview({
+      repo: dir,
+      base,
+      head,
+      model: deepseek,
+      providerFactory: () => provider,
+    });
+    expect(result.status).toBe("ok");
+    expect(provider.requests).toHaveLength(1);
+  });
+
+  test("a failed second pass cannot produce a clean result", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const provider = new FakeProvider({
+      review: ({ model }) => (model === deepseek ? new Error("unavailable") : []),
+    });
+    const result = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+    expect(result.status).toBe("error");
+    expect(result.error).toContain(deepseek);
+    expect(result.findings).toEqual([]);
+  });
+
+  test("risks and rejections retain distinct evidence and never enter findings", async () => {
+    const { dir, base, head } = await makeRepo({ "lib.ts": "old" }, { "lib.ts": "new\nmore\n" });
+    const provider = new FakeProvider({
+      review: () => [1, 2].map((line) => ({ ...VALID_FINDING, file: "lib.ts", line })),
+      verify: ({ finding }) => [
+        finding!.line === 1
+          ? {
+              file: "lib.ts",
+              line: 1,
+              verdict: "compatibility",
+              reason: "old consumers may need an explicit loader",
+            }
+          : { file: "lib.ts", line: 2, verdict: "reject", reason: "pre-existing behavior" },
+      ],
+    });
+    const report = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+    expect(report.status).toBe("ok");
+    expect(report.review.passes).toHaveLength(1);
+    expect(report.findings).toEqual([]);
+    expect(report.compatibilityRisks).toHaveLength(1);
+    expect(report.compatibilityRisks[0]?.verification).toContain("explicit loader");
+    expect(report.verification).toMatchObject({ attempted: 2, rejected: 1, confirmed: 0 });
+    expect(report.verification.verdicts[1]).toEqual({
+      file: "lib.ts",
+      line: 2,
+      verdict: "reject",
+      reason: "pre-existing behavior",
+    });
+  });
+});
+
+test("late verification failure preserves prior decisions for audit but exposes no findings or risks", async () => {
+  const { dir, base, head } = await makeRepo(
+    { "lib.ts": "old" },
+    { "lib.ts": "first\nsecond\nthird\nfourth\n" },
+  );
+  const provider = new FakeProvider({
+    review: () => [1, 2, 3, 4].map((line) => ({ ...VALID_FINDING, file: "lib.ts", line })),
+    verify: ({ finding }) =>
+      finding!.line === 4
+        ? new Error("offline")
+        : [
+            {
+              file: "lib.ts",
+              line: finding!.line,
+              verdict: ["reject", "compatibility", "confirm"][finding!.line - 1],
+              reason: "decision " + finding!.line,
+            },
+          ],
+  });
+  const result = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+  expect(result.status).toBe("error");
+  expect(result.findings).toHaveLength(0);
+  expect(result.compatibilityRisks).toHaveLength(0);
+  expect(result.verification.verdicts.map((v) => v.reason)).toEqual([
+    "decision 1",
+    "decision 2",
+    "decision 3",
+  ]);
+  expect(result.verification.errors[0]).toContain("offline");
 });

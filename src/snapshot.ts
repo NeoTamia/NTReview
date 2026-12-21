@@ -43,6 +43,7 @@ export function isTestFile(path: string): boolean {
     /(^|\/)(tests?|__tests__)(\/|$)/i.test(path) ||
     /\.(test|spec)\.[a-z0-9]+$/i.test(path) ||
     /(^|\/)test_[^/]*\.py$/i.test(path) ||
+    /(?:Tests?|Spec|IT)\.(?:java|kt|kts)$/.test(path) ||
     /_test\.go$/i.test(path)
   );
 }

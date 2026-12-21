@@ -1,20 +1,18 @@
-// Review pipeline: resolve revisions, build the read-only snapshot and diff,
-// run one review session, validate every submission (schema + added-line
-// location), then verify each candidate in a SEPARATE session with the verify
-// model. Only confirmed findings are retained. Any session or verification
-// failure produces status "error" with no findings — an error is never
-// reported as an empty review.
+// Only a clean empty review triggers a second reviewer. Verify candidates
+// individually and retain the decisions even when a later session fails.
+// Publishable findings and compatibility risks require the whole batch to succeed.
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VibeAcpProvider } from "./acp.ts";
-import { relatedTestExcerpts } from "./evidence.ts";
+import { changedFlagContext, relatedTestExcerpts } from "./evidence.ts";
 import { diffRevisions, parseDiff, readSnapshot, resolveRevision } from "./git.ts";
-import { isAddedLine, parseFinding, parseVerdict, type Finding } from "./findings.ts";
+import { isAddedLine, parseFinding, parseVerdict, type Finding, type Verdict } from "./findings.ts";
 import { buildReviewPrompt, buildVerifyPrompt, excerptAround, loadSkill } from "./prompt.ts";
 import {
   DEFAULT_REVIEW_MODEL,
   DEFAULT_VERIFY_MODEL,
+  SECOND_REVIEW_MODEL,
   type ReviewProvider,
   type SessionMode,
 } from "./provider.ts";
@@ -36,9 +34,11 @@ export interface RunReviewOptions {
   skill?: string;
 }
 
-export interface ConfirmedFinding extends Finding {
+export interface ReviewedFinding extends Finding {
   verification: string;
 }
+
+export type ConfirmedFinding = ReviewedFinding;
 
 export interface ReviewReport {
   status: "ok" | "error";
@@ -50,12 +50,21 @@ export interface ReviewReport {
   diff: { files: string[]; addedLines: number; truncated: boolean; chars: number };
   snapshot: { files: number; bytes: number; skipped: { path: string; reason: string }[] };
   review: {
+    tests: { file: string; line: number; name: string }[];
+    passes: { model: string; inspections: number; submissions: number }[];
     candidates: Finding[];
     invalid: { error: string }[];
     inspections: TraceEntry[];
     droppedByCap: number;
   };
-  verification: { attempted: number; confirmed: number; rejected: number; errors: string[] };
+  compatibilityRisks: ReviewedFinding[];
+  verification: {
+    verdicts: Verdict[];
+    attempted: number;
+    confirmed: number;
+    rejected: number;
+    errors: string[];
+  };
   findings: ConfirmedFinding[];
   error?: string;
 }
@@ -85,8 +94,16 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     verifyModel,
     diff: { files: [], addedLines: 0, truncated: false, chars: 0 },
     snapshot: { files: 0, bytes: 0, skipped: [] },
-    review: { candidates: [], invalid: [], inspections: [], droppedByCap: 0 },
-    verification: { attempted: 0, confirmed: 0, rejected: 0, errors: [] },
+    review: {
+      tests: [],
+      passes: [],
+      candidates: [],
+      invalid: [],
+      inspections: [],
+      droppedByCap: 0,
+    },
+    compatibilityRisks: [],
+    verification: { verdicts: [], attempted: 0, confirmed: 0, rejected: 0, errors: [] },
     findings: [],
   };
   const work = await mkdtemp(join(tmpdir(), "ntreview-"));
@@ -120,18 +137,17 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       skipped: snapshot.skipped,
     };
     const tests = relatedTestExcerpts(snapshot.files, diff.text, parsed.files);
+    report.review.tests = tests.map(({ file, line, name }) => ({ file, line, name }));
+    const flagContext = changedFlagContext(snapshot.files, diff.text);
     const skill = options.skill ?? loadSkill();
     const snapshotJson = JSON.stringify({
       files: Object.fromEntries(snapshot.files),
       changed: parsed.files,
     });
 
-    // --- Review session -----------------------------------------------------
-    const reviewDir = join(work, "review");
-    await mkdir(reviewDir);
-    await writeFile(join(reviewDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
     const reviewPrompt = buildReviewPrompt({
       skill,
+      flagContext,
       diff: diff.text,
       diffTruncated: diff.truncated,
       tests,
@@ -140,55 +156,69 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       head: headSha,
       maxFindings,
     });
-    let reviewSession;
-    try {
-      reviewSession = await factory("review", model).runSession({
-        mode: "review",
-        model,
-        prompt: reviewPrompt,
-        workDir: reviewDir,
-        signal: AbortSignal.timeout(options.reviewTimeoutMs ?? 360_000),
-      });
-    } catch (error) {
-      return fail(report, `Review session failed: ${message(error)}`);
-    }
-    report.review.inspections = reviewSession.trace;
-
-    const candidates: Finding[] = [];
-    const seen = new Set<string>();
-    for (const raw of reviewSession.submissions) {
-      const parsedFinding = parseFinding(raw);
-      if (!parsedFinding.ok) {
-        report.review.invalid.push({ error: parsedFinding.error });
-        continue;
-      }
-      const finding = parsedFinding.value;
-      if (!isAddedLine(parsed.anchors, finding.file, finding.line)) {
-        report.review.invalid.push({
-          error: `Not an added line of the diff: ${finding.file}:${finding.line}`,
+    // A successful explicit empty result is the only trigger. Never retry
+    // invalid submissions or provider errors as if the first review were clean.
+    const models = model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
+    for (const [index, reviewer] of models.entries()) {
+      const workDir = join(work, index === 0 ? "review" : "review-second");
+      await mkdir(workDir);
+      await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
+      let session;
+      try {
+        session = await factory("review", reviewer).runSession({
+          mode: "review",
+          model: reviewer,
+          prompt: reviewPrompt,
+          workDir,
+          signal: AbortSignal.timeout(options.reviewTimeoutMs ?? 360_000),
         });
-        continue;
+      } catch (error) {
+        return fail(report, `Review session failed (${reviewer}): ${message(error)}`);
       }
-      const key = `${finding.file}:${finding.line}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      candidates.push(finding);
+      report.review.passes.push({
+        model: reviewer,
+        inspections: session.trace.length,
+        submissions: session.submissions.length,
+      });
+      report.review.inspections.push(...session.trace);
+      if (!session.submissions.length) continue;
+      const candidates = report.review.candidates;
+      const seen = new Set<string>();
+      for (const raw of session.submissions) {
+        const parsedFinding = parseFinding(raw);
+        if (!parsedFinding.ok) {
+          report.review.invalid.push({ error: parsedFinding.error });
+          continue;
+        }
+        const finding = parsedFinding.value;
+        if (!isAddedLine(parsed.anchors, finding.file, finding.line)) {
+          report.review.invalid.push({
+            error: `Not an added line of the diff: ${finding.file}:${finding.line}`,
+          });
+          continue;
+        }
+        const key = `${finding.file}:${finding.line}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        candidates.push(finding);
+      }
+      if (!candidates.length) return fail(report, "No valid finding submitted");
+      break;
     }
-    report.review.candidates = candidates;
-    if (candidates.length === 0) {
-      return report.review.invalid.length ? fail(report, "No valid finding submitted") : report;
-    }
+    const candidates = report.review.candidates;
     const capped = candidates.slice(0, maxFindings);
     report.review.droppedByCap = candidates.length - capped.length;
 
     // --- Independent verification, one separate session per candidate --------
-    const findings: ConfirmedFinding[] = [];
+    const findings: ReviewedFinding[] = [];
+    const risks: ReviewedFinding[] = [];
     for (const [index, finding] of capped.entries()) {
       const verifyDir = join(work, `verify-${index}`);
       await mkdir(verifyDir);
       await writeFile(join(verifyDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
       const verifyPrompt = buildVerifyPrompt({
         finding,
+        flagContext,
         diff: diff.text,
         excerpt: excerptAround(snapshot.files, finding.file, finding.line),
         tests,
@@ -230,14 +260,18 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           `Verification returned an invalid verdict for ${finding.file}:${finding.line}. No finding retained.`,
         );
       }
+      report.verification.verdicts.push(verdict.value);
       report.verification.attempted++;
       if (verdict.value.verdict === "confirm") {
         report.verification.confirmed++;
         findings.push({ ...finding, verification: verdict.value.reason });
+      } else if (verdict.value.verdict === "compatibility") {
+        risks.push({ ...finding, verification: verdict.value.reason });
       } else {
         report.verification.rejected++;
       }
     }
+    report.compatibilityRisks = risks;
     report.findings = findings;
     return report;
   } catch (error) {

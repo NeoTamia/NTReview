@@ -28,8 +28,16 @@ function cannedReport(overrides: Partial<ReviewReport> = {}): ReviewReport {
     verifyModel: "v",
     diff: { files: ["src/limits.ts"], addedLines: 1, truncated: false, chars: 100 },
     snapshot: { files: 2, bytes: 100, skipped: [] },
-    review: { candidates: [], invalid: [], inspections: [], droppedByCap: 0 },
-    verification: { attempted: 1, confirmed: 1, rejected: 0, errors: [] },
+    compatibilityRisks: [],
+    review: {
+      passes: [],
+      tests: [],
+      candidates: [],
+      invalid: [],
+      inspections: [],
+      droppedByCap: 0,
+    },
+    verification: { verdicts: [], attempted: 1, confirmed: 1, rejected: 0, errors: [] },
     findings: [
       {
         file: "src/limits.ts",
@@ -202,7 +210,7 @@ describe("reviewPullRequest", () => {
       publish: true,
       report: cannedReport({
         findings: [],
-        verification: { attempted: 1, confirmed: 0, rejected: 1, errors: [] },
+        verification: { verdicts: [], attempted: 1, confirmed: 0, rejected: 1, errors: [] },
       }),
     });
     const result = await reviewPullRequest(deps, REF);
@@ -270,4 +278,25 @@ test("bare fetch reviews the merge base of diverged branches without storing a c
   expect(result.status).toBe("dry-run");
   expect(reviewCalls[0]).toMatchObject({ repo: mirror, base, head });
   expect(await readFile(join(mirror, "config"), "utf8")).not.toContain("fixture-token");
+});
+
+test("publication keeps an audit report without posting compatibility risks or rejected cases", async () => {
+  const report = cannedReport();
+  report.compatibilityRisks.push({ ...report.findings[0]!, line: 7, problem: "advisory only" });
+  report.verification.verdicts.push({
+    file: "ignored.ts",
+    line: 42,
+    verdict: "reject",
+    reason: "rejected locally",
+  });
+  const { deps, comments } = await harness({ publish: true, report });
+  const saved: ReviewReport[] = [];
+  deps.saveReport = async (r) => {
+    saved.push(r);
+  };
+  expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+  expect(saved).toEqual([report]);
+  expect(comments[0]?.comments).toHaveLength(1);
+  expect(JSON.stringify(comments)).not.toContain("advisory only");
+  expect(JSON.stringify(comments)).not.toContain("rejected locally");
 });

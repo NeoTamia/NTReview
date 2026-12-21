@@ -12,7 +12,7 @@ export interface Finding {
 export interface Verdict {
   file: string;
   line: number;
-  verdict: "confirm" | "reject";
+  verdict: "confirm" | "compatibility" | "reject";
   reason: string;
 }
 
@@ -37,7 +37,7 @@ export const verdictInputSchema = {
   properties: {
     file: { type: "string" },
     line: { type: "integer" },
-    verdict: { type: "string", enum: ["confirm", "reject"] },
+    verdict: { type: "string", enum: ["confirm", "compatibility", "reject"] },
     reason: { type: "string", description: "Evidence for the decision" },
   },
   required: ["file", "line", "verdict", "reason"],
@@ -126,8 +126,12 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
   if (fileError) return { ok: false, error: fileError };
   const lineError = checkLine(record.line);
   if (lineError) return { ok: false, error: lineError };
-  if (record.verdict !== "confirm" && record.verdict !== "reject") {
-    return { ok: false, error: 'verdict must be "confirm" or "reject"' };
+  if (
+    record.verdict !== "confirm" &&
+    record.verdict !== "compatibility" &&
+    record.verdict !== "reject"
+  ) {
+    return { ok: false, error: 'verdict must be "confirm", "compatibility" or "reject"' };
   }
   const reasonError = checkString(record.reason, "reason", MAX_TEXT);
   if (reasonError) return { ok: false, error: reasonError };

@@ -69,7 +69,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       description:
         mode === "review"
           ? "Submit one finding on an added line of the new file, with a concrete example and a minimal fix."
-          : "Submit the verification verdict (confirm or reject) for the candidate finding, with the evidence.",
+          : "Submit the verification verdict (confirm, compatibility or reject) for the candidate finding, with the evidence.",
       inputSchema: submissionSchema,
     },
   ],

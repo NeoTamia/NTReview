@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { relatedTestExcerpts } from "../src/evidence.ts";
+import { changedFlagContext, relatedTestExcerpts } from "../src/evidence.ts";
 
 const DIFF = [
   "diff --git a/src/limits.ts b/src/limits.ts",
@@ -96,5 +96,65 @@ describe("relatedTestExcerpts", () => {
     expect(
       relatedTestExcerpts(new Map([["src/a.ts", "x"]]), noAdd.replace(/^\+.*$/gm, ""), []),
     ).toEqual([]);
+  });
+});
+
+test("selects annotated Java and Kotlin tests, including parameterized and backtick names", () => {
+  const files = new Map([
+    [
+      "src/test/java/x/CapacityTests.java",
+      "@ParameterizedTest\n@ValueSource(ints = {4,5})\npublic void respectsLimit(int current) { canInvite(current,5); }\n@Test void unrelated() {}",
+    ],
+    [
+      "src/commonTest/kotlin/x/SeatTest.kt",
+      "@kotlin.test.Test\nfun `can invite at limit`() { canInvite(4,5) }",
+    ],
+  ]);
+  const result = relatedTestExcerpts(files, DIFF + "\n+canInvite(current, limit)", [
+    "src/limits.ts",
+  ]);
+  expect(result.map((r) => r.name).sort()).toEqual(["can invite at limit", "respectsLimit"]);
+  expect(result.find((t) => t.name === "respectsLimit")?.body).not.toContain("unrelated");
+});
+
+test("an unchanged caller sharing the diagnostic outranks unrelated changed tests", () => {
+  const files = new Map([
+    ["src/input.rs", '#[test]\nfn validates_values() { fail("missing required input value"); }'],
+    ["tests/app.rs", "#[test]\nfn unrelated() {}"],
+  ]);
+  const result = relatedTestExcerpts(
+    files,
+    '+assert_eq!(msg, "missing required input value");',
+    ["tests/app.rs"],
+    1,
+  );
+  expect(result[0]?.name).toBe("validates_values");
+});
+
+describe("changedFlagContext", () => {
+  const files = new Map([
+    ["tests/config.rs", "if flags.optional { panic!() }"],
+    ["src/config.rs", "if flags.optionalOther { ignore(); }"],
+    ["src/feature.rs", "if flags.optional { skip(); }"],
+  ]);
+  test("finds consumers of a boolean flip in production files only", () => {
+    const result = changedFlagContext(files, "-    optional: false,\n+    optional: true,");
+    expect(result).toContain("src/feature.rs:1 (optional false → true)");
+    expect(result).toContain("skip()");
+    expect(result).not.toContain("config.rs");
+  });
+  test("ignores new flags, renamed fields and unchanged values", () => {
+    for (const diff of [
+      "+optional: true,",
+      "-other: false,\n+optional: true,",
+      "-optional: true,\n+optional: true,",
+    ]) {
+      expect(changedFlagContext(files, diff)).toBe("");
+    }
+  });
+  test("caps references for common fields", () => {
+    const files = new Map([["source.js", "if (!opt.enabled) return;\n".repeat(100)]]);
+    const result = changedFlagContext(files, "-enabled = true;\n+enabled = false;");
+    expect(result.match(/source.js:/g)).toHaveLength(8);
   });
 });

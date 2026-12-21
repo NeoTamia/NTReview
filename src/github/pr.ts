@@ -35,7 +35,7 @@ export interface GitHubReviewDeps {
   ensureMirror?: (cacheDir: string, fullName: string) => Promise<string>;
   fetchRefs?: (mirror: string, refspecs: string[], url: string, token?: string) => Promise<void>;
   hasObject?: (mirror: string, sha: string) => Promise<boolean>;
-  saveDryRun?: (report: ReviewReport) => Promise<void>;
+  saveReport?: (report: ReviewReport) => Promise<void>;
 }
 
 export interface PullRequestResult {
@@ -153,6 +153,7 @@ export async function reviewPullRequest(
 
   const base = await (deps.mergeBase ?? defaultMergeBase)(mirror, baseSha, headSha);
   const report = await runReviewFn({ ...deps.reviewOptions, repo: mirror, base, head: headSha });
+  await deps.saveReport?.(report);
   if (report.status !== "ok") {
     return { status: "error", reason: report.error ?? "review failed", report };
   }
@@ -187,7 +188,6 @@ export async function reviewPullRequest(
       };
     }
   }
-  if (!deps.publish) await deps.saveDryRun?.(report);
   await deps.store.set(fullName, ref.number, headSha, baseSha, deps.publish);
   if (!deps.publish) {
     return { status: "dry-run", report };

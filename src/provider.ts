@@ -33,3 +33,4 @@ export interface ReviewProvider {
 
 export const DEFAULT_REVIEW_MODEL = "mistral-5-0-flash";
 export const DEFAULT_VERIFY_MODEL = "zai-glm-5-3";
+export const SECOND_REVIEW_MODEL = "deepseek-v4-1-flash-1017";
