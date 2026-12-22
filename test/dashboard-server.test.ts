@@ -22,9 +22,9 @@ beforeEach(async () => {
   await listen();
 });
 
-async function listen(nookUrl?: string) {
+async function listen(nookUrl?: string, nookLanUrl?: string, nookTailscaleUrl?: string) {
   server = createDashboardServer({
-    nookUrl,
+    nookUrl, nookLanUrl, nookTailscaleUrl,
     dataDir: join(dir, "dashboard"),
     host: "127.0.0.1",
     port: 0,
@@ -177,6 +177,36 @@ describe("dashboard server", () => {
     const { id } = await res.json() as Annotation;
     const url = `${baseUrl}/api/annotations/${encodeURIComponent(id)}`;
     expect((await fetch(url, { method: "DELETE", headers })).status).toBe(200);
+  });
+
+  test("Nook scopes LAN and Serve requests to their advertised origins and ports", async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const lan = "http://ntreview.local";
+    const tail = "https://device.example.ts.net:8445";
+    await listen("https://ntreview.localhost", lan, tail);
+    const reviewId = await seedReview();
+    for (const origin of [lan, tail]) {
+      const url = new URL(origin);
+      const proxy: Record<string, string> = origin === lan
+        ? { "X-Forwarded-Host": url.host, "X-Forwarded-Proto": "http" }
+        : { Host: url.host };
+      const session = await fetch(`${baseUrl}/api/csrf`, { headers: proxy });
+      expect(session.status).toBe(200);
+      const cookie = session.headers.get("set-cookie") ?? "";
+      expect(cookie.includes("; Secure")).toBe(origin === tail);
+      const { csrfToken } = await session.json() as { csrfToken: string };
+      const mark = (from: string) => fetch(`${baseUrl}/api/annotations`, {
+        method: "POST",
+        headers: { ...proxy, Origin: from, Cookie: cookie.split(";")[0]!, "X-CSRF-Token": csrfToken },
+        body: JSON.stringify({ reviewId, file: "src/a.ts", line: 3, kind: "false-positive", note: "" }),
+      });
+      expect((await mark(origin === lan ? tail : lan)).status).toBe(403);
+      expect((await mark(origin)).status).toBe(200);
+    }
+    for (const host of ["other.local", "device.example.ts.net:8446", "other.example.ts.net:8445"]) {
+      const res = await fetch(`${baseUrl}/api/stats`, { headers: { Host: host } });
+      expect(res.status).toBe(403);
+    }
   });
 
   test("ignores forwarded origins outside Nook", async () => {

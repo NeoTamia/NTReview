@@ -92,6 +92,13 @@ Le port interne est attribué au lancement. Le dashboard utilise les rapports
 locaux sans charger `.env`. Ctrl+C arrête cette session et retire sa route.
 Seul le dashboard passe par Nook. Le webhook GitHub garde son service séparé.
 
+Pour consulter le dashboard sur un téléphone, utiliser `nook run --lan --tailscale`.
+Nook annonce l’adresse HTTP du réseau local et l’adresse HTTPS privée de Tailscale
+avec son port. Pour conserver ces options sur cette machine, ajouter `lan = true`
+et `tailscale = true` dans `nook.local.toml` avec `format_version = 1`.
+Le dashboard ne demande pas de connexion. Sur un réseau partagé, privilégier
+`nook run --no-lan --tailscale`. Garder Funnel et les tunnels publics désactivés.
+
 ### Lancement direct et import
 
 Le dashboard est un service HTTP séparé du webhook GitHub. Il écoute sur `127.0.0.1:8788` (loopback forcé) et ne nécessite aucun identifiant GitHub. L’interface en français affiche les statistiques et l’historique filtrable. Chaque rapport détaille les régressions, les verdicts GLM et les faux positifs signalés localement.

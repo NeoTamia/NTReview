@@ -36,6 +36,8 @@ export interface DashboardConfig {
   port: number;
   /** Exact local route announced by Nook, if launched through Nook. */
   nookUrl?: string;
+  nookLanUrl?: string;
+  nookTailscaleUrl?: string;
   /** Optional GitHub cache dir to scan periodically for new reports. */
   githubCacheDir?: string;
   /** Scan interval in ms (default 30s). Set to 0 to disable. */
@@ -109,10 +111,20 @@ function annotatableKeys(report: ReviewReport | null): Set<string> {
 
 export function createDashboardServer(config: DashboardConfig): Server {
   const store = new DashboardStore(config.dataDir);
-  const nook = config.nookUrl ? new URL(config.nookUrl) : undefined;
-  if (nook && (nook.protocol !== "https:" || !nook.hostname.endsWith(".localhost")
-      || nook.username || nook.password || nook.pathname !== "/" || nook.search || nook.hash)) {
-    throw new Error("Expected an HTTPS .localhost origin for NOOK_URL");
+  const routes = new Map<string, URL>();
+  function addRoute(value: string | undefined, protocol: string, suffix: string) {
+    if (!value) return;
+    const url = new URL(value);
+    if (url.protocol !== protocol || !url.hostname.endsWith(suffix)
+        || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+      throw new Error(`Expected a ${protocol}//*${suffix} origin from Nook`);
+    }
+    routes.set(url.host, url);
+  }
+  if (config.nookUrl) {
+    addRoute(config.nookUrl, "https:", ".localhost");
+    addRoute(config.nookLanUrl, "http:", ".local");
+    addRoute(config.nookTailscaleUrl, "https:", ".ts.net");
   }
   const sessions = new Map<string, Session>();
   const scanIntervalMs = config.scanIntervalMs ?? 30_000;
@@ -151,10 +163,15 @@ export function createDashboardServer(config: DashboardConfig): Server {
     const host = req.headers.host ?? "";
     const loopback = /^(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$/i.test(host);
     const forwarded = req.headers["x-forwarded-host"];
-    if (nook && (forwarded !== undefined || host === nook.host)) {
-      if (!loopback && host !== nook.host) return null;
-      if ((forwarded ?? host) !== nook.host || req.headers["x-forwarded-proto"] !== "https") return null;
-      return nook.origin;
+    if (routes.size && (forwarded !== undefined || !loopback)) {
+      if (Array.isArray(forwarded)) return null;
+      const route = routes.get(forwarded ?? host);
+      if (!route || (!loopback && host !== route.host)) return null;
+      const proto = req.headers["x-forwarded-proto"];
+      // Serve passes the original Host directly, Caddy forwards it separately.
+      if (proto !== route.protocol.slice(0, -1) &&
+          !(proto === undefined && host === route.host && route.hostname.endsWith(".ts.net"))) return null;
+      return route.origin;
     }
     return loopback ? `http://${host}` : null;
   }
