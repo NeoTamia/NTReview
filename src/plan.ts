@@ -4,13 +4,14 @@
 // NTREVIEW_PLAN_RESERVE_PERCENT or NTREVIEW_PLAN_DEEP_CUTOFF_PERCENT is set.
 //
 // Decisions rely on the account-wide snapshot returned by Vibe's
-// "_account/read" (usage percentage, renewal date, pay-as-you-go flag). When
-// the latest snapshot is missing, too old, or predates a renewal that has
-// already happened, the guard asks Vibe again WITHOUT sending a prompt (no
-// model call) before any spending. If no fresh measurement is available the
-// configured policy applies explicitly: "pause" (default) or "continue"
-// without deep passes. GLM verification is never disabled by this guard: it
-// only gates the start of a review and the optional second review pass.
+// "_account/read" (usage percentage and renewal date). The pay-as-you-go flag
+// is stored for dashboard diagnostics, never to relax a threshold. When the
+// latest snapshot is missing, too old, or predates a renewal that has already
+// happened, the guard asks Vibe again WITHOUT sending a prompt (no model call)
+// before any spending. If no fresh measurement is available the configured
+// policy applies explicitly: "pause" (default) or "continue" without deep
+// passes. GLM verification is never disabled by this guard: it gates review
+// startup and every DeepSeek pass.
 // Local token quotas (usage.ts) stay in force independently. Nothing here
 // changes Vibe settings and there is never a paid fallback.
 import type { AccountBudget, UsageMonitor } from "./usage.ts";

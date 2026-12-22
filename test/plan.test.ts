@@ -157,6 +157,28 @@ describe("pipeline and CLI", () => {
     expect(report.findings).toHaveLength(1);
   });
 
+  test("the plan gate also blocks a repository-selected primary DeepSeek pass", async () => {
+    const config = "version: 1\nmodels:\n  review: deepseek-v4-1-flash-1017\n";
+    const { dir: repo, base, head } = await makeRepo(
+      { ...LIMITS_BASE, ".ntreview.yml": config },
+      { ...LIMITS_HEAD, ".ntreview.yml": config },
+    );
+    const provider = new FakeProvider({ review: () => [VALID_FINDING] });
+    let calls = 0;
+    const report = await runReview({
+      repo, base, head, providerFactory: () => provider,
+      secondPassGate: (reason) => {
+        calls++;
+        expect(reason).toBe("manual");
+        return "plan:deep_cutoff";
+      },
+    });
+    expect(report.status).toBe("error");
+    expect(report.error).toContain("plan:deep_cutoff");
+    expect(calls).toBe(1);
+    expect(provider.requests).toHaveLength(0);
+  });
+
   test("the CLI refuses to spend when the reserve is reached", async () => {
     const { dir: repo, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
     const provider = new FakeProvider();

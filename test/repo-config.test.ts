@@ -54,6 +54,13 @@ describe("YAML subset", () => {
     expect(parseRepoConfig("version: 1\n")).toEqual({ models: {}, rules: [], ignore: [], skills: [] });
   });
 
+  test("accepts plain apostrophes and commas inside quoted flow items", () => {
+    expect(parseRepoConfig("version: 1\nrules:\n  - N'accepte jamais les régressions\n").rules)
+      .toEqual(["N'accepte jamais les régressions"]);
+    expect(parseRepoConfig('version: 1\nrules: ["Virgule, conservée", "Deux"]\n').rules)
+      .toEqual(["Virgule, conservée", "Deux"]);
+  });
+
   test("rejects unsupported YAML features", () => {
     for (const text of [
       "version: &a 1\n",
@@ -103,6 +110,11 @@ describe("validation", () => {
     expect(invalid("version: 1\n# " + "x".repeat(17_000) + "\n")).toContain("bytes");
   });
 
+  test("rejects Unicode line separators in rules", () => {
+    expect(invalid("version: 1\nrules:\n  - \"bad\u0085rule\"\n")).toContain("single-line");
+    expect(invalid("version: 1\nrules:\n  - \"bad\u2028rule\"\n")).toContain("single-line");
+  });
+
   test("operator allowlist and global caps win", () => {
     expect(invalid("version: 1\nmodels:\n  review: mistral-large-4-0\n", { allowedModels: ["mistral-5-0-flash", "zai-glm-5-3"] }))
       .toContain("models.review");
@@ -133,18 +145,26 @@ describe("ignore matching", () => {
     expect(ignored("src/generated/x.ts")).toBe(false);
   });
 
+  test("? follows Git UTF-8 byte semantics", () => {
+    const ignored = compileIgnore(["secret/?.txt"]);
+    expect(ignored("secret/a.txt")).toBe(true);
+    expect(ignored("secret/é.txt")).toBe(false);
+    expect(ignored("secret/😀.txt")).toBe(false);
+  });
+
   test("Git pathspecs and the local matcher agree on a real diff", async () => {
     const files = {
       "src/a.ts": "a\n", "src/sub/a.gen.ts": "g\n", "src/a.gen.ts": "g\n", "generated/x/y.ts": "y\n",
       "web/app.min.js": "m\n", "docs/readme.md": "d\n", "docsite/x.md": "x\n",
+      "secret/a.txt": "a\n", "secret/é.txt": "e\n",
     };
     const { dir, base, head } = await makeRepo({}, files);
-    const patterns = ["generated/**", "**/*.min.js", "docs", "src/*.gen.ts"];
+    const patterns = ["generated/**", "**/*.min.js", "docs", "src/*.gen.ts", "secret/?.txt"];
     const diff = await diffRevisions(dir, base, head, undefined, ignorePathspecs(patterns));
     const ignored = compileIgnore(patterns);
     const kept = parseDiff(diff.text).files.sort();
     expect(kept).toEqual(Object.keys(files).filter((f) => !ignored(f)).sort());
-    expect(kept).toEqual(["docsite/x.md", "src/a.ts", "src/sub/a.gen.ts"]);
+    expect(kept).toEqual(["docsite/x.md", "secret/é.txt", "src/a.ts", "src/sub/a.gen.ts"]);
     await expect(diffRevisions(dir, base, head, undefined, ["--output=/tmp/x"])).rejects.toThrow("Invalid pathspec");
   });
 });

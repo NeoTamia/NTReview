@@ -340,6 +340,22 @@ test("one deep upgrade per revision, without repeating inline comments", async (
   expect(comments[1]!.comments).toHaveLength(1);
 });
 
+test("a degraded deep review can be retried after the plan renews", async () => {
+  const report = cannedReport();
+  report.review.routing.secondPassSkipped = "plan:deep_cutoff";
+  report.review.passes = [{ model: "mistral", inspections: 1, submissions: 1 }];
+  const { deps, reviewCalls, store } = await harness({ permission: "write", report });
+  expect((await reviewPullRequest(deps, command)).status).toBe("dry-run");
+  expect((await store.get("octo/demo", 42))?.deep).toBe(false);
+
+  delete report.review.routing.secondPassSkipped;
+  report.review.passes.push({ model: "deepseek", inspections: 1, submissions: 0 });
+  expect((await reviewPullRequest(deps, command)).status).toBe("dry-run");
+  expect((await reviewPullRequest(deps, command)).status).toBe("skipped");
+  expect(reviewCalls).toHaveLength(2);
+  expect((await store.get("octo/demo", 42))?.deep).toBe(true);
+});
+
 test("automatic two-pass reviews already cover the deep request", async () => {
   const report = cannedReport();
   report.review.passes = ["mistral", "deepseek"].map((model) => ({
@@ -369,6 +385,22 @@ describe("administrative cancellation and repository configuration", () => {
     expect(await store.get("octo/demo", 42)).toBeUndefined();
   });
 
+  test("a cancelled job does not save an abort report", async () => {
+    const { deps, store } = await harness({
+      report: cannedReport({ status: "error", error: "job cancelled", findings: [] }),
+    });
+    const saved: ReviewReport[] = [];
+    deps.saveReport = async (report) => {
+      saved.push(report);
+    };
+    deps.assertActive = () => {
+      throw new Error("job cancelled by an administrator");
+    };
+    await expect(reviewPullRequest(deps, REF)).rejects.toThrow("cancelled");
+    expect(saved).toHaveLength(0);
+    expect(await store.get("octo/demo", 42)).toBeUndefined();
+  });
+
   test(".ntreview.yml is read from the PR base tip, never from the head", async () => {
     const { deps, reviewCalls } = await harness();
     deps.mergeBase = async () => OTHER;
@@ -377,7 +409,7 @@ describe("administrative cancellation and repository configuration", () => {
     expect(reviewCalls[0]).toMatchObject({
       base: OTHER,
       head: HEAD,
-      repoConfig: { revision: BASE, allowedModels: ["mistral-5-0-flash", "zai-glm-5-3"] },
+      repoConfig: { revision: "refs/ntreview/pr-42-base", allowedModels: ["mistral-5-0-flash", "zai-glm-5-3"] },
     });
     deps.reviewOptions = { repoConfig: false };
     await deps.store.set("octo/demo", 42, "0".repeat(40), BASE, false);

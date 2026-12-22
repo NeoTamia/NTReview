@@ -83,6 +83,7 @@ export interface PlanDecisionRecord extends PlanDecision {
 }
 
 const PLAN_DECISIONS_KEPT = 200;
+const BUDGET_SNAPSHOTS_KEPT = 200;
 
 /**
  * Validated subset of the Vibe account budget, from the "_account/read"
@@ -341,17 +342,23 @@ export class UsageMonitor {
         (budget.resetAt !== null && !Number.isFinite(Date.parse(budget.resetAt)))) {
       throw new Error("Invalid budget snapshot");
     }
-    this.db
-      .query(
-        `INSERT INTO budget_snapshot (usage_percentage, reset_at, payg_enabled, snapshots_at)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(
-        budget.usagePercentage,
-        budget.resetAt,
-        budget.paygEnabled ? 1 : 0,
-        budget.snapshotsAt,
-      );
+    this.db.transaction(() => {
+      this.db
+        .query(
+          `INSERT INTO budget_snapshot (usage_percentage, reset_at, payg_enabled, snapshots_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(
+          budget.usagePercentage,
+          budget.resetAt,
+          budget.paygEnabled ? 1 : 0,
+          budget.snapshotsAt,
+        );
+      this.db
+        .query(`DELETE FROM budget_snapshot WHERE id <= (
+                  SELECT id FROM budget_snapshot ORDER BY id DESC LIMIT 1 OFFSET ?)`)
+        .run(BUDGET_SNAPSHOTS_KEPT);
+    })();
   }
 
   /** Most recent budget snapshot, or null if none recorded. Read-only. */

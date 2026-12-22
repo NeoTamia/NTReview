@@ -133,6 +133,41 @@ describe("command channel", () => {
   test("the worker side never creates the file", () => {
     expect(() => new QueueAdminChannel(join(dir, "missing.db"), { create: false })).toThrow();
   });
+
+  test("the dashboard expires stale requests and frees capacity while the worker is offline", () => {
+    const channel = new QueueAdminChannel(join(dir, "dash", "queue-admin.db"));
+    const now = Date.now();
+    const stale = now - COMMAND_EXPIRY_MS - 1000;
+    try {
+      for (let i = 1; i <= MAX_PENDING_COMMANDS; i++) {
+        expect(channel.request(i, "cancel", "local", stale).ok).toBe(true);
+      }
+      expect(channel.recent(100, now).every((command) => command.status === "expired")).toBe(true);
+      expect(channel.request(10_000, "cancel", "local", now).ok).toBe(true);
+    } finally {
+      channel.close();
+    }
+  });
+
+  test("command history stays bounded during repeated dashboard writes", () => {
+    const path = join(dir, "dash", "queue-admin.db");
+    const channel = new QueueAdminChannel(path);
+    try {
+      for (let i = 1; i <= 550; i++) {
+        const result = channel.request(i, "cancel", "local", 1);
+        if (result.ok) channel.resolve(result.command.id, "applied", null, 1);
+      }
+      channel.recent(1, 2);
+    } finally {
+      channel.close();
+    }
+    const raw = new Database(path, { readonly: true });
+    try {
+      expect((raw.query("SELECT COUNT(*) AS n FROM commands").get() as { n: number }).n).toBe(500);
+    } finally {
+      raw.close();
+    }
+  });
 });
 
 describe("sanitized queue view", () => {

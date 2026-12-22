@@ -168,7 +168,7 @@ SELECT id, delivery_id, status, attempts, last_error, publication_key
 FROM jobs WHERE status IN ('dead', 'publishing', 'quota_wait', 'cancelled');
 ```
 
-La base utilise désormais le journal SQLite classique (`DELETE`) au lieu de WAL, comme `usage.db`, pour que le dashboard puisse la lire sans droit d’écriture sur le cache. Le changement s’applique au prochain démarrage du webhook.
+La base utilise désormais le journal SQLite classique (`DELETE`) au lieu de WAL, comme `usage.db`, pour que le dashboard puisse la lire sans droit d’écriture sur le cache. Le changement s’applique au prochain démarrage du webhook. Si une autre connexion garde l’ancienne base WAL ouverte, la conversion peut échouer temporairement avec `SQLITE_BUSY` ; systemd relance le webhook après la fermeture du lecteur.
 
 ## Administration de la file depuis le dashboard
 

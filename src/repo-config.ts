@@ -64,6 +64,16 @@ interface Line {
 
 const KEY = /^[a-z][a-z0-9_]{0,40}$/;
 
+/** Quotes are special at the start of a scalar, not inside plain text. */
+function quoteStartsScalar(raw: string, index: number): boolean {
+  let previous = index - 1;
+  while (previous >= 0 && /\s/.test(raw[previous]!)) previous--;
+  if (previous < 0) return true;
+  const c = raw[previous]!;
+  if (c === ":" || c === "[" || c === ",") return true;
+  return c === "-" && raw.slice(0, previous).trim() === "";
+}
+
 function stripComment(raw: string, no: number): string {
   let quote: string | null = null;
   for (let i = 0; i < raw.length; i++) {
@@ -74,7 +84,7 @@ function stripComment(raw: string, no: number): string {
         if (quote === "'" && raw[i + 1] === "'") i++;
         else quote = null;
       }
-    } else if (c === '"' || c === "'") {
+    } else if ((c === '"' || c === "'") && quoteStartsScalar(raw, i)) {
       quote = c;
     } else if (c === "#" && (i === 0 || raw[i - 1] === " ")) {
       return raw.slice(0, i).trimEnd();
@@ -121,13 +131,37 @@ function parseScalar(raw: string, no: number): Scalar {
   return text;
 }
 
+function splitFlowItems(body: string, no: number): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    if (quote) {
+      if (quote === '"' && c === "\\") i++;
+      else if (c === quote) {
+        if (quote === "'" && body[i + 1] === "'") i++;
+        else quote = null;
+      }
+    } else if ((c === '"' || c === "'") && quoteStartsScalar(body, i)) {
+      quote = c;
+    } else if (c === ",") {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (quote) throw new Error(`line ${no}: unterminated quoted string`);
+  parts.push(body.slice(start));
+  return parts;
+}
+
 function parseFlowList(raw: string, no: number): Scalar[] {
   const text = raw.trim();
   if (!text.endsWith("]")) throw new Error(`line ${no}: unterminated flow list`);
   const body = text.slice(1, -1).trim();
   if (body === "") return [];
   if (/[[\]{}]/.test(body)) throw new Error(`line ${no}: nested flow collections are not supported`);
-  return body.split(",").map((part) => {
+  return splitFlowItems(body, no).map((part) => {
     const value = parseScalar(part, no);
     if (value === null) throw new Error(`line ${no}: empty flow list item`);
     return value;
@@ -266,7 +300,7 @@ export function validateRepoConfig(data: Node, limits: ConfigLimits = {}): RepoC
         errors.push(`"${key}" entries are limited to ${maxChars} characters`);
         continue;
       }
-      if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(item)) {
+      if (/[\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(item)) {
         errors.push(`"${key}" entries must be single-line text`);
         continue;
       }
@@ -382,7 +416,12 @@ export function compileIgnore(patterns: readonly string[]): (path: string) => bo
     });
     return new RegExp(`^${source}(?:/.*)?$`);
   });
-  return (path: string) => regexes.some((re) => re.test(path));
+  return (path: string) => {
+    // Git wildmatch is byte-oriented: `?` consumes one UTF-8 byte, not one
+    // Unicode code point. Latin-1 gives us one JS code unit per input byte.
+    const bytes = Buffer.from(path, "utf8").toString("latin1");
+    return regexes.some((re) => re.test(bytes));
+  };
 }
 
 /**

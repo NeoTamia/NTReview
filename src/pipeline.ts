@@ -58,9 +58,9 @@ export interface RunReviewOptions {
   /** Aborts every running and future session (administrative cancellation). */
   signal?: AbortSignal;
   /**
-   * Consulted right before an optional second (DeepSeek) pass. Returns null
-   * to allow it, or a compact reason code to skip it (Vibe plan guard). GLM
-   * verification is never gated here.
+   * Consulted right before every DeepSeek pass, including an explicitly
+   * selected primary pass. Returns null to allow it, or a compact reason code
+   * to skip it (Vibe plan guard). GLM verification is never gated here.
    */
   secondPassGate?: (reason: "manual" | "complex") => Promise<string | null> | string | null;
   /**
@@ -357,19 +357,21 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     const seen = new Set<string>();
     const models = model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
     for (const [index, reviewer] of models.entries()) {
-      if (index === 1) {
-        if (
-          !routing.deep &&
-          (routing.changedLines < threshold || report.review.candidates.length)
-        )
-          break;
-        const reason = routing.deep ? "manual" : "complex";
+      if (
+        index === 1 &&
+        !routing.deep &&
+        (routing.changedLines < threshold || report.review.candidates.length)
+      )
+        break;
+      if (reviewer === SECOND_REVIEW_MODEL) {
+        const reason = index === 0 || routing.deep ? "manual" : "complex";
         const blocked = await options.secondPassGate?.(reason);
         if (blocked) {
           routing.secondPassSkipped = blocked;
+          if (index === 0) return fail(report, `DeepSeek pass disabled (${blocked})`);
           break;
         }
-        routing.secondPass = reason;
+        if (index === 1) routing.secondPass = reason;
       }
       const workDir = join(work, index === 0 ? "review" : "review-second");
       await mkdir(workDir);

@@ -1,5 +1,6 @@
 import { chmodSync } from "node:fs";
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -217,6 +218,24 @@ describe("UsageMonitor", () => {
     expect(budget!.usagePercentage).toBe(55);
     expect(budget!.snapshotsAt).toBe("2026-01-15T12:00:00Z");
     monitor.close();
+  });
+
+  test("budget history stays bounded while latestBudget remains current", () => {
+    const path = join(dir, "usage.db");
+    const monitor = new UsageMonitor(path);
+    for (let i = 0; i < 250; i++) {
+      monitor.recordBudget({
+        usagePercentage: i,
+        resetAt: null,
+        paygEnabled: false,
+        snapshotsAt: new Date(1_700_000_000_000 + i * 1000).toISOString(),
+      });
+    }
+    expect(monitor.latestBudget()!.usagePercentage).toBe(249);
+    monitor.close();
+    const raw = new Database(path, { readonly: true });
+    expect((raw.query("SELECT COUNT(*) AS n FROM budget_snapshot").get() as { n: number }).n).toBe(200);
+    raw.close();
   });
 
   test("latestBudget returns null when no snapshot recorded", () => {

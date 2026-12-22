@@ -79,6 +79,8 @@ export class QueueAdminChannel {
       throw new Error("Invalid admin command");
     }
     return this.db.transaction(() => {
+      this.expire(now);
+      this.prune();
       const duplicate = this.db
         .query("SELECT id FROM commands WHERE status = 'requested' AND job_id = ? AND action = ?")
         .get(jobId, action);
@@ -103,6 +105,14 @@ export class QueueAdminChannel {
     return rows.map(toCommand).filter((c): c is AdminCommand => c !== null);
   }
 
+  /** Expire stale requests even while the webhook worker is offline. */
+  expire(now = Date.now()): number {
+    return this.db
+      .query(`UPDATE commands SET status = 'expired', reason = 'expired', applied_at = ?
+              WHERE status = 'requested' AND (requested_at < ? OR requested_at > ?)`)
+      .run(now, now - COMMAND_EXPIRY_MS, now + 60_000).changes;
+  }
+
   /** Malformed rows (unknown action, bad id) are rejected, never applied. */
   rejectMalformed(now = Date.now()): number {
     return this.db
@@ -122,7 +132,9 @@ export class QueueAdminChannel {
   }
 
   /** Most recent requests for display. */
-  recent(limit = 30): AdminCommand[] {
+  recent(limit = 30, now = Date.now()): AdminCommand[] {
+    this.expire(now);
+    this.prune();
     const rows = this.db
       .query("SELECT * FROM commands ORDER BY id DESC LIMIT ?")
       .all(Math.min(Math.max(1, limit), 200)) as Record<string, unknown>[];

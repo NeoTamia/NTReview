@@ -175,7 +175,7 @@ export async function reviewPullRequest(
   // the pull request head.
   const repoConfig = deps.reviewOptions?.repoConfig === false
     ? false
-    : { ...deps.reviewOptions?.repoConfig, revision: baseSha };
+    : { ...deps.reviewOptions?.repoConfig, revision: `refs/ntreview/pr-${ref.number}-base` };
   const report = await runReviewFn({
     ...deps.reviewOptions,
     repoConfig,
@@ -184,6 +184,8 @@ export async function reviewPullRequest(
     base,
     head: headSha,
   });
+  // A cancelled job must not overwrite a successful report with an abort error.
+  deps.assertActive?.();
   await deps.saveReport?.(report);
   if (report.status !== "ok") {
     return { status: "error", reason: report.error ?? "review failed", report };
@@ -234,7 +236,7 @@ export async function reviewPullRequest(
     headSha,
     baseSha,
     deps.publish,
-    deep || report.review.passes.length > 1,
+    (deep && !report.review.routing.secondPassSkipped) || report.review.passes.length > 1,
     [...posted],
   );
   if (!deps.publish) {

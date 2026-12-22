@@ -607,6 +607,9 @@ export function createDashboardServer(config: DashboardConfig): Server {
         sendError(res, 429, "too many attempts");
         return;
       }
+      // Record before the first await so concurrent requests cannot all pass
+      // the limiter together. A successful login resets the window below.
+      loginLimiter.fail();
       let body: { token?: unknown };
       try {
         body = JSON.parse((await readBody(req)).toString("utf8"));
@@ -615,7 +618,6 @@ export function createDashboardServer(config: DashboardConfig): Server {
         return;
       }
       if (!tokenMatches(admin, body?.token)) {
-        loginLimiter.fail();
         sendError(res, 403, "invalid admin secret");
         return;
       }

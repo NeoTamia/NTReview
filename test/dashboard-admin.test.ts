@@ -212,6 +212,16 @@ describe("dedicated admin secret", () => {
     expect((await postWith("/api/admin/login", "tailscale", s, { body: { token: TOKEN } })).status).toBe(429);
   });
 
+  test("concurrent login attempts share one bounded window", async () => {
+    await listen({ mode: "local", tokenDigest: digestToken(TOKEN) });
+    const s = await session("tailscale");
+    const attempts = await Promise.all(Array.from({ length: 10 }, (_, i) =>
+      postWith("/api/admin/login", "tailscale", s, { body: { token: `wrong-${i}` } }),
+    ));
+    expect(attempts.filter((res) => res.status === 403)).toHaveLength(5);
+    expect(attempts.filter((res) => res.status === 429)).toHaveLength(5);
+  });
+
   test("token mode requires the secret even locally", async () => {
     await listen({ mode: "token", tokenDigest: digestToken(TOKEN) });
     expect((await post("/api/queue/jobs/1/cancel", "direct")).status).toBe(403);

@@ -109,7 +109,9 @@ Le webhook les applique, car il peut écrire dans tout `.ntreview`. Aucun droit
 supplémentaire n’est nécessaire. Le webhook doit avoir redémarré avec cette
 version pour traiter les demandes et pour passer `queue.db` en journal `DELETE`
 lisible sans écriture. Sinon, la vue indique que la file est indisponible et
-les demandes expirent après 10 minutes.
+les demandes expirent après 10 minutes. Pendant la conversion depuis WAL, un
+lecteur encore ouvert peut provoquer `SQLITE_BUSY` ; systemd relance le service
+lorsque ce lecteur se ferme.
 
 Les actions sont autorisées par défaut depuis la machine elle-même. Pour les
 autoriser depuis l’adresse HTTPS Tailscale, créer un secret dédié puis
