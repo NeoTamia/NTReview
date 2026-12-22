@@ -43,7 +43,7 @@ Les autres modèles autorisés sont `deepseek-v4-1-flash-1017`, `zai-glm-5-3-fla
 
 ## Quand DeepSeek intervient
 
-En mode automatique, une première passe valide et vide déclenche DeepSeek à partir de **300 lignes ajoutées et supprimées au total**. Un remplacement compte pour deux lignes. Ce seuil est une heuristique de taille. Le calcul exclut les fichiers de tests reconnus, les répertoires `doc/` et `docs/`, les fichiers Markdown et reStructuredText, les fichiers `*.lock`, `bun.lockb`, `package-lock.json` et `pnpm-lock.yaml`. Les tests intégrés à un fichier source restent comptés. Ces exclusions ne réduisent pas le diff fourni aux modèles.
+En mode automatique, une première passe valide et vide déclenche DeepSeek à partir de **300 lignes ajoutées et supprimées au total**. Un remplacement compte pour deux lignes. Ce seuil est une heuristique de taille. Le calcul exclut les fichiers de tests reconnus, les répertoires `doc/` et `docs/`, les fichiers Markdown et reStructuredText, les fichiers `*.lock`, `bun.lockb`, `package-lock.json` et `pnpm-lock.yaml`. Les tests intégrés à un fichier source restent comptés. Ces exclusions ne réduisent pas le diff fourni aux modèles. Un dépôt peut changer ce seuil avec `deepseek.threshold` dans son [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml).
 
 Pour demander les deux avis indépendamment de la taille et des premières alertes, ajoutez `--deep` à la commande locale ou envoyez `/review deep` sur GitHub. Les propositions visant la même ligne du même fichier sont regroupées avant la vérification. La première est conservée. Le plafond de vérification reste commun aux deux passes.
 
@@ -75,6 +75,9 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | `NTREVIEW_QUOTA_PR_TOKENS` | Plafond de tokens hors cache par PR, facultatif |
 | `NTREVIEW_STATE_PATH` | Suivi des analyses dans `./.ntreview/reviewed.json` par défaut |
 | `NTREVIEW_MODEL` et `NTREVIEW_VERIFY_MODEL` | Mêmes modèles par défaut que la CLI |
+| `NTREVIEW_ALLOWED_MODELS` | Modèles Vibe qu’un `.ntreview.yml` peut choisir, séparés par des virgules, facultatif |
+| `NTREVIEW_PLAN_RESERVE_PERCENT` et `NTREVIEW_PLAN_DEEP_CUTOFF_PERCENT` | [Garde-fou du forfait](#garde-fou-du-forfait-vibe), désactivé par défaut |
+| `NTREVIEW_QUEUE_ADMIN_PATH` | Canal des demandes du dashboard, `queue-admin.db` dans `NTREVIEW_DASHBOARD_DATA` par défaut |
 | `NTREVIEW_PUBLISH` | Seule la valeur `1` active la publication |
 
 **Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR.
@@ -99,8 +102,10 @@ Pour consulter le dashboard sur un téléphone, utiliser `nook run --lan --tails
 Nook annonce l’adresse HTTP du réseau local et l’adresse HTTPS privée de Tailscale
 avec son port. Pour conserver ces options sur cette machine, ajouter `lan = true`
 et `tailscale = true` dans `nook.local.toml` avec `format_version = 1`.
-Le dashboard ne demande pas de connexion. Sur un réseau partagé, privilégier
-`nook run --no-lan --tailscale`. Garder Funnel et les tunnels publics désactivés.
+La consultation ne demande pas de connexion. Les actions sur la file restent réservées à la
+machine locale ou au [secret administrateur](#administration-de-la-file-depuis-le-dashboard).
+Sur un réseau partagé, privilégier `nook run --no-lan --tailscale`.
+Garder Funnel et les tunnels publics désactivés.
 
 ### Lancement direct et import
 
@@ -125,6 +130,7 @@ Chaque vue possède une URL partageable. Les filtres et le tri restent dans l’
 - `#/` ouvre la synthèse.
 - `#/historique?repo=night-config&status=deep&sort=duration` affiche les analyses approfondies de ce dépôt, triées par durée.
 - `#/review/<id-encodé>` ouvre une analyse précise. Le bouton « Retour » revient à la vue précédente ou à l’historique si le lien a été ouvert directement.
+- `#/file?status=dead` affiche la file du webhook filtrée par statut.
 
 La synthèse indique les tokens hors cache par modèle, vérification comprise. Pour les rapports historiques, NTReview utilise les modèles déclarés par chaque analyse pour répartir les compteurs par famille. Si plusieurs modèles correspondent ou si aucun ne correspond, les tokens concernés restent « Non attribués ». Aucun réimport n’est nécessaire.
 
@@ -135,6 +141,9 @@ Les annotations (faux positifs) sont stockées dans `.ntreview/dashboard/annotat
 | `NTREVIEW_DASHBOARD_PORT` | Port d'écoute (défaut : 8788) |
 | `NTREVIEW_DASHBOARD_DATA` | Répertoire de données (défaut : `./.ntreview/dashboard`) |
 | `NTREVIEW_DASHBOARD_GITHUB_CACHE` | Cache GitHub à scanner automatiquement |
+| `NTREVIEW_QUEUE_PATH` | File du webhook lue en lecture seule (défaut : `queue.db` du cache GitHub) |
+| `NTREVIEW_DASHBOARD_ADMIN` | `local` par défaut, `token` pour exiger le secret partout, `off` pour la lecture seule |
+| `NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE` | Fichier `0600` contenant le secret administrateur dédié, facultatif |
 
 Voir [deploy/README.md](deploy/README.md) pour la procédure de déploiement systemd --user + Caddy.
 
@@ -152,12 +161,51 @@ Après vérification de la signature et filtrage, le webhook enregistre la livra
 
 Un seul worker détient le verrou SQLite `queue.db.worker` et traite les jobs dans l’ordre de disponibilité. À l’arrêt, il termine le job en cours. Après un incident, les jobs `running` reprennent au démarrage dans la limite de cinq tentatives. Les erreurs réseau, les limitations de débit et les erreurs HTTP 5xx déclenchent un délai exponentiel aléatoire. Le worker respecte aussi les délais indiqués par GitHub. Les échecs définitifs passent en `dead`. La file conserve la catégorie d’erreur et le code HTTP éventuel.
 
-Une publication nécessite `NTREVIEW_PUBLISH=1` à la réception **et** au traitement. Avant l’appel GitHub, le job passe en `publishing`. Si l’issue reste incertaine, le worker bloque toute autre publication de la même révision. Contrôlez les commentaires sur GitHub avant de traiter manuellement ces jobs. Pour repérer les livraisons à examiner, ouvrez la base de la file en lecture seule et lancez la requête suivante.
+Une publication nécessite `NTREVIEW_PUBLISH=1` à la réception **et** au traitement. Avant l’appel GitHub, le job passe en `publishing`. Si l’issue reste incertaine, le worker bloque toute autre publication de la même révision. Contrôlez les commentaires sur GitHub avant de traiter manuellement ces jobs. La vue « File » du dashboard les signale. Sans dashboard, ouvrez la base de la file en lecture seule et lancez la requête suivante.
 
 ```sql
 SELECT id, delivery_id, status, attempts, last_error, publication_key
-FROM jobs WHERE status IN ('dead', 'publishing', 'quota_wait');
+FROM jobs WHERE status IN ('dead', 'publishing', 'quota_wait', 'cancelled');
 ```
+
+La base utilise désormais le journal SQLite classique (`DELETE`) au lieu de WAL, comme `usage.db`, pour que le dashboard puisse la lire sans droit d’écriture sur le cache. Le changement s’applique au prochain démarrage du webhook.
+
+## Administration de la file depuis le dashboard
+
+La vue « File » (`#/file`) liste au plus 200 jobs, les plus récents en premier, avec le dépôt, la PR, le statut, les tentatives, les relances manuelles, les dates et la catégorie d’erreur. Elle n’affiche jamais la charge utile du webhook ni de message d’erreur brut. Le bouton « Actualiser » relit la file, qui se recharge aussi toutes les 10 secondes.
+
+- **Annuler** concerne les jobs en attente, reportés ou en cours. Le worker interrompt alors la session Vibe en cours. Il refuse ensuite de passer le job en `publishing`, et aucun résultat ne remplace l’annulation.
+- **Relancer** concerne les jobs en échec (`dead`) ou annulés. Les tentatives repartent de zéro, dans la limite de dix relances par job. Le mode de publication capturé à la réception est conservé. Une publication exige donc toujours aussi `NTREVIEW_PUBLISH=1` au traitement.
+- Un job en `publishing` ou ayant déjà commencé une publication n’est jamais annulé ni relancé. Vérifiez GitHub.
+
+Le dashboard n’écrit jamais `queue.db`. Il dépose chaque demande dans `queue-admin.db`, dans son propre répertoire de données. Le webhook, seul propriétaire de la file, applique la demande en une seconde environ et indique son résultat : appliquée, refusée ou expirée. Une demande non traitée dans les 10 minutes expire, par exemple quand le webhook est arrêté. Le service du dashboard garde ainsi ses droits limités.
+
+Les écritures exigent un jeton CSRF, une en-tête `Origin` identique à l’adresse du dashboard **et** un administrateur.
+
+- **Local** (`NTREVIEW_DASHBOARD_ADMIN=local`, par défaut) : connexion directe en loopback, ou route HTTPS `.localhost` de Nook quand chaque saut `X-Forwarded-For` est en loopback. Caddy remplace cet en-tête par l’adresse réelle du client. Les routes LAN et Tailscale ne sont jamais considérées comme locales.
+- **Secret dédié** : `NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE` désigne un fichier `0600` contenant au moins 32 caractères. Il se saisit dans la vue « File » et ouvre une session administrateur de 30 minutes, renouvelée à la connexion. La saisie est refusée en HTTP sur le réseau local et limitée à cinq échecs par 10 minutes. Le secret ne figure ni dans l’URL, ni dans la page, ni dans les journaux. Seule son empreinte SHA-256 reste en mémoire.
+- `NTREVIEW_DASHBOARD_ADMIN=token` exige le secret même en local. `off` rend la file en lecture seule.
+
+Un accès anonyme par le réseau local reste donc en lecture seule. Tout processus local du même poste peut en revanche administrer la file en mode `local`.
+
+## Configuration par dépôt (`.ntreview.yml`)
+
+Un dépôt peut placer un fichier `.ntreview.yml` à sa racine. Voir l’[exemple commenté](deploy/ntreview.example.yml). NTReview le lit **dans la branche de base**, jamais dans la PR. Le webhook utilise la pointe de la branche cible récupérée pour la review. La CLI lit la révision `--base`, ou `--config-rev REV` pour une autre révision de confiance, et `--no-repo-config` désactive le fichier. Une PR qui modifie `.ntreview.yml` ne change donc pas sa propre review. Le fichier est lu comme un objet Git ordinaire, sans checkout ni exécution de code du dépôt. Les liens symboliques et les sous-modules sont refusés.
+
+| Clé | Effet et bornes |
+| --- | --- |
+| `version` | Obligatoire, vaut `1` |
+| `models.review` | Modèle Vibe de la première passe, parmi les modèles autorisés et `NTREVIEW_ALLOWED_MODELS` si défini |
+| `models.verify` | `zai-glm-5-3` ou `zai-glm-5-3-flash` : la vérification reste sur GLM |
+| `deepseek.threshold` | Seuil de la seconde passe automatique, de 1 à 100 000 lignes, 300 par défaut |
+| `max_findings` | De 1 à 20, sans dépasser le plafond global |
+| `skills` | Listes intégrées `java`, `kotlin`, `typescript`, `minecraft`. Rien n’est chargé depuis le dépôt |
+| `rules` | 20 règles au maximum, 300 caractères, sur une ligne. Ajoutées aux prompts de review et de vérification |
+| `ignore` | 50 motifs au maximum, ancrés à la racine. `*` et `?` dans un segment, `**` pour des dossiers |
+
+Les fichiers ignorés sont retirés du diff avant le plafond de taille et ne comptent pas pour le seuil DeepSeek. Ils sont aussi retirés de la copie de travail, donc des consultations, des extraits de tests et des conditions associées. NTReview vérifie que Git et son propre filtre donnent le même résultat. En cas de divergence, la review est refusée. Le rapport résume la configuration dans `repoConfig` et compte les fichiers exclus dans `snapshot.ignored`.
+
+L’analyse reste stricte : seul un sous-ensemble de YAML est accepté, sans ancres, alias, balises, blocs multilignes ni documents multiples. Le fichier est limité à 16 Ko et 400 lignes. Une clé inconnue ou une valeur hors bornes fait échouer la review avec `status: "error"`, sans session de modèle. Le fichier ne peut ni activer la publication, ni lever une limite, ni désactiver la vérification. `NTREVIEW_MODEL`, `NTREVIEW_VERIFY_MODEL` et les options de la CLI priment sur ses modèles.
 
 ## Suivi du forfait Vibe et limites locales
 
@@ -167,7 +215,24 @@ Les **limites locales** portent sur les sessions NTReview enregistrées dans la 
 
 - `NTREVIEW_QUOTA_DAILY_TOKENS` couvre le webhook et les reviews CLI de la journée UTC. Le webhook reporte les jobs à minuit UTC. Une tentative sans appel modèle est restituée. Une tentative déjà entamée compte et la review reprend depuis le début. La CLI s’arrête immédiatement si la limite est atteinte.
 - `NTREVIEW_QUOTA_PR_TOKENS` couvre toutes les révisions d’une même PR GitHub. À épuisement, le job passe en `dead` même si le quota quotidien est également épuisé.
-- Le contrôle précède chaque session de review et de vérification. La session en cours peut dépasser la limite. Le compte du forfait est informatif et les plafonds locaux sont indépendants du pourcentage Vibe.
+- Le contrôle précède chaque session de review et de vérification. La session en cours peut dépasser la limite. Les plafonds locaux sont indépendants du pourcentage Vibe. Sans [garde-fou](#garde-fou-du-forfait-vibe), le relevé du forfait reste informatif.
 - Chaque session compte une fois, y compris les tentatives échouées dont les mesures sont disponibles. Les tokens hors cache valent `totalTokens - cachedReadTokens`. À défaut de réponse chiffrée, NTReview utilise la dernière notification cumulative de la session à prompt unique. Une mesure manquante rend le total inconnu et suspend les appels soumis à la limite concernée. Un arrêt brutal avant réception des compteurs peut empêcher l’enregistrement de cette session.
+
+## Garde-fou du forfait Vibe
+
+Le garde-fou est **désactivé par défaut**. Il s’active dès qu’un des deux seuils est défini, côté webhook comme côté CLI. Une valeur invalide bloque le démarrage. NTReview ne modifie aucun paramètre du compte Vibe et ne bascule vers aucune offre payante.
+
+| Variable | Rôle |
+| --- | --- |
+| `NTREVIEW_PLAN_RESERVE_PERCENT` | Réserve personnelle, de 0 à 90 %. Les reviews s’arrêtent à partir de `100 − réserve` % du forfait |
+| `NTREVIEW_PLAN_DEEP_CUTOFF_PERCENT` | À partir de ce pourcentage, de 1 à 100, plus de passe DeepSeek automatique ni manuelle |
+| `NTREVIEW_PLAN_MAX_AGE_SECONDS` | Âge maximal du relevé avant relecture, 900 s par défaut, de 60 à 86 400 |
+| `NTREVIEW_PLAN_ON_UNKNOWN` | Sans relevé exploitable : `pause` par défaut, ou `continue` sans passe approfondie |
+
+- Avant chaque job, NTReview consulte le dernier relevé du compte. S’il manque, s’il dépasse l’âge maximal ou s’il précède un renouvellement déjà passé, NTReview relit le forfait via `_account/read` **sans envoyer de prompt**. La relecture a lieu au plus une fois par minute.
+- À partir de `100 − réserve` %, ou à 100 % même sans réserve, le webhook reporte le job en `quota_wait` jusqu’à la date de renouvellement annoncée plus une minute. À défaut de date, il retente après 15 minutes. La tentative non consommée est restituée. La CLI s’arrête avec le code 1 sans appeler de modèle.
+- Au-delà du seuil DeepSeek, la seconde passe est sautée et le rapport l’indique dans `review.routing.secondPassSkipped`. Une demande `/review deep` est reportée jusqu’au renouvellement au lieu de produire une review simple en double. Le contrôle est refait juste avant la passe DeepSeek. **La vérification GLM n’est jamais désactivée** une fois la review commencée.
+- Les limites locales (`NTREVIEW_QUOTA_*`) restent appliquées indépendamment. Quand la CLI et le webhook ont chacun une politique, la CLI retient la valeur la plus stricte de chaque réglage.
+- Chaque décision est enregistrée dans `usage.db` avec son motif, le pourcentage, la date du relevé et la reprise prévue. Les 200 dernières sont conservées. La synthèse du dashboard affiche la politique et la dernière décision. La vue « File » affiche les jobs reportés et leur prochain essai.
 
 Le dashboard lit `GET /api/quotas` pour la synthèse et `GET /api/quotas?review=NeoTamia%2FNTReview%2342` pour le détail d’une PR. Les rapports historiques importés alimentent les indicateurs du dashboard sans modifier les quotas. Les personnes ayant accès au dashboard voient aussi le relevé du forfait.

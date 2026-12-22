@@ -15,6 +15,11 @@
 //   interpolated text before inserting it into the DOM.
 // - Request bodies are size-capped.
 // - A background scan picks up new GitHub cache reports without manual import.
+// - Queue administration (GET /api/queue, POST /api/queue/jobs/:id/{cancel,
+//   retry}) reads queue.db read-only and never writes it: requests go to the
+//   queue-admin.db channel applied by the webhook worker. Mutations need CSRF,
+//   an exact Origin and an admin actor (admin.ts); anonymous LAN access stays
+//   read-only.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile, realpath } from "node:fs/promises";
 import { join, normalize, resolve, sep } from "node:path";
@@ -26,6 +31,17 @@ import { DashboardStore } from "./store.ts";
 import { findingKey, resolveTokensByModel, type ReviewDetail } from "./types.ts";
 import { UsageMonitor } from "../usage.ts";
 import { join as joinPath } from "node:path";
+import {
+  ADMIN_SESSION_TTL_MS,
+  isLocalRequest,
+  LoginLimiter,
+  tokenLoginTransportOk,
+  tokenMatches,
+  type DashboardAdminConfig,
+  type RouteKind,
+} from "./admin.ts";
+import { QueueAdminChannel, type AdminActor } from "../github/queue-admin.ts";
+import { isJobStatus, readJobState, readQueueView } from "../github/queue-view.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 // fileURLToPath may or may not keep a trailing slash; strip it for safe joins.
@@ -49,11 +65,19 @@ export interface DashboardConfig {
    * Falls back to <githubCacheDir>/usage.db when unset.
    */
   usagePath?: string;
+  /** Queue administration settings (default: local administration only). */
+  admin?: DashboardAdminConfig;
+  /** Webhook queue database (read-only). Default: <githubCacheDir>/queue.db. */
+  queuePath?: string;
+  /** Command channel written by the dashboard. Default: <dataDir>/queue-admin.db. */
+  adminPath?: string;
 }
 
 interface Session {
   csrfToken: string;
   createdAt: number;
+  /** Elevation granted by the dedicated admin secret (epoch ms). */
+  adminUntil?: number;
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -166,7 +190,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
 
   // Caddy normally rewrites Host to the loopback upstream. Forwarding
   // headers may select the configured Nook origin, never supply a new one.
-  function requestOrigin(req: IncomingMessage): string | null {
+  function requestRoute(req: IncomingMessage): { origin: string; kind: RouteKind } | null {
     const host = req.headers.host ?? "";
     const loopback = /^(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$/i.test(host);
     const forwarded = req.headers["x-forwarded-host"];
@@ -178,9 +202,52 @@ export function createDashboardServer(config: DashboardConfig): Server {
       // Serve passes the original Host directly, Caddy forwards it separately.
       if (proto !== route.protocol.slice(0, -1) &&
           !(proto === undefined && host === route.host && route.hostname.endsWith(".ts.net"))) return null;
-      return route.origin;
+      const kind: RouteKind = route.hostname.endsWith(".localhost")
+        ? "localhost"
+        : route.hostname.endsWith(".ts.net") ? "tailscale" : "lan";
+      return { origin: route.origin, kind };
     }
-    return loopback ? `http://${host}` : null;
+    return loopback ? { origin: `http://${host}`, kind: "loopback" } : null;
+  }
+
+  const admin: DashboardAdminConfig = config.admin ?? { mode: "local" };
+  const loginLimiter = new LoginLimiter();
+  const queuePath = config.queuePath ??
+    (config.githubCacheDir ? joinPath(config.githubCacheDir, "queue.db") : null);
+  const adminPath = config.adminPath ?? joinPath(config.dataDir, "queue-admin.db");
+
+  function currentSession(req: IncomingMessage): Session | null {
+    const sid = sessionId(req);
+    const session = sid ? sessions.get(sid) : undefined;
+    if (!session || Date.now() - session.createdAt > SESSION_TTL_MS) return null;
+    return session;
+  }
+
+  /** Who may mutate the queue for this request, or null (read-only). */
+  function adminActor(req: IncomingMessage, kind: RouteKind): AdminActor | null {
+    if (admin.mode === "off") return null;
+    const session = currentSession(req);
+    if (session?.adminUntil && session.adminUntil > Date.now() && admin.tokenDigest) return "token";
+    if (admin.mode === "local" && isLocalRequest(req, kind)) return "local";
+    return null;
+  }
+
+  /** Mutations need an exact Origin (not just "absent or equal"). */
+  function strictOrigin(req: IncomingMessage, origin: string): boolean {
+    const site = req.headers["sec-fetch-site"];
+    if (site !== undefined && site !== "same-origin") return false;
+    return req.headers.origin === origin;
+  }
+
+  function issueSession(res: ServerResponse, url: URL, adminUntil?: number): Session {
+    const newId = randomBytes(16).toString("hex");
+    const session: Session = { csrfToken: randomBytes(24).toString("hex"), createdAt: Date.now(), adminUntil };
+    sessions.set(newId, session);
+    res.setHeader(
+      "Set-Cookie",
+      `ntreview_session=${newId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL_MS / 1000}${url.protocol === "https:" ? "; Secure" : ""}`,
+    );
+    return session;
   }
 
   function checkCsrf(req: IncomingMessage): boolean {
@@ -208,8 +275,18 @@ export function createDashboardServer(config: DashboardConfig): Server {
     }
   }
 
-  async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  async function handleApi(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    route: { origin: string; kind: RouteKind },
+  ): Promise<void> {
     const path = url.pathname;
+
+    if (path === "/api/admin" || path.startsWith("/api/admin/") || path === "/api/queue" || path.startsWith("/api/queue/")) {
+      await handleQueueApi(req, res, url, route);
+      return;
+    }
 
     // --- GET /api/csrf — issue a session + CSRF token ---------------------
     if (req.method === "GET" && path === "/api/csrf") {
@@ -414,7 +491,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
         config.usagePath ??
         (config.githubCacheDir ? joinPath(config.githubCacheDir, "usage.db") : null);
       if (!usagePath) {
-        sendJson(res, 200, { enabled: false, quotas: [], usageByModel: [], budget: null });
+        sendJson(res, 200, { enabled: false, quotas: [], usageByModel: [], budget: null, plan: { enabled: false, policy: null, decisions: [] } });
         return;
       }
       try {
@@ -426,6 +503,11 @@ export function createDashboardServer(config: DashboardConfig): Server {
             quotas: monitor.quotaState(reviewKey),
             usageByModel: monitor.usageByModel(reviewKey),
             budget: monitor.latestBudget(),
+            plan: {
+              enabled: monitor.planPolicy !== undefined,
+              policy: monitor.planPolicy ?? null,
+              decisions: monitor.recentPlanDecisions(10),
+            },
           });
         } finally {
           monitor.close();
@@ -437,6 +519,178 @@ export function createDashboardServer(config: DashboardConfig): Server {
     }
 
     sendError(res, 404, "not found");
+  }
+
+  function adminState(req: IncomingMessage, route: { origin: string; kind: RouteKind }) {
+    const actor = adminActor(req, route.kind);
+    return {
+      mode: admin.mode,
+      actor,
+      tokenLogin: admin.mode !== "off" && !!admin.tokenDigest && actor === null &&
+        tokenLoginTransportOk(req, route.origin, route.kind),
+      tokenConfigured: !!admin.tokenDigest,
+      secureTransport: route.origin.startsWith("https://"),
+    };
+  }
+
+  async function handleQueueApi(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    route: { origin: string; kind: RouteKind },
+  ): Promise<void> {
+    const path = url.pathname;
+
+    if (req.method === "GET" && path === "/api/admin") {
+      sendJson(res, 200, adminState(req, route));
+      return;
+    }
+
+    if (req.method === "GET" && path === "/api/queue") {
+      const rawStatus = url.searchParams.get("status") ?? "";
+      if (rawStatus && !isJobStatus(rawStatus)) {
+        sendError(res, 400, "invalid status filter");
+        return;
+      }
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit && /^\d{1,3}$/.test(rawLimit) ? Number(rawLimit) : 50;
+      if (!queuePath) {
+        sendJson(res, 200, { available: false, counts: {}, jobs: [], commands: [], admin: adminState(req, route) });
+        return;
+      }
+      let view;
+      try {
+        view = readQueueView(queuePath, { status: rawStatus ? rawStatus as never : undefined, limit });
+      } catch {
+        sendError(res, 503, "Queue database unavailable");
+        return;
+      }
+      let commands: unknown[] = [];
+      try {
+        const channel = new QueueAdminChannel(adminPath, { create: false });
+        try {
+          commands = channel.recent(30);
+        } finally {
+          channel.close();
+        }
+      } catch {
+        commands = [];
+      }
+      sendJson(res, 200, { ...view, commands, admin: adminState(req, route) });
+      return;
+    }
+
+    if (req.method !== "POST") {
+      sendError(res, 404, "not found");
+      return;
+    }
+    // Every mutation below: exact Origin and CSRF token first.
+    if (!strictOrigin(req, route.origin)) {
+      sendError(res, 403, "origin not allowed");
+      return;
+    }
+    if (!checkCsrf(req)) {
+      sendError(res, 403, "invalid CSRF token");
+      return;
+    }
+
+    if (path === "/api/admin/login") {
+      if (admin.mode === "off" || !admin.tokenDigest) {
+        sendError(res, 403, "admin login disabled");
+        return;
+      }
+      if (!tokenLoginTransportOk(req, route.origin, route.kind)) {
+        sendError(res, 403, "admin login requires HTTPS");
+        return;
+      }
+      if (loginLimiter.blocked()) {
+        sendError(res, 429, "too many attempts");
+        return;
+      }
+      let body: { token?: unknown };
+      try {
+        body = JSON.parse((await readBody(req)).toString("utf8"));
+      } catch {
+        sendError(res, 400, "invalid JSON body");
+        return;
+      }
+      if (!tokenMatches(admin, body?.token)) {
+        loginLimiter.fail();
+        sendError(res, 403, "invalid admin secret");
+        return;
+      }
+      loginLimiter.reset();
+      // Rotate the session on elevation (no fixation).
+      const old = sessionId(req);
+      if (old) sessions.delete(old);
+      const session = issueSession(res, url, Date.now() + ADMIN_SESSION_TTL_MS);
+      sendJson(res, 200, { csrfToken: session.csrfToken, adminUntil: session.adminUntil });
+      return;
+    }
+
+    if (path === "/api/admin/logout") {
+      const session = currentSession(req);
+      if (session) delete session.adminUntil;
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    const match = path.match(/^\/api\/queue\/jobs\/(\d{1,12})\/(cancel|retry)$/);
+    if (!match) {
+      sendError(res, 404, "not found");
+      return;
+    }
+    const actor = adminActor(req, route.kind);
+    if (!actor) {
+      sendError(res, 403, "queue administration not authorized");
+      return;
+    }
+    if (!queuePath) {
+      sendError(res, 503, "Queue database unavailable");
+      return;
+    }
+    const jobId = Number(match[1]);
+    const action = match[2] as "cancel" | "retry";
+    let state;
+    try {
+      state = readJobState(queuePath, jobId);
+    } catch {
+      sendError(res, 503, "Queue database unavailable");
+      return;
+    }
+    if (!state) {
+      sendError(res, 404, "job not found");
+      return;
+    }
+    if (state.published) {
+      sendError(res, 409, "publication started or uncertain: check GitHub, no automatic action");
+      return;
+    }
+    const allowed = action === "cancel"
+      ? ["pending", "running", "quota_wait"].includes(state.status)
+      : ["dead", "cancelled"].includes(state.status);
+    if (!allowed) {
+      sendError(res, 409, `action not allowed for status ${state.status}`);
+      return;
+    }
+    let channel: QueueAdminChannel;
+    try {
+      channel = new QueueAdminChannel(adminPath);
+    } catch {
+      sendError(res, 503, "Admin channel unavailable");
+      return;
+    }
+    try {
+      const result = channel.request(jobId, action, actor);
+      if (!result.ok) {
+        sendError(res, result.reason === "duplicate" ? 409 : 429,
+          result.reason === "duplicate" ? "request already pending" : "too many pending requests");
+        return;
+      }
+      sendJson(res, 202, { command: result.command });
+    } finally {
+      channel.close();
+    }
   }
 
   async function serveStatic(res: ServerResponse, url: URL): Promise<void> {
@@ -460,18 +714,19 @@ export function createDashboardServer(config: DashboardConfig): Server {
 
   const server = createServer(async (req, res) => {
     try {
-      const origin = requestOrigin(req);
-      if (!origin) {
+      const route = requestRoute(req);
+      if (!route) {
         sendError(res, 403, "host not allowed");
         return;
       }
+      const origin = route.origin;
       if (req.method !== "GET" && req.headers.origin !== undefined && req.headers.origin !== origin) {
         sendError(res, 403, "origin not allowed");
         return;
       }
       const url = new URL(req.url ?? "/", origin);
       if (url.pathname.startsWith("/api/")) {
-        await handleApi(req, res, url);
+        await handleApi(req, res, url, route);
       } else if (req.method === "GET") {
         await serveStatic(res, url);
       } else {

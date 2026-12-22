@@ -18,6 +18,13 @@ import {
   type SessionMode,
 } from "./provider.ts";
 import { isTestFile, type TraceEntry } from "./snapshot.ts";
+import {
+  compileIgnore,
+  ignorePathspecs,
+  loadRepoConfig,
+  RepoConfigError,
+  type RepoConfig,
+} from "./repo-config.ts";
 
 export interface RunReviewOptions {
   repo: string;
@@ -48,6 +55,20 @@ export interface RunReviewOptions {
   checkQuota?: () => void;
   onBudget?: ProviderSessionRequest["onBudget"];
   onMissingUsage?: (sessionId: string, model: string, mode: SessionMode) => void;
+  /** Aborts every running and future session (administrative cancellation). */
+  signal?: AbortSignal;
+  /**
+   * Consulted right before an optional second (DeepSeek) pass. Returns null
+   * to allow it, or a compact reason code to skip it (Vibe plan guard). GLM
+   * verification is never gated here.
+   */
+  secondPassGate?: (reason: "manual" | "complex") => Promise<string | null> | string | null;
+  /**
+   * Repository configuration: read .ntreview.yml from this trusted revision
+   * (the base side) unless false. Defaults to the resolved base revision.
+   * Never read from the head.
+   */
+  repoConfig?: false | { revision?: string; allowedModels?: readonly string[] };
 }
 
 export interface ReviewedFinding extends Finding {
@@ -64,9 +85,23 @@ export interface ReviewReport {
   model: string;
   verifyModel: string;
   diff: { files: string[]; addedLines: number; truncated: boolean; chars: number };
-  snapshot: { files: number; bytes: number; skipped: { path: string; reason: string }[] };
+  snapshot: {
+    files: number;
+    bytes: number;
+    skipped: { path: string; reason: string }[];
+    /** Files left out by the repository ignore list (never sent to a model). */
+    ignored?: number;
+  };
   review: {
-    routing: { deep: boolean; changedLines: number; secondPass: "manual" | "complex" | null };
+    routing: {
+      deep: boolean;
+      changedLines: number;
+      secondPass: "manual" | "complex" | null;
+      /** Size from which an automatic DeepSeek pass runs. */
+      threshold?: number;
+      /** Reason code when a second pass was requested or due but skipped. */
+      secondPassSkipped?: string;
+    };
     tests: { file: string; line: number; name: string }[];
     passes: { model: string; inspections: number; submissions: number }[];
     candidates: Finding[];
@@ -83,6 +118,17 @@ export interface ReviewReport {
     errors: string[];
   };
   findings: ConfirmedFinding[];
+  /** Repository configuration applied to this review (.ntreview.yml from the base side). */
+  repoConfig?: {
+    status: "absent" | "loaded" | "disabled" | "invalid";
+    revision?: string;
+    models?: { review?: string; verify?: string };
+    skills?: string[];
+    rules?: number;
+    ignore?: number;
+    deepseekThreshold?: number;
+    maxFindings?: number;
+  };
   /**
    * Measured token usage aggregated from all ACP sessions in this review.
    * Absent in older reports or when no session reported usage (explicitly
@@ -108,7 +154,7 @@ function fail(report: ReviewReport, error: string): ReviewReport {
   return report;
 }
 
-const COMPLEX_CHANGE_LINES = 300;
+export const COMPLEX_CHANGE_LINES = 300;
 
 // Count churn outside common test, documentation and dependency lock files.
 function reviewSize(changes: Map<string, number>): number {
@@ -127,9 +173,9 @@ function reviewSize(changes: Map<string, number>): number {
 }
 
 export async function runReview(options: RunReviewOptions): Promise<ReviewReport> {
-  const model = options.model ?? DEFAULT_REVIEW_MODEL;
-  const verifyModel = options.verifyModel ?? DEFAULT_VERIFY_MODEL;
-  const maxFindings = options.maxFindings ?? 5;
+  let model = options.model ?? DEFAULT_REVIEW_MODEL;
+  let verifyModel = options.verifyModel ?? DEFAULT_VERIFY_MODEL;
+  let maxFindings = options.maxFindings ?? 5;
   const factory = options.providerFactory ?? (() => new VibeAcpProvider());
   const report: ReviewReport = {
     status: "ok",
@@ -159,7 +205,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
   let cached = 0;
   let incomplete = false;
   async function runSession(req: ProviderSessionRequest) {
+    options.signal?.throwIfAborted();
     options.checkQuota?.();
+    if (options.signal) req = { ...req, signal: AbortSignal.any([options.signal, req.signal]) };
     const { model, mode } = req;
     let accounted = false;
     const onUsage: NonNullable<ProviderSessionRequest["onUsage"]> = (id, usage) => {
@@ -203,8 +251,64 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     report.base = baseSha;
     report.head = headSha;
 
-    const diff = await diffRevisions(options.repo, baseSha, headSha);
+    // --- Repository configuration from the trusted base side -----------------
+    let repoConfig: RepoConfig | undefined;
+    if (options.repoConfig === false) {
+      report.repoConfig = { status: "disabled" };
+    } else {
+      let revision: string;
+      try {
+        revision = options.repoConfig?.revision
+          ? await resolveRevision(options.repo, options.repoConfig.revision)
+          : baseSha;
+      } catch (error) {
+        return fail(report, `Cannot resolve configuration revision: ${message(error)}`);
+      }
+      try {
+        const loaded = await loadRepoConfig(options.repo, revision, {
+          allowedModels: options.repoConfig?.allowedModels,
+          maxFindings,
+        });
+        if (loaded.status === "loaded") repoConfig = loaded.config;
+        report.repoConfig = { status: loaded.status, revision };
+      } catch (error) {
+        report.repoConfig = { status: "invalid", revision };
+        if (error instanceof RepoConfigError) return fail(report, error.message);
+        return fail(report, `Cannot read repository configuration: ${message(error)}`);
+      }
+    }
+    if (repoConfig) {
+      // Explicit operator choices (CLI flags, NTREVIEW_MODEL) win over the file.
+      if (options.model === undefined && repoConfig.models.review) model = repoConfig.models.review;
+      if (options.verifyModel === undefined && repoConfig.models.verify) verifyModel = repoConfig.models.verify;
+      if (repoConfig.maxFindings !== undefined) maxFindings = Math.min(maxFindings, repoConfig.maxFindings);
+      report.model = model;
+      report.verifyModel = verifyModel;
+      report.repoConfig = {
+        ...report.repoConfig!,
+        models: repoConfig.models,
+        skills: repoConfig.skills,
+        rules: repoConfig.rules.length,
+        ignore: repoConfig.ignore.length,
+        ...(repoConfig.deepseekThreshold !== undefined ? { deepseekThreshold: repoConfig.deepseekThreshold } : {}),
+        ...(repoConfig.maxFindings !== undefined ? { maxFindings } : {}),
+      };
+    }
+    const threshold = repoConfig?.deepseekThreshold ?? COMPLEX_CHANGE_LINES;
+    const ignored = compileIgnore(repoConfig?.ignore ?? []);
+
+    const diff = await diffRevisions(
+      options.repo,
+      baseSha,
+      headSha,
+      undefined,
+      ignorePathspecs(repoConfig?.ignore ?? []),
+    );
     const parsed = parseDiff(diff.text);
+    // Defense in depth: Git and the local matcher must agree on exclusions.
+    if ([...parsed.files, ...parsed.changes.keys()].some(ignored)) {
+      return fail(report, "Ignored path present in the diff; review refused");
+    }
     report.diff = {
       files: parsed.files,
       addedLines: parsed.addedLines,
@@ -214,18 +318,24 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     if (diff.truncated) return fail(report, "Diff exceeds the review size limit");
     const routing = report.review.routing;
     routing.changedLines = reviewSize(parsed.changes);
+    routing.threshold = threshold;
     if (parsed.files.length === 0) return report; // empty diff or only deleted files
 
-    const snapshot = await readSnapshot(options.repo, headSha, { prioritize: parsed.files });
+    const snapshot = await readSnapshot(options.repo, headSha, {
+      prioritize: parsed.files,
+      ...(repoConfig?.ignore.length ? { exclude: ignored } : {}),
+    });
     report.snapshot = {
       files: snapshot.files.size,
       bytes: snapshot.bytes,
       skipped: snapshot.skipped,
+      ...(snapshot.ignored ? { ignored: snapshot.ignored } : {}),
     };
     const tests = relatedTestExcerpts(snapshot.files, diff.text, parsed.files);
     report.review.tests = tests.map(({ file, line, name }) => ({ file, line, name }));
     const flagContext = changedFlagContext(snapshot.files, diff.text);
     const skill = options.skill ?? loadSkill();
+    const extraSkills = (repoConfig?.skills ?? []).map((name) => loadSkill(name));
     const snapshotJson = JSON.stringify({
       files: Object.fromEntries(snapshot.files),
       changed: parsed.files,
@@ -241,6 +351,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       base: baseSha,
       head: headSha,
       maxFindings,
+      extraSkills,
+      rules: repoConfig?.rules,
     });
     const seen = new Set<string>();
     const models = model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
@@ -248,10 +360,16 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       if (index === 1) {
         if (
           !routing.deep &&
-          (routing.changedLines < COMPLEX_CHANGE_LINES || report.review.candidates.length)
+          (routing.changedLines < threshold || report.review.candidates.length)
         )
           break;
-        routing.secondPass = routing.deep ? "manual" : "complex";
+        const reason = routing.deep ? "manual" : "complex";
+        const blocked = await options.secondPassGate?.(reason);
+        if (blocked) {
+          routing.secondPassSkipped = blocked;
+          break;
+        }
+        routing.secondPass = reason;
       }
       const workDir = join(work, index === 0 ? "review" : "review-second");
       await mkdir(workDir);
@@ -318,6 +436,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         excerpt: excerptAround(snapshot.files, finding.file, finding.line),
         tests,
         head: headSha,
+        rules: repoConfig?.rules,
       });
       let verifySession;
       try {

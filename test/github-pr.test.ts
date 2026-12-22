@@ -352,3 +352,36 @@ test("automatic two-pass reviews already cover the deep request", async () => {
   expect((await reviewPullRequest(deps, command)).status).toBe("skipped");
   expect(reviewCalls).toHaveLength(1);
 });
+
+describe("administrative cancellation and repository configuration", () => {
+  test("a cancelled job neither publishes nor records the revision", async () => {
+    const { deps, comments, store } = await harness({ publish: true });
+    let published = false;
+    deps.beforePublish = () => {
+      published = true;
+    };
+    deps.assertActive = () => {
+      throw new Error("job cancelled by an administrator");
+    };
+    await expect(reviewPullRequest(deps, REF)).rejects.toThrow("cancelled");
+    expect(published).toBe(false);
+    expect(comments).toHaveLength(0);
+    expect(await store.get("octo/demo", 42)).toBeUndefined();
+  });
+
+  test(".ntreview.yml is read from the PR base tip, never from the head", async () => {
+    const { deps, reviewCalls } = await harness();
+    deps.mergeBase = async () => OTHER;
+    deps.reviewOptions = { repoConfig: { allowedModels: ["mistral-5-0-flash", "zai-glm-5-3"] } };
+    await reviewPullRequest(deps, REF);
+    expect(reviewCalls[0]).toMatchObject({
+      base: OTHER,
+      head: HEAD,
+      repoConfig: { revision: BASE, allowedModels: ["mistral-5-0-flash", "zai-glm-5-3"] },
+    });
+    deps.reviewOptions = { repoConfig: false };
+    await deps.store.set("octo/demo", 42, "0".repeat(40), BASE, false);
+    await reviewPullRequest(deps, REF);
+    expect(reviewCalls[1]!.repoConfig).toBe(false);
+  });
+});

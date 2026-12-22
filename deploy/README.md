@@ -37,7 +37,8 @@ bun --no-env-file src/cli.ts dashboard
 Ouvrir [le dashboard](http://127.0.0.1:8788) puis arrêter le processus avec
 Ctrl+C avant de lancer son service. Pour un accès distant, utiliser
 `ssh -N -L 8788:127.0.0.1:8788 user@hote` sur le poste client.
-**Ne pas exposer le dashboard sur Internet.** Il ne demande aucune authentification.
+**Ne pas exposer le dashboard sur Internet.** La consultation ne demande aucune
+authentification. Seules les actions sur la file sont protégées.
 
 L’import conserve les originaux et déduplique les rapports par source, dépôt,
 PR, révisions et mode. Les copies et les annotations restent dans
@@ -98,6 +99,47 @@ Environment=NTREVIEW_DASHBOARD_PORT=8788
 Environment=NTREVIEW_DASHBOARD_GITHUB_CACHE=.ntreview/cache
 Environment=NTREVIEW_USAGE_PATH=.ntreview/cache/usage.db
 ```
+
+### Administrer la file depuis le dashboard
+
+La vue « File » du dashboard lit `.ntreview/cache/queue.db` en lecture seule.
+Les demandes d’annulation et de relance sont écrites dans
+`.ntreview/dashboard/queue-admin.db`, le seul dossier modifiable par ce service.
+Le webhook les applique, car il peut écrire dans tout `.ntreview`. Aucun droit
+supplémentaire n’est nécessaire. Le webhook doit avoir redémarré avec cette
+version pour traiter les demandes et pour passer `queue.db` en journal `DELETE`
+lisible sans écriture. Sinon, la vue indique que la file est indisponible et
+les demandes expirent après 10 minutes.
+
+Les actions sont autorisées par défaut depuis la machine elle-même. Pour les
+autoriser depuis l’adresse HTTPS Tailscale, créer un secret dédié puis
+déclarer **son chemin** dans l’unité, jamais sa valeur.
+
+```sh
+install -d -m 700 ~/.config/ntreview
+(umask 077 && openssl rand -hex 32 > ~/.config/ntreview/dashboard-admin.token)
+systemctl --user edit ntreview-dashboard
+# [Service]
+# Environment=NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE=%h/.config/ntreview/dashboard-admin.token
+systemctl --user restart ntreview-dashboard
+```
+
+Le dashboard refuse de démarrer si ce fichier est lisible par le groupe ou
+les autres utilisateurs. La saisie du secret est refusée en HTTP sur le réseau
+local. Ce réseau reste donc en lecture seule. `NTREVIEW_DASHBOARD_ADMIN=off`
+désactive toutes les actions.
+
+### Garde-fou du forfait et configuration par dépôt
+
+Le garde-fou du forfait se règle dans `.env` avec `NTREVIEW_PLAN_*` (voir
+[env.example](env.example)) puis `systemctl --user restart ntreview-webhook`.
+Il reste désactivé tant qu’aucun seuil n’est défini. Le webhook enregistre sa
+politique dans `usage.db` et le dashboard l’affiche.
+
+Chaque dépôt peut fournir un `.ntreview.yml` sur sa branche de base.
+Voir [l’exemple](ntreview.example.yml) et la
+[documentation](../README.md#configuration-par-dépôt-ntreviewyml).
+`NTREVIEW_ALLOWED_MODELS` restreint les modèles que ces fichiers peuvent choisir.
 
 ## 5. Raccorder Caddy et vérifier le routage
 

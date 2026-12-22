@@ -8,15 +8,25 @@
 // comments requires the explicit NTREVIEW_PUBLISH=1 at runtime (dry-run
 // otherwise). A job's publish mode is captured at enqueue time and additionally
 // checked against the current config before any GitHub write.
+// Administrative cancel/retry requests written by the dashboard into
+// queue-admin.db are applied here, by the process that owns the queue; a
+// cancelled running job is aborted and can no longer publish. The optional
+// Vibe plan guard (plan.ts) pauses jobs before any spending and resumes them
+// after the plan renews.
 import { createServer, type Server } from "node:http";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { installationOctokit } from "./auth.ts";
 import { reviewPullRequest } from "./pr.ts";
 import { WebhookQueue, type QueuedJob } from "./queue.ts";
+import { COMMAND_EXPIRY_MS, QueueAdminChannel } from "./queue-admin.ts";
 import { ReviewStore } from "./store.ts";
-import { UsageMonitor, quotaConfigFromEnv, type QuotaConfig } from "../usage.ts";
+import { UsageMonitor, quotaConfigFromEnv, type AccountBudget, type QuotaConfig } from "../usage.ts";
 import { metering, QuotaExceededError } from "../metering.ts";
+import { PlanGate, PlanPausedError } from "../plan.ts";
+import { readBudgetWithoutPrompt } from "../acp.ts";
+import { allowedModelsFromEnv } from "../repo-config.ts";
 import {
   parseDeepComment,
   parsePullRequestEvent,
@@ -40,6 +50,29 @@ export interface WebhookConfig {
   /** SQLite usage database path. Default: <cacheDir>/usage.db */
   usagePath?: string;
   quotas?: QuotaConfig;
+  /**
+   * Dashboard command channel (queue-admin.db). Default:
+   * <NTREVIEW_DASHBOARD_DATA or ./.ntreview/dashboard>/queue-admin.db.
+   * Only read when the dashboard has created it.
+   */
+  adminPath?: string;
+  /** Operator allowlist of models a repository may select (NTREVIEW_ALLOWED_MODELS). */
+  allowedModels?: string[];
+}
+
+/** Per-job context handed to the job handler. */
+export interface JobContext {
+  /** Aborted when an administrator cancels the running job. */
+  signal: AbortSignal;
+  /** Throws when the job is no longer active (cancelled). */
+  assertActive: () => void;
+}
+
+export class JobCancelledError extends Error {
+  constructor() {
+    super("job cancelled by an administrator");
+    this.name = "JobCancelledError";
+  }
 }
 
 const MAX_BODY_BYTES = 1_000_000;
@@ -73,17 +106,24 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     queuePath: env.NTREVIEW_QUEUE_PATH ?? join(cacheDir, "queue.db"),
     quotas: quotaConfigFromEnv(env),
     usagePath: env.NTREVIEW_USAGE_PATH ?? join(cacheDir, "usage.db"),
+    adminPath: env.NTREVIEW_QUEUE_ADMIN_PATH ??
+      join(env.NTREVIEW_DASHBOARD_DATA ?? join(process.cwd(), ".ntreview", "dashboard"), "queue-admin.db"),
+    allowedModels: allowedModelsFromEnv(env),
   };
 }
 
 export interface WebhookServerOptions {
   /** Injectable for tests; defaults to the real GitHub review flow. */
-  handleJob?: (job: QueuedJob, config: WebhookConfig) => Promise<string>;
+  handleJob?: (job: QueuedJob, config: WebhookConfig, context: JobContext) => Promise<string>;
   log?: (message: string) => void;
   /** Injectable queue for tests. */
   queue?: WebhookQueue;
   /** Injectable usage monitor for tests. */
   usageMonitor?: UsageMonitor;
+  /** Injectable no-prompt budget reader for tests (plan guard). */
+  readBudget?: () => Promise<AccountBudget | null>;
+  /** Admin command polling interval in ms (default 1000). */
+  adminPollMs?: number;
 }
 
 /**
@@ -98,12 +138,24 @@ async function defaultHandleJob(
   config: WebhookConfig,
   queue: WebhookQueue,
   usage: UsageMonitor,
+  plan: PlanGate | undefined,
+  context: JobContext,
 ): Promise<string> {
   const event = job.event;
   const [owner, repo] = event.repoFullName.split("/");
   if (!owner || !repo) throw new Error(`Bad repository name: ${event.repoFullName}`);
 
   const reviewKey = `${event.repoFullName}#${event.number}`;
+
+  // Plan guard before any spending (a fresh budget read sends no prompt).
+  if (plan?.enabled) {
+    const decision = await plan.evaluate();
+    if (decision.action === "pause") throw new PlanPausedError(decision);
+    // A manual deep request waits for the renewal instead of degrading into a
+    // duplicate simple review.
+    if (decision.action === "no_deep" && event.action === "deep") throw new PlanPausedError(decision);
+  }
+  context.assertActive();
 
   const { octokit, gitToken } = await installationOctokit(
     config.appId,
@@ -129,7 +181,18 @@ async function defaultHandleJob(
         model: config.model,
         verifyModel: config.verifyModel,
         ...metering(usage, reviewKey),
+        signal: context.signal,
+        repoConfig: { allowedModels: config.allowedModels },
+        ...(plan?.enabled
+          ? {
+              secondPassGate: async () => {
+                const decision = await plan.evaluate();
+                return decision.action === "allow" ? null : `plan:${decision.reason}`;
+              },
+            }
+          : {}),
       },
+      assertActive: context.assertActive,
       saveReport: async (report) => {
         const dir = join(config.cacheDir, "reports", owner, repo);
         await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -184,15 +247,72 @@ export function createWebhookServer(
   const queue =
     options.queue ?? new WebhookQueue(config.queuePath ?? join(config.cacheDir, "queue.db"));
   let usage = options.usageMonitor;
+  let plan: PlanGate | undefined;
   let releaseWorker: (() => void) | undefined;
   const handleJob = options.handleJob ??
-    ((job: QueuedJob, cfg: WebhookConfig) => defaultHandleJob(job, cfg, queue, usage!));
+    ((job: QueuedJob, cfg: WebhookConfig, context: JobContext) =>
+      defaultHandleJob(job, cfg, queue, usage!, plan, context));
+
+  // The job currently handled by the worker, so a cancel can abort it.
+  let current: { id: number; controller: AbortController } | null = null;
+  let admin: QueueAdminChannel | null = null;
+  let adminTimer: ReturnType<typeof setInterval> | null = null;
+  const adminPath = config.adminPath;
 
   function dispose() {
+    if (adminTimer) clearInterval(adminTimer);
+    admin?.close();
     if (!options.usageMonitor) usage?.close();
     if (!options.queue) queue.close();
     releaseWorker?.();
     server.emit("drained");
+  }
+
+  /**
+   * Apply dashboard requests. The channel file is untrusted input: every
+   * request is revalidated and applied through guarded queue transitions.
+   * Runs on its own timer so a cancel reaches a job while it is running.
+   */
+  function applyAdminCommands(now = Date.now()): void {
+    if (!adminPath) return;
+    try {
+      if (!admin) {
+        if (!existsSync(adminPath)) return;
+        admin = new QueueAdminChannel(adminPath, { create: false });
+      }
+      admin.rejectMalformed(now);
+      for (const command of admin.requested(20)) {
+        if (now - command.requestedAt > COMMAND_EXPIRY_MS || command.requestedAt > now + 60_000) {
+          admin.resolve(command.id, "expired", "expired", now);
+          log(`admin command ${command.id}: expired`);
+          continue;
+        }
+        if (command.action === "retry" && current?.id === command.jobId) {
+          admin.resolve(command.id, "rejected", "still_running", now);
+          continue;
+        }
+        const outcome = command.action === "cancel"
+          ? queue.cancel(command.jobId)
+          : queue.retry(command.jobId);
+        if (outcome.ok) {
+          admin.resolve(command.id, "applied", `from:${outcome.previous}`, now);
+          log(`admin command ${command.id}: ${command.action} job ${command.jobId} applied`);
+          if (command.action === "cancel" && current?.id === command.jobId) {
+            current.controller.abort(new JobCancelledError());
+          }
+          if (command.action === "retry") wake();
+        } else {
+          admin.resolve(command.id, "rejected", outcome.reason, now);
+          log(`admin command ${command.id}: ${command.action} job ${command.jobId} rejected (${outcome.reason})`);
+        }
+      }
+      admin.prune();
+    } catch {
+      // Never let a damaged channel file stop the webhook.
+      log("admin channel unavailable");
+      admin?.close();
+      admin = null;
+    }
   }
 
   // Sequential worker: one job at a time, polling for pending work.
@@ -212,12 +332,28 @@ export function createWebhookServer(
         queue.releaseQuotaWaits();
         const job = queue.claimNext();
         if (!job) break; // No work ready; poll again after a delay.
+        const controller = new AbortController();
+        current = { id: job.id, controller };
+        const context: JobContext = {
+          signal: controller.signal,
+          assertActive: () => {
+            if (controller.signal.aborted || queue.status(job.id) !== "running") {
+              throw new JobCancelledError();
+            }
+          },
+        };
         try {
-          const result = await handleJob(job, config);
-          queue.complete(job.id, result);
-          log(`job ${job.id} (${job.deliveryId}): ${result}`);
+          const result = await handleJob(job, config, context);
+          if (queue.complete(job.id, result)) log(`job ${job.id} (${job.deliveryId}): ${result}`);
+          else log(`job ${job.id}: cancelled, result discarded`);
         } catch (error) {
-          if (error instanceof QuotaExceededError) {
+          if (queue.status(job.id) !== "running" && queue.status(job.id) !== "publishing") {
+            log(`job ${job.id}: cancelled`);
+          } else if (error instanceof PlanPausedError) {
+            const until = error.decision.resumeAt ?? Date.now() + 15 * 60_000;
+            queue.parkUntil(job.id, until, `plan:${error.decision.reason}`);
+            log(`job ${job.id}: paused by the plan guard (${error.decision.reason}) until ${new Date(until).toISOString()}`);
+          } else if (error instanceof QuotaExceededError) {
             if (error.scope === "day") {
               queue.parkUntilUtcMidnight(job.id, "quota:day", error.consumed);
               log(`job ${job.id}: daily quota exhausted`);
@@ -233,6 +369,8 @@ export function createWebhookServer(
             else if (retry) log(`job ${job.id}: retry scheduled (${category})`);
             else log(`job ${job.id}: check publication manually (${category})`);
           }
+        } finally {
+          current = null;
         }
       }
     } finally {
@@ -335,8 +473,15 @@ export function createWebhookServer(
   server.on("listening", () => {
     try {
       releaseWorker = queue.acquireWorker();
-      if (!options.handleJob) {
+      if (!options.handleJob || options.usageMonitor) {
         usage ??= new UsageMonitor(config.usagePath ?? join(config.cacheDir, "usage.db"), config.quotas);
+        plan = new PlanGate(
+          usage.planPolicy,
+          usage,
+          "webhook",
+          options.readBudget ?? (() => readBudgetWithoutPrompt(config.model)),
+        );
+        if (plan.enabled) log("plan guard enabled");
       }
       const recovered = queue.recover();
       if (recovered.running > 0) log(`recovered ${recovered.running} interrupted job(s)`);
@@ -344,6 +489,9 @@ export function createWebhookServer(
         log(`${recovered.publishing} job(s) interrupted during publication — manual review needed`);
       pollTimer = setInterval(wake, WORKER_POLL_MS);
       pollTimer.unref?.();
+      applyAdminCommands();
+      adminTimer = setInterval(applyAdminCommands, options.adminPollMs ?? 1000);
+      adminTimer.unref?.();
       wake();
     } catch (error) {
       server.close();
@@ -354,6 +502,7 @@ export function createWebhookServer(
   server.on("close", () => {
     stopped = true;
     if (pollTimer) clearInterval(pollTimer);
+    if (adminTimer) clearInterval(adminTimer);
     if (!workerRunning) dispose();
   });
 

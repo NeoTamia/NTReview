@@ -51,9 +51,14 @@ export async function diffRevisions(
   base: string,
   head: string,
   maxChars = 400_000,
+  pathspecs: string[] = [],
 ): Promise<DiffResult> {
   assertRevision(base);
   assertRevision(head);
+  // Only exclusion pathspecs built by repo-config.ts are accepted here.
+  for (const spec of pathspecs) {
+    if (!/^:\(exclude,glob\)[A-Za-z0-9._@+*?/-]+$/.test(spec)) throw new Error("Invalid pathspec");
+  }
   const { stdout } = await execFileAsync(
     "git",
     gitArgs(repo, [
@@ -66,6 +71,7 @@ export async function diffRevisions(
       base,
       head,
       "--",
+      ...pathspecs,
     ]),
     { maxBuffer: MAX_BUFFER },
   );
@@ -193,6 +199,8 @@ export interface SnapshotRead {
   files: Map<string, string>;
   skipped: { path: string; reason: string }[];
   bytes: number;
+  /** Number of files left out by the repository ignore list. */
+  ignored?: number;
 }
 
 export interface SnapshotOptions {
@@ -200,6 +208,8 @@ export interface SnapshotOptions {
   maxTotalBytes?: number;
   maxFiles?: number;
   prioritize?: string[];
+  /** Paths excluded by the repository configuration; never read. */
+  exclude?: (path: string) => boolean;
 }
 
 /** Minimal buffered reader over a child stdout stream. */
@@ -270,7 +280,9 @@ export async function readSnapshot(
   const maxFileBytes = options.maxFileBytes ?? 200_000;
   const maxTotalBytes = options.maxTotalBytes ?? 8_000_000;
   const maxFiles = options.maxFiles ?? 3000;
-  const entries = await listTree(repo, sha);
+  const listed = await listTree(repo, sha);
+  const entries = options.exclude ? listed.filter((e) => !options.exclude!(e.path)) : listed;
+  const ignored = listed.length - entries.length;
   const preferred = new Set(options.prioritize);
   if (preferred.size)
     entries.sort((a, b) => Number(preferred.has(b.path)) - Number(preferred.has(a.path)));
@@ -294,7 +306,7 @@ export async function readSnapshot(
     budget -= entry.size;
   }
   const files = new Map<string, string>();
-  if (candidates.length === 0) return { files, skipped, bytes: maxTotalBytes - budget };
+  if (candidates.length === 0) return { files, skipped, bytes: maxTotalBytes - budget, ignored };
 
   const child = spawn("git", gitArgs(repo, ["cat-file", "--batch"]), {
     stdio: ["pipe", "pipe", "inherit"],
@@ -330,5 +342,5 @@ export async function readSnapshot(
     stdin.end();
     child.kill();
   }
-  return { files, skipped, bytes: maxTotalBytes - budget };
+  return { files, skipped, bytes: maxTotalBytes - budget, ignored };
 }

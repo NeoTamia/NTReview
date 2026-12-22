@@ -437,6 +437,7 @@ describe("selective second pass", () => {
         deep: false,
         changedLines: size,
         secondPass: size === 300 ? "complex" : null,
+        threshold: 300,
       });
       expect(result.review.passes).toHaveLength(size === 300 ? 2 : 1);
     }

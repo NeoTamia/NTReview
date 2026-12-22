@@ -11,16 +11,19 @@
 // the connection (spawn, initialize, session creation, model selection)
 // WITHOUT sending a prompt, i.e. without any model call.
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Readable, Writable } from "node:stream";
 import { client, methods, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import type {
-  ProviderSessionRequest,
-  ProviderSessionResult,
-  ReviewProvider,
-  SessionMode,
+import {
+  DEFAULT_REVIEW_MODEL,
+  VIBE_MODEL_IDS,
+  type ProviderSessionRequest,
+  type ProviderSessionResult,
+  type ReviewProvider,
+  type SessionMode,
 } from "./provider.ts";
 import type { TraceEntry } from "./snapshot.ts";
 import { usageFromAcp, type AccountBudget, type SessionUsage } from "./usage.ts";
@@ -64,14 +67,7 @@ const ENV_ALLOWLIST = [
 ];
 
 // Deliberate opt-in only for models in the tested Vibe catalog.
-const VIBE_MODELS = new Set([
-  "mistral-5-0-flash",
-  "mistral-5-0-nano",
-  "mistral-large-4-0",
-  "deepseek-v4-1-flash-1017",
-  "zai-glm-5-3",
-  "zai-glm-5-3-flash",
-]);
+const VIBE_MODELS = new Set<string>(VIBE_MODEL_IDS);
 
 export function buildChildEnv(model: string): NodeJS.ProcessEnv {
   if (!VIBE_MODELS.has(model)) throw new Error("Unsupported Vibe model: " + model);
@@ -290,6 +286,41 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
   } catch (error) {
     close();
     throw error;
+  }
+}
+
+/**
+ * Fresh account budget read: opens an ACP session and calls "_account/read"
+ * WITHOUT sending any prompt, so no model is invoked. Returns null when Vibe
+ * is unreachable or the answer is malformed (budget unknown, never zero).
+ */
+export async function readBudgetWithoutPrompt(
+  model: string = DEFAULT_REVIEW_MODEL,
+  command?: string,
+): Promise<AccountBudget | null> {
+  const workDir = await mkdtemp(join(tmpdir(), "ntreview-budget-"));
+  try {
+    await writeFile(
+      join(workDir, "snapshot.json"),
+      JSON.stringify({ files: { "a.ts": "one\n" }, changed: ["a.ts"] }),
+      { mode: 0o600 },
+    );
+    const handle = await openAcpSession({
+      model,
+      workDir,
+      mode: "review",
+      signal: AbortSignal.timeout(30_000),
+      command,
+    });
+    try {
+      return await handle.readBudget();
+    } finally {
+      handle.close();
+    }
+  } catch {
+    return null;
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
 }
 

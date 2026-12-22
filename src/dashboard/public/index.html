@@ -645,6 +645,7 @@
     <nav>
       <button id="nav-synthesis" class="active" data-view="synthesis">Synthèse</button>
       <button id="nav-history" data-view="history">Historique</button>
+      <button id="nav-queue" data-view="queue">File</button>
     </nav>
   </header>
   <main id="main"></main>
@@ -678,6 +679,38 @@ let renderEpoch = 0;
 let renderedHash = null;
 
 // Filter/sort state (mirrored in the history URL hash).
+let queueStatus = "";
+let queueTimer = null;
+const QUEUE_REFRESH_MS = 10000;
+const QUEUE_STATUS_LABELS = {
+  pending: ["En attente", "gray"],
+  running: ["En cours", "blue"],
+  publishing: ["Publication incertaine", "orange"],
+  done: ["Terminé", "green"],
+  dead: ["Échec", "red"],
+  quota_wait: ["Reporté", "yellow"],
+  cancelled: ["Annulé", "gray"],
+};
+const QUEUE_ERROR_LABELS = {
+  network: "réseau", http_429: "limitation HTTP 429", http_5xx: "erreur serveur", http_4xx: "requête refusée",
+  github_auth: "authentification GitHub", github_not_found: "introuvable sur GitHub", vibe_acp: "connexion Vibe",
+  timeout: "délai dépassé", rate_limit: "limitation de débit", quota_exhausted: "quota épuisé",
+  terminal: "erreur définitive", unknown: "erreur inconnue", interrupted: "interrompu",
+  "cancelled:admin": "annulé par un administrateur", "quota:day": "quota quotidien",
+  "plan:reserve": "réserve du forfait", "plan:plan_exhausted": "forfait épuisé",
+  "plan:deep_cutoff": "passes approfondies suspendues", "plan:budget_missing": "relevé du forfait absent",
+  "plan:budget_stale": "relevé du forfait périmé", "plan:budget_pre_reset": "relevé antérieur au renouvellement",
+};
+const COMMAND_LABELS = {
+  requested: ["Transmise au worker", "blue"], applied: ["Appliquée", "green"],
+  rejected: ["Refusée", "red"], expired: ["Expirée", "gray"],
+};
+const COMMAND_REASONS = {
+  publishing: "publication en cours ou incertaine", not_cancellable: "état non annulable",
+  not_retryable: "état non relançable", retry_limit: "limite de relances atteinte",
+  not_found: "job introuvable", still_running: "annulation encore en cours", expired: "worker indisponible",
+  invalid: "requête invalide",
+};
 let filterRepo = "";
 let filterStatus = "";
 let filterSearch = "";
@@ -784,6 +817,7 @@ async function initCsrf() {
 //   #/                      → Synthèse
 //   #/historique?...        → Historique (filters/sort in query string)
 //   #/review/<encoded-id>   → Détail d'une review
+//   #/file?status=dead      → File d'attente du webhook (administration)
 //
 // Navigation pushes a new history entry; filter/sort changes inside the
 // history view use replaceState so typing does not spam the history stack.
@@ -804,6 +838,12 @@ function parseRoute() {
       sort: params.get("sort") || "reviewedAt",
       desc: params.get("desc") !== "0",
     };
+  }
+  if (path === "/file" || path.startsWith("/file?")) {
+    const qIndex = path.indexOf("?");
+    const params = new URLSearchParams(qIndex >= 0 ? path.slice(qIndex + 1) : "");
+    const status = params.get("status") || "";
+    return { view: "queue", status: QUEUE_STATUS_LABELS[status] ? status : "" };
   }
   if (path.startsWith("/review/")) {
     const encoded = path.slice("/review/".length);
@@ -843,6 +883,8 @@ function renderRoute() {
   const navHistory = document.getElementById("nav-history");
   navSynthesis.className = route.view === "synthesis" ? "active" : "";
   navHistory.className = route.view === "history" ? "active" : "";
+  document.getElementById("nav-queue").className = route.view === "queue" ? "active" : "";
+  if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
 
   if (route.view === "synthesis") {
     renderSynthesis(epoch);
@@ -856,6 +898,9 @@ function renderRoute() {
     renderHistory(epoch);
   } else if (route.view === "detail") {
     renderDetailRoute(route.id, epoch);
+  } else if (route.view === "queue") {
+    queueStatus = route.status;
+    renderQueue(epoch);
   }
 }
 
@@ -868,9 +913,19 @@ document.addEventListener("click", function(event) {
   const navBtn = target.closest("[data-view]");
   if (navBtn) {
     const view = navBtn.getAttribute("data-view");
-    navigate(view === "history" ? buildHistoryHash() : "#/");
+    navigate(view === "history" ? buildHistoryHash() : view === "queue" ? buildQueueHash() : "#/");
     return;
   }
+
+  // Queue administration.
+  const queueBtn = target.closest("[data-queue-action]");
+  if (queueBtn) {
+    queueAction(Number(queueBtn.getAttribute("data-job-id")), queueBtn.getAttribute("data-queue-action"));
+    return;
+  }
+  if (target.closest("[data-queue-refresh]")) { renderRoute(); return; }
+  if (target.closest("#admin-login-submit")) { adminLogin(); return; }
+  if (target.closest("#admin-logout")) { adminLogout(); return; }
 
   // Review row click → navigate to detail.
   const row = target.closest("tr[data-review-id]");
@@ -927,6 +982,7 @@ document.addEventListener("keydown", function(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
   if (event.key === "Escape") { closeModal(); return; }
+  if (event.key === "Enter" && target.id === "admin-token") { event.preventDefault(); adminLogin(); return; }
   if (event.key !== "Enter" && event.key !== " ") return;
   const row = target.closest("tr[data-review-id]");
   if (row && target === row) {
@@ -952,6 +1008,11 @@ document.addEventListener("change", function(event) {
   if (!(target instanceof Element)) return;
   if (target.id === "filter-repo") { filterRepo = target.value; applyFilterUpdate(); }
   if (target.id === "filter-status") { filterStatus = target.value; applyFilterUpdate(); }
+  if (target.id === "queue-status") {
+    queueStatus = target.value;
+    history.replaceState(history.state, "", buildQueueHash());
+    renderRoute();
+  }
 });
 
 function applyFilterUpdate() {
@@ -1046,7 +1107,8 @@ function renderQuotas(quotas, reviewKey) {
   if (!quotas) return '<p class="dim">Suivi des quotas indisponible</p>';
   const hasBudget = quotas.budget != null;
   const hasQuotas = quotas.enabled && quotas.quotas && quotas.quotas.length > 0;
-  if (!hasBudget && !hasQuotas) return "";
+  const plan = quotas.plan || { enabled: false, decisions: [] };
+  if (!hasBudget && !hasQuotas && !plan.enabled) return "";
 
   let html = '<div class="detail-section"><h3>Quotas et forfait</h3>';
 
@@ -1083,7 +1145,46 @@ function renderQuotas(quotas, reviewKey) {
     }
   }
 
+  html += renderPlanGuard(plan);
   html += "</div>";
+  return html;
+}
+
+const PLAN_ACTIONS = {
+  allow: ["Reviews autorisées", "green"],
+  no_deep: ["Passes approfondies suspendues", "yellow"],
+  pause: ["Reviews automatiques en pause", "red"],
+};
+const PLAN_REASONS = {
+  ok: "forfait sous les seuils", deep_cutoff: "seuil des passes approfondies atteint",
+  reserve: "réserve personnelle atteinte", plan_exhausted: "forfait épuisé",
+  budget_missing: "aucun relevé du forfait", budget_stale: "relevé trop ancien",
+  budget_pre_reset: "relevé antérieur au renouvellement", disabled: "garde-fou désactivé",
+};
+
+/** Plan guard policy and latest decisions (all values escaped). */
+function renderPlanGuard(plan) {
+  if (!plan.enabled || !plan.policy) {
+    return '<p class="text-faint">Garde-fou du forfait désactivé. Les limites locales restent appliquées.</p>';
+  }
+  const p = plan.policy;
+  const parts = [];
+  if (p.reservePercent != null) parts.push("pause à partir de " + (100 - p.reservePercent) + " % (réserve de " + p.reservePercent + " %)");
+  if (p.deepCutoffPercent != null) parts.push("passes DeepSeek coupées à partir de " + p.deepCutoffPercent + " %");
+  parts.push("relevé relu sans prompt au-delà de " + Math.round(p.maxAgeSeconds / 60) + " min");
+  parts.push("mesure indisponible : " + (p.onUnknown === "pause" ? "pause" : "poursuite sans passe approfondie"));
+  let html = "<p><strong>Garde-fou du forfait</strong> · " + esc(parts.join(" · ")) + ". La vérification GLM reste obligatoire.</p>";
+  const last = plan.decisions && plan.decisions[0];
+  if (last) {
+    const a = PLAN_ACTIONS[last.action] || [last.action, "gray"];
+    let line = '<span class="badge badge-' + a[1] + '"><span class="badge-dot"></span>' + esc(a[0]) + "</span> " +
+      esc(PLAN_REASONS[last.reason] || last.reason) + " · décision " + (last.scope === "cli" ? "CLI" : "webhook") + " du " + esc(fmtEpoch(last.at));
+    if (last.usagePercentage != null) line += " · " + esc(Math.round(last.usagePercentage * 10) / 10) + " % utilisé";
+    if (last.resumeAt && last.action !== "allow") line += " · reprise prévue le " + esc(fmtEpoch(last.resumeAt));
+    html += "<p>" + line + "</p>";
+  } else {
+    html += '<p class="text-faint">Aucune décision enregistrée pour le moment.</p>';
+  }
   return html;
 }
 
@@ -1321,6 +1422,174 @@ function toggleSort(key) {
   applyFilterUpdate();
 }
 
+// ---------- Queue view ----------
+function buildQueueHash() {
+  return "#/file" + (queueStatus ? "?status=" + encodeURIComponent(queueStatus) : "");
+}
+
+function fmtEpoch(ms) {
+  return ms ? fmtDate(new Date(ms).toISOString()) : "—";
+}
+
+function queueErrorLabel(code) {
+  if (!code) return "";
+  if (QUEUE_ERROR_LABELS[code]) return QUEUE_ERROR_LABELS[code];
+  const base = code.replace(/^publishing_uncertain:/, "").split(":")[0];
+  const label = QUEUE_ERROR_LABELS[base] || code;
+  return code.startsWith("publishing_uncertain:") ? "publication incertaine (" + label + ")" : label;
+}
+
+function renderAdminBox(admin) {
+  let html = '<div class="detail-section"><h3>Administration</h3>';
+  if (admin.mode === "off") {
+    html += '<p class="text-dim">Administration désactivée (NTREVIEW_DASHBOARD_ADMIN=off). Lecture seule.</p>';
+  } else if (admin.actor === "local") {
+    html += '<p>Administration locale autorisée sur cette machine.</p>';
+  } else if (admin.actor === "token") {
+    html += '<p>Session administrateur active. <button class="btn" id="admin-logout">Se déconnecter</button></p>';
+  } else if (admin.tokenLogin) {
+    html += '<p class="text-dim">Lecture seule. Saisissez le secret administrateur dédié pour annuler ou relancer des jobs.</p>';
+    html += '<div class="filters"><input type="password" id="admin-token" autocomplete="off" aria-label="Secret administrateur" placeholder="Secret administrateur">';
+    html += '<button class="btn btn-primary" id="admin-login-submit">Se connecter</button></div>';
+  } else if (admin.tokenConfigured && !admin.secureTransport) {
+    html += '<p class="text-dim">Lecture seule. Sur le réseau local en HTTP, la connexion administrateur est refusée. Utilisez l’adresse HTTPS Tailscale ou la machine elle-même.</p>';
+  } else {
+    html += '<p class="text-dim">Lecture seule depuis cet accès. Les actions sont réservées à la machine locale.</p>';
+  }
+  html += "</div>";
+  return html;
+}
+
+async function renderQueue(epoch) {
+  const main = document.getElementById("main");
+  if (!main.querySelector("#queue-view")) {
+    main.innerHTML = '<div class="empty"><div class="empty-title">Chargement…</div></div>';
+  }
+  let data;
+  try {
+    data = await api("/api/queue?limit=100" + (queueStatus ? "&status=" + encodeURIComponent(queueStatus) : ""));
+  } catch (e) {
+    if (epoch !== renderEpoch) return;
+    main.innerHTML = '<div class="empty"><div class="empty-title">File indisponible</div><div class="empty-hint">' + esc(e.message) + "</div></div>";
+    return;
+  }
+  if (epoch !== renderEpoch) return;
+  const admin = data.admin || { mode: "off" };
+  const canAct = admin.actor === "local" || admin.actor === "token";
+  let html = '<div id="queue-view">';
+  html += '<div class="detail-header"><div class="detail-title">File d’attente du webhook</div>';
+  html += '<button class="btn" data-queue-refresh="1">Actualiser</button></div>';
+  if (!data.available) {
+    html += '<div class="empty"><div class="empty-title">File indisponible</div><div class="empty-hint">La base de la file n’existe pas encore ou n’est pas lisible. Vérifiez NTREVIEW_QUEUE_PATH ou le cache GitHub.</div></div></div>';
+    main.innerHTML = html;
+    return;
+  }
+  html += '<div class="stats-grid">';
+  for (const key of Object.keys(QUEUE_STATUS_LABELS)) {
+    const label = QUEUE_STATUS_LABELS[key];
+    html += statCard(label[0], fmtNum(data.counts[key] || 0), key === "dead" && data.counts[key] ? "red" : key === "publishing" && data.counts[key] ? "yellow" : "", "");
+  }
+  html += "</div>";
+  if (data.counts.publishing) {
+    html += '<p class="text-yellow">Une publication a été interrompue. Vérifiez les commentaires sur GitHub : ces jobs ne sont jamais relancés ni annulés automatiquement.</p>';
+  }
+  html += renderAdminBox(admin);
+  html += '<div class="filters"><select id="queue-status" aria-label="Filtrer par statut"><option value="">Tous les statuts</option>';
+  for (const key of Object.keys(QUEUE_STATUS_LABELS)) {
+    html += '<option value="' + esc(key) + '"' + (queueStatus === key ? " selected" : "") + ">" + esc(QUEUE_STATUS_LABELS[key][0]) + "</option>";
+  }
+  html += "</select></div>";
+  if (data.jobs.length === 0) {
+    html += '<div class="empty"><div class="empty-title">Aucun job</div></div>';
+  } else {
+    html += '<div class="table-wrap"><table><thead><tr><th>Job</th><th>Dépôt / PR</th><th>Statut</th><th class="cell-num">Tentatives</th>';
+    html += '<th class="hide-mobile">Créé</th><th class="hide-mobile">Terminé / prochain essai</th><th>Erreur</th><th>Actions</th></tr></thead><tbody>';
+    for (const job of data.jobs) {
+      const st = QUEUE_STATUS_LABELS[job.status] || [job.status, "gray"];
+      const pr = job.repo ? job.repo + (job.number ? " #" + job.number : "") : "—";
+      const kind = job.action === "deep" ? ' <span class="badge badge-blue">deep</span>' : "";
+      const mode = job.publish ? ' <span class="badge badge-orange">publication</span>' : "";
+      let when = job.finishedAt ? fmtEpoch(job.finishedAt) : "—";
+      if (job.nextAttemptAt) when = "prochain essai " + fmtEpoch(job.nextAttemptAt);
+      let actions = "";
+      if (job.publicationUncertain) {
+        actions = '<span class="text-yellow">Vérifier sur GitHub</span>';
+      } else if (canAct && job.canCancel) {
+        actions = '<button class="btn" data-queue-action="cancel" data-job-id="' + esc(job.id) + '">Annuler</button>';
+      } else if (canAct && job.canRetry) {
+        actions = '<button class="btn" data-queue-action="retry" data-job-id="' + esc(job.id) + '">Relancer</button>';
+      }
+      html += "<tr><td class=\"cell-mono\">#" + esc(job.id) + "</td>";
+      html += "<td><div>" + esc(pr) + kind + mode + '</div><div class="cell-faint" style="font-size:12px">' + esc(job.headSha || "") + "</div></td>";
+      html += '<td><span class="badge badge-' + st[1] + '"><span class="badge-dot"></span>' + esc(st[0]) + "</span></td>";
+      html += '<td class="cell-num">' + esc(job.attempts) + "/" + esc(job.maxAttempts) + (job.adminRetries ? '<div class="cell-faint" style="font-size:12px">' + esc(job.adminRetries) + " relance(s)</div>" : "") + "</td>";
+      html += '<td class="cell-dim nowrap hide-mobile">' + esc(fmtEpoch(job.createdAt)) + "</td>";
+      html += '<td class="cell-dim hide-mobile">' + esc(when) + "</td>";
+      html += '<td class="cell-dim">' + esc(queueErrorLabel(job.error) || (job.result ? "résultat : " + job.result : "")) + "</td>";
+      html += "<td>" + actions + "</td></tr>";
+    }
+    html += "</tbody></table></div>";
+    html += '<p class="text-faint">' + esc(data.jobs.length) + " job(s) affiché(s), au plus " + esc(data.limit) + ". Actualisation automatique toutes les 10 s.</p>";
+  }
+  if (data.commands && data.commands.length) {
+    html += '<div class="detail-section"><h3>Demandes récentes</h3>';
+    for (const c of data.commands.slice(0, 10)) {
+      const cs = COMMAND_LABELS[c.status] || [c.status, "gray"];
+      const reason = c.reason && c.status !== "applied" ? " · " + (COMMAND_REASONS[c.reason] || c.reason) : "";
+      html += "<p>" + esc(fmtEpoch(c.requestedAt)) + " · " + esc(c.action === "cancel" ? "Annulation" : "Relance") + " du job #" + esc(c.jobId) +
+        ' · <span class="badge badge-' + cs[1] + '">' + esc(cs[0]) + "</span>" + esc(reason) + "</p>";
+    }
+    html += "</div>";
+  }
+  html += "</div>";
+  main.innerHTML = html;
+  scheduleQueueRefresh(epoch);
+}
+
+// Never re-render while the administrator is typing the secret.
+function scheduleQueueRefresh(epoch) {
+  queueTimer = setTimeout(function() {
+    if (epoch !== renderEpoch) return;
+    const input = document.getElementById("admin-token");
+    if (input && (input.value || document.activeElement === input)) scheduleQueueRefresh(epoch);
+    else renderQueue(epoch);
+  }, QUEUE_REFRESH_MS);
+}
+
+async function queueAction(jobId, action) {
+  const question = action === "cancel"
+    ? "Annuler le job #" + jobId + " ? Une review en cours est interrompue avant toute publication."
+    : "Relancer le job #" + jobId + " ? Le mode de publication d’origine est conservé.";
+  if (!window.confirm(question)) return;
+  try {
+    await api("/api/queue/jobs/" + encodeURIComponent(jobId) + "/" + action, { method: "POST", body: {} });
+    showToast("Demande transmise au worker", "success");
+  } catch (e) {
+    showToast("Refusé : " + e.message, "error");
+  }
+  renderRoute();
+}
+
+async function adminLogin() {
+  const input = document.getElementById("admin-token");
+  if (!input || !input.value) return;
+  const token = input.value;
+  input.value = "";
+  try {
+    const data = await api("/api/admin/login", { method: "POST", body: { token: token } });
+    csrfToken = data.csrfToken;
+    showToast("Session administrateur ouverte pour 30 minutes", "success");
+  } catch (e) {
+    showToast("Connexion refusée : " + e.message, "error");
+  }
+  renderRoute();
+}
+
+async function adminLogout() {
+  try { await api("/api/admin/logout", { method: "POST", body: {} }); } catch {}
+  renderRoute();
+}
+
 // ---------- Detail view ----------
 async function renderDetailRoute(id, epoch) {
   const main = document.getElementById("main");
@@ -1397,7 +1666,28 @@ function renderDetail(detail, quotas) {
         '<span class="pass-stat">' + p.submissions + " propositions</span>" +
         "</div>";
     }
+    const routing = report && report.review && report.review.routing;
+    if (routing && routing.secondPassSkipped) {
+      html += '<p class="text-yellow">Passe DeepSeek non lancée : ' + esc(routing.secondPassSkipped.indexOf("plan:") === 0
+        ? "garde-fou du forfait (" + (PLAN_REASONS[routing.secondPassSkipped.slice(5)] || routing.secondPassSkipped) + ")"
+        : routing.secondPassSkipped) + ". La vérification GLM a été conservée.</p>";
+    }
     html += "</div>";
+  }
+
+  const rc = report && report.repoConfig;
+  if (rc && rc.status !== "absent") {
+    const statusText = { loaded: "appliquée", disabled: "désactivée", invalid: "invalide, review refusée" }[rc.status] || rc.status;
+    let line = ".ntreview.yml " + statusText;
+    if (rc.revision) line += " · révision de base " + shortSha(rc.revision);
+    if (rc.status === "loaded") {
+      if (rc.skills && rc.skills.length) line += " · skills : " + rc.skills.join(", ");
+      line += " · " + (rc.rules || 0) + " règle(s), " + (rc.ignore || 0) + " motif(s) ignoré(s)";
+      if (rc.deepseekThreshold) line += " · seuil DeepSeek " + rc.deepseekThreshold;
+      if (rc.maxFindings) line += " · " + rc.maxFindings + " alerte(s) max";
+    }
+    if (report.snapshot && report.snapshot.ignored) line += " · " + report.snapshot.ignored + " fichier(s) exclus de la copie";
+    html += '<div class="detail-section"><h3>Configuration du dépôt</h3><p>' + esc(line) + "</p></div>";
   }
 
   if (report && report.findings && report.findings.length > 0) {

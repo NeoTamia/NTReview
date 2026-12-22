@@ -2,7 +2,7 @@
 // NTReview command line entry point.
 //   review    — local review of a Git repository between two revisions
 //   serve     — GitHub App webhook server (see README for the required env)
-//   dashboard — local read-only dashboard for review history
+//   dashboard — local dashboard: review history, webhook queue administration
 //   import    — import historical reports into the dashboard store
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -14,11 +14,21 @@ import type { ReviewProvider, SessionMode } from "./provider.ts";
 import { createDashboardServer } from "./dashboard/server.ts";
 import { defaultDataDir, DashboardStore } from "./dashboard/store.ts";
 import { importGithubCache, importResultsFile, importSingleReport } from "./dashboard/import.ts";
+import { adminConfigFromEnv } from "./dashboard/admin.ts";
+import { PlanGate } from "./plan.ts";
+import { readBudgetWithoutPrompt } from "./acp.ts";
+import { allowedModelsFromEnv } from "./repo-config.ts";
+import type { AccountBudget } from "./usage.ts";
 
 export interface CliDeps {
   providerFactory?: (mode: SessionMode, model: string) => ReviewProvider;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
+  /** Tests: usage database to meter against even with a fake provider. */
+  usagePath?: string;
+  /** Tests: no-prompt budget reader for the plan guard. */
+  readBudget?: () => Promise<AccountBudget | null>;
+  env?: NodeJS.ProcessEnv;
 }
 
 const USAGE = `NTReview — self-hosted pull request reviewer (models via your Vibe subscription)
@@ -37,6 +47,8 @@ Review options:
   --review-timeout MS   review session budget (default: 360000)
   --verify-timeout MS   per-finding verification budget (default: 240000)
   --max-findings N      maximum candidates to verify (default: 5)
+  --config-rev REV      trusted revision holding .ntreview.yml (default: --base)
+  --no-repo-config      ignore the repository .ntreview.yml
   --out FILE            write the JSON report to FILE instead of stdout
 
 Dashboard options:
@@ -60,11 +72,16 @@ Serve environment:
   NTREVIEW_PUBLISH=1                 enable inline comment publication (default: dry-run)
   NTREVIEW_PORT / NTREVIEW_HOST      listen address (default 127.0.0.1:8787)
   NTREVIEW_MODEL / NTREVIEW_VERIFY_MODEL
+  NTREVIEW_ALLOWED_MODELS            models a .ntreview.yml may select (comma list)
+  NTREVIEW_PLAN_RESERVE_PERCENT      Vibe plan reserve, pause above 100 - N % (off by default)
+  NTREVIEW_PLAN_DEEP_CUTOFF_PERCENT  disable DeepSeek passes from N % of the plan
 
 Dashboard environment:
   NTREVIEW_DASHBOARD_PORT            listen port (default: 8788)
   NTREVIEW_DASHBOARD_DATA            data directory (default: ./.ntreview/dashboard)
   NTREVIEW_DASHBOARD_GITHUB_CACHE    GitHub cache dir to auto-scan
+  NTREVIEW_DASHBOARD_ADMIN           queue administration: local (default) or off
+  NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE  dedicated admin secret for HTTPS remote access
 `;
 
 function parseFlags(args: string[]): Record<string, string> {
@@ -72,11 +89,13 @@ function parseFlags(args: string[]): Record<string, string> {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (!arg.startsWith("--")) throw new Error(`Unexpected argument: ${arg}`);
-    if (arg === "--deep") {
-      flags.deep = "true";
+    if (arg === "--deep" || arg === "--no-repo-config") {
+      flags[arg.slice(2)] = "true";
       continue;
     }
-    if (arg.startsWith("--deep=")) throw new Error("--deep takes no value");
+    if (arg.startsWith("--deep=") || arg.startsWith("--no-repo-config=")) {
+      throw new Error(`${arg.split("=")[0]} takes no value`);
+    }
     const eq = arg.indexOf("=");
     if (eq > 2) {
       flags[arg.slice(2, eq)] = arg.slice(eq + 1);
@@ -111,7 +130,9 @@ function summarize(report: ReviewReport): string {
     `status: ${report.status}`,
     `revisions: ${short(report.base)}..${short(report.head)}`,
     `diff: ${report.diff.files.length} file(s), ${report.diff.addedLines} added line(s)${report.diff.truncated ? " (truncated)" : ""}`,
-    `routing: ${report.review.routing.changedLines} changed line(s), second pass: ${report.review.routing.secondPass ?? "none"}`,
+    `routing: ${report.review.routing.changedLines} changed line(s), second pass: ${report.review.routing.secondPass ?? "none"}` +
+      (report.review.routing.secondPassSkipped ? ` (skipped: ${report.review.routing.secondPassSkipped})` : ""),
+    `repository config: ${report.repoConfig?.status ?? "n/a"}`,
     `snapshot: ${report.snapshot.files} file(s), ${report.snapshot.skipped.length} skipped`,
     `review (${report.review.passes.map((p) => p.model).join(" → ") || report.model}): ${report.review.candidates.length} candidate(s), ${report.review.invalid.length} invalid submission(s), ${report.review.inspections.length} inspection(s)`,
     `verification (${report.verifyModel}): ${report.verification.confirmed} confirmed, ${report.compatibilityRisks.length} compatibility risk(s), ${report.verification.rejected} rejected, ${report.verification.errors.length} error(s)`,
@@ -126,6 +147,7 @@ function summarize(report: ReviewReport): string {
 }
 
 async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
+  const env = deps.env ?? process.env;
   const out = deps.stdout ?? ((text: string) => process.stdout.write(text));
   const err = deps.stderr ?? ((text: string) => process.stderr.write(text));
   let flags: Record<string, string>;
@@ -154,6 +176,9 @@ async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
       verifyTimeoutMs: intFlag(flags, "verify-timeout"),
       maxFindings: intFlag(flags, "max-findings"),
       providerFactory: deps.providerFactory,
+      repoConfig: flags["no-repo-config"] === "true"
+        ? false
+        : { revision: flags["config-rev"] ?? base, allowedModels: allowedModelsFromEnv(env) },
     };
   } catch (error) {
     err(`${error instanceof Error ? error.message : String(error)}\n`);
@@ -162,11 +187,31 @@ async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
   let report: ReviewReport;
   let usage: UsageMonitor | undefined;
   try {
-    if (!deps.providerFactory) {
-      const path = process.env.NTREVIEW_USAGE_PATH ??
-        resolve(process.env.NTREVIEW_CACHE_DIR ?? ".ntreview/cache", "usage.db");
-      usage = new UsageMonitor(path, quotaConfigFromEnv(), { local: true });
+    if (!deps.providerFactory || deps.usagePath) {
+      const path = deps.usagePath ?? env.NTREVIEW_USAGE_PATH ??
+        resolve(env.NTREVIEW_CACHE_DIR ?? ".ntreview/cache", "usage.db");
+      usage = new UsageMonitor(path, quotaConfigFromEnv(env), { local: true });
       Object.assign(options, metering(usage));
+      const plan = new PlanGate(
+        usage.planPolicy,
+        usage,
+        "cli",
+        deps.readBudget ?? (() => readBudgetWithoutPrompt(options.model)),
+      );
+      if (plan.enabled) {
+        const decision = await plan.evaluate();
+        if (decision.action === "pause") {
+          err(`plan guard: review paused (${decision.reason}); no model was called\n`);
+          return 1;
+        }
+        if (decision.action === "no_deep" && options.deep) {
+          err(`plan guard: deep pass disabled (${decision.reason}); GLM verification still runs\n`);
+        }
+        options.secondPassGate = async () => {
+          const next = await plan.evaluate();
+          return next.action === "allow" ? null : `plan:${next.reason}`;
+        };
+      }
     }
     report = await runReview(options);
   } catch (error) {
@@ -246,10 +291,21 @@ async function dashboardCommand(args: string[], deps: CliDeps): Promise<number> 
     return 2;
   }
 
+  let admin;
+  try {
+    admin = await adminConfigFromEnv(process.env);
+  } catch (error) {
+    err(`dashboard: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
+
   const server = createDashboardServer({
     dataDir,
     host,
     port,
+    admin,
+    queuePath: process.env.NTREVIEW_QUEUE_PATH,
+    adminPath: process.env.NTREVIEW_QUEUE_ADMIN_PATH,
     nookUrl: process.env.NOOK_URL,
     nookLanUrl: process.env.NOOK_LAN_URL,
     nookTailscaleUrl: process.env.NOOK_TAILSCALE_URL,

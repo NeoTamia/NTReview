@@ -40,5 +40,6 @@ review.example.com {
 # Dashboard access (loopback-only via SSH tunnel recommended).
 #   ssh -L 8788:127.0.0.1:8788 user@host
 # Then open http://127.0.0.1:8788 locally.
-# Do NOT expose the dashboard publicly — it has no authentication.
+# Do NOT expose the dashboard publicly — reading requires no authentication
+# (only queue actions are protected: local admin or a dedicated secret).
 # ---------------------------------------------------------------------------

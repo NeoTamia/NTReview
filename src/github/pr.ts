@@ -42,6 +42,11 @@ export interface GitHubReviewDeps {
    * never blindly reposted on recovery.
    */
   beforePublish?: (head: string, base: string) => void;
+  /**
+   * Throws when the queued job was cancelled meanwhile. Checked after the
+   * review and before any publication or dedup-state write.
+   */
+  assertActive?: () => void;
 }
 
 export interface PullRequestResult {
@@ -166,8 +171,14 @@ export async function reviewPullRequest(
   }
 
   const base = await (deps.mergeBase ?? defaultMergeBase)(mirror, baseSha, headSha);
+  // .ntreview.yml is read from the base branch tip fetched above, never from
+  // the pull request head.
+  const repoConfig = deps.reviewOptions?.repoConfig === false
+    ? false
+    : { ...deps.reviewOptions?.repoConfig, revision: baseSha };
   const report = await runReviewFn({
     ...deps.reviewOptions,
+    repoConfig,
     deep,
     repo: mirror,
     base,
@@ -186,6 +197,7 @@ export async function reviewPullRequest(
   ) {
     return { status: "stale", reason: "pull request changed during review" };
   }
+  deps.assertActive?.();
   // Upgrading a normal review must not repost its inline comments.
   const posted = new Set(sameRevision ? previous.publishedLines : []);
   const anchor = (f: ReviewReport["findings"][number]) => `${f.file}:${f.line}`;

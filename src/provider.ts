@@ -47,3 +47,13 @@ export interface ReviewProvider {
 export const DEFAULT_REVIEW_MODEL = "mistral-5-0-flash";
 export const DEFAULT_VERIFY_MODEL = "zai-glm-5-3";
 export const SECOND_REVIEW_MODEL = "deepseek-v4-1-flash-1017";
+
+/** Vibe models NTReview is tested with. The only models the app may select. */
+export const VIBE_MODEL_IDS = [
+  "mistral-5-0-flash",
+  "mistral-5-0-nano",
+  "mistral-large-4-0",
+  "deepseek-v4-1-flash-1017",
+  "zai-glm-5-3",
+  "zai-glm-5-3-flash",
+] as const;

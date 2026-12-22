@@ -6,6 +6,10 @@
 // retried. A 'publishing' status is persisted immediately before the GitHub
 // createReview call so a crash mid-publication is never blindly reposted.
 // No prompt text, secrets, or raw exception messages are stored.
+// Administrative cancel/retry (from the dashboard, through queue-admin.ts) is
+// applied here with guarded transitions: complete/fail/park only update a job
+// that is still active, so a cancellation can never be overwritten, and a
+// job in 'publishing' can be neither cancelled nor retried.
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -17,7 +21,8 @@ export type JobStatus =
   | "publishing"
   | "done"
   | "dead"
-  | "quota_wait";
+  | "quota_wait"
+  | "cancelled";
 
 export interface QueuedJob {
   id: number;
@@ -33,7 +38,16 @@ export interface QueuedJob {
   finishedAt: number | null;
   lastError: string | null;
   result: string | null;
+  adminRetries: number;
 }
+
+/** Outcome of an administrative action, as a compact reason code. */
+export type AdminOutcome =
+  | { ok: true; previous: JobStatus }
+  | { ok: false; reason: "not_found" | "publishing" | "not_cancellable" | "not_retryable" | "retry_limit" };
+
+/** Maximum number of manual retries per job. */
+export const MAX_ADMIN_RETRIES = 10;
 
 export interface QueueOptions {
   /** Maximum delivery attempts before a job is marked dead. Default 5. */
@@ -171,8 +185,10 @@ export class WebhookQueue {
   constructor(private readonly dbPath: string, options: QueueOptions = {}) {
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     this.db = new Database(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec("PRAGMA busy_timeout = 5000");
+    // The dashboard opens this file read-only from a sandbox without write
+    // access to the cache. WAL would require it to create -shm/-wal files.
+    this.db.exec("PRAGMA journal_mode = DELETE");
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
@@ -220,6 +236,10 @@ export class WebhookQueue {
       CREATE INDEX IF NOT EXISTS idx_jobs_status_next
         ON jobs(status, next_attempt_at);
     `);
+    const columns = this.db.query("PRAGMA table_info(jobs)").all() as { name: string }[];
+    if (!columns.some((c) => c.name === "admin_retries")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN admin_retries INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   /**
@@ -285,11 +305,72 @@ export class WebhookQueue {
     if (!result.changes) throw new Error("Inactive job or unresolved publication for this revision");
   }
 
-  /** Mark a job as successfully completed. */
-  complete(jobId: number, result: string): void {
-    this.db
-      .query("UPDATE jobs SET status = 'done', finished_at = ?, result = ? WHERE id = ?")
-      .run(Date.now(), result, jobId);
+  /**
+   * Mark a job as successfully completed. Only an active job is updated: a
+   * job cancelled (or retried) while the worker was busy keeps its status.
+   * Returns false when the job was no longer active.
+   */
+  complete(jobId: number, result: string): boolean {
+    return this.db
+      .query(`UPDATE jobs SET status = 'done', finished_at = ?, result = ?
+              WHERE id = ? AND status IN ('running', 'publishing')`)
+      .run(Date.now(), result, jobId).changes === 1;
+  }
+
+  /** Current status of a job, or null if unknown. */
+  status(jobId: number): JobStatus | null {
+    const row = this.db.query("SELECT status FROM jobs WHERE id = ?").get(jobId) as
+      | { status: JobStatus }
+      | null;
+    return row?.status ?? null;
+  }
+
+  /**
+   * Cancel a job that has not reached publication. Pending, quota-parked and
+   * running jobs can be cancelled; the worker notices through status() and its
+   * abort signal, and markPublishing() refuses a cancelled job. A job in
+   * 'publishing' is never cancelled: the GitHub call may already have run.
+   */
+  cancel(jobId: number): AdminOutcome {
+    return this.db.transaction((): AdminOutcome => {
+      const row = this.db.query("SELECT status FROM jobs WHERE id = ?").get(jobId) as
+        | { status: JobStatus }
+        | null;
+      if (!row) return { ok: false, reason: "not_found" };
+      if (row.status === "publishing") return { ok: false, reason: "publishing" };
+      const changed = this.db
+        .query(`UPDATE jobs SET status = 'cancelled', finished_at = ?, last_error = 'cancelled:admin'
+                WHERE id = ? AND status IN ('pending', 'running', 'quota_wait')`)
+        .run(Date.now(), jobId).changes;
+      return changed ? { ok: true, previous: row.status } : { ok: false, reason: "not_cancellable" };
+    })();
+  }
+
+  /**
+   * Re-queue a dead or cancelled job. The captured publish flag is left
+   * untouched (a dry-run job never gains publication rights, and publication
+   * still requires the current config). Jobs that ever reached 'publishing'
+   * carry a publication key and are never retried.
+   */
+  retry(jobId: number): AdminOutcome {
+    return this.db.transaction((): AdminOutcome => {
+      const row = this.db
+        .query("SELECT status, publication_key, admin_retries FROM jobs WHERE id = ?")
+        .get(jobId) as { status: JobStatus; publication_key: string | null; admin_retries: number } | null;
+      if (!row) return { ok: false, reason: "not_found" };
+      if (row.status === "publishing" || row.publication_key !== null) {
+        return { ok: false, reason: "publishing" };
+      }
+      if (row.status !== "dead" && row.status !== "cancelled") return { ok: false, reason: "not_retryable" };
+      if (row.admin_retries >= MAX_ADMIN_RETRIES) return { ok: false, reason: "retry_limit" };
+      const changed = this.db
+        .query(`UPDATE jobs SET status = 'pending', attempts = 0, next_attempt_at = ?,
+                started_at = NULL, finished_at = NULL, last_error = NULL, result = NULL,
+                admin_retries = admin_retries + 1
+                WHERE id = ? AND status IN ('dead', 'cancelled') AND publication_key IS NULL`)
+        .run(Date.now(), jobId).changes;
+      return changed ? { ok: true, previous: row.status } : { ok: false, reason: "not_retryable" };
+    })();
   }
 
   /**
@@ -299,10 +380,18 @@ export class WebhookQueue {
    * Jobs in 'publishing' status are NEVER retried: the GitHub createReview
    * outcome is uncertain and a blind repost could duplicate comments.
    */
-  fail(jobId: number, error: unknown): { retry: boolean; dead: boolean; category: ErrorCategory } {
+  fail(
+    jobId: number,
+    error: unknown,
+  ): { retry: boolean; dead: boolean; category: ErrorCategory; inactive?: boolean } {
     const job = this.db.query("SELECT * FROM jobs WHERE id = ?").get(jobId) as Record<string, unknown> | null;
     if (!job) return { retry: false, dead: false, category: "unknown" };
     const currentStatus = job.status as JobStatus;
+    // Cancelled or re-queued by an administrator while the worker was busy:
+    // never overwrite that decision.
+    if (currentStatus !== "running" && currentStatus !== "publishing") {
+      return { retry: false, dead: false, category: categorizeError(error).category, inactive: true };
+    }
     const attempts = (job.attempts as number) ?? 0;
     const maxAttempts = (job.max_attempts as number) ?? this.maxAttempts;
     const { category, status } = categorizeError(error);
@@ -319,7 +408,7 @@ export class WebhookQueue {
 
     if (!isTransientCategory(category) || attempts >= maxAttempts) {
       this.db
-        .query("UPDATE jobs SET status = 'dead', finished_at = ?, last_error = ? WHERE id = ?")
+        .query("UPDATE jobs SET status = 'dead', finished_at = ?, last_error = ? WHERE id = ? AND status = 'running'")
         .run(now, label, jobId);
       return { retry: false, dead: true, category };
     }
@@ -336,7 +425,7 @@ export class WebhookQueue {
     }
     this.db
       .query(
-        "UPDATE jobs SET status = 'pending', next_attempt_at = ?, last_error = ? WHERE id = ?",
+        "UPDATE jobs SET status = 'pending', next_attempt_at = ?, last_error = ? WHERE id = ? AND status = 'running'",
       )
       .run(next, label, jobId);
     return { retry: true, dead: false, category };
@@ -345,10 +434,19 @@ export class WebhookQueue {
   /** Refund the claim only if the daily limit blocked the first session. */
   parkUntilUtcMidnight(jobId: number, reason: string, consumed = false): void {
     const now = Date.now();
+    this.parkUntil(jobId, now + msUntilUtcMidnight(now), reason, consumed);
+  }
+
+  /**
+   * Park a running job until a given time (quota reset, Vibe plan renewal).
+   * The claim is refunded when no model session was consumed. Only a job
+   * still 'running' is parked, so an administrative cancel wins.
+   */
+  parkUntil(jobId: number, until: number, reason: string, consumed = false): void {
     this.db.query(
       `UPDATE jobs SET status = 'quota_wait', next_attempt_at = ?, last_error = ?,
        attempts = MAX(0, attempts - ?) WHERE id = ? AND status = 'running'`,
-    ).run(now + msUntilUtcMidnight(now), reason, consumed ? 0 : 1, jobId);
+    ).run(Math.max(until, Date.now()), reason, consumed ? 0 : 1, jobId);
     this.retireExhausted();
   }
 
@@ -402,6 +500,7 @@ export class WebhookQueue {
       done: 0,
       dead: 0,
       quota_wait: 0,
+      cancelled: 0,
     };
     for (const row of rows) counts[row.status] = row.n;
     return counts;
@@ -434,6 +533,7 @@ export class WebhookQueue {
       finishedAt: row.finished_at as number | null,
       lastError: row.last_error as string | null,
       result: row.result as string | null,
+      adminRetries: (row.admin_retries as number | undefined) ?? 0,
     };
   }
 }

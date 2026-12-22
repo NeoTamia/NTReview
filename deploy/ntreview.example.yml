@@ -1,0 +1,37 @@
+# Exemple de configuration par dépôt pour NTReview.
+# Copier sous le nom .ntreview.yml à la racine du dépôt examiné et le fusionner
+# dans la branche de base : NTReview lit ce fichier depuis la base de la PR
+# (ou depuis --base / --config-rev en CLI), jamais depuis la branche de la PR.
+# Un fichier invalide fait échouer la review au lieu d’être ignoré.
+version: 1
+
+# Modèles Vibe uniquement. La vérification reste sur GLM.
+# NTREVIEW_MODEL, NTREVIEW_VERIFY_MODEL et les options de la CLI priment.
+models:
+  review: mistral-5-0-flash
+  verify: zai-glm-5-3
+
+# Seconde passe DeepSeek automatique à partir de N lignes ajoutées et supprimées
+# (300 par défaut). Le garde-fou du forfait et les limites locales s’appliquent.
+deepseek:
+  threshold: 300
+
+# Ne peut que réduire le plafond global (--max-findings, 5 par défaut).
+max_findings: 5
+
+# Listes de contrôle intégrées à NTReview : java, kotlin, typescript, minecraft.
+skills: [java, minecraft]
+
+# Règles du projet, 20 au maximum, 300 caractères chacune, sur une ligne.
+rules:
+  - "Les identifiants de registre et les clés NBT existants ne changent pas"
+  - "Les commandes vérifient toujours le niveau de permission attendu"
+
+# Fichiers exclus du diff, de la copie de travail, des consultations et des
+# extraits de tests. Motifs ancrés à la racine : * et ? dans un segment,
+# ** pour un nombre quelconque de dossiers. Un motif couvre aussi le contenu
+# d’un dossier. 50 motifs au maximum.
+ignore:
+  - "build/**"
+  - "src/generated/**"
+  - "**/*.min.js"

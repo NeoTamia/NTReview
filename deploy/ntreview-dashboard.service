@@ -13,7 +13,15 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
+# Reads the cache (queue.db, usage.db, reports) without write access. Queue
+# administration requests go to .ntreview/dashboard/queue-admin.db, applied by
+# the webhook service which owns queue.db.
 ReadWritePaths=%h/Dev/NeoTamia/NTReview/.ntreview/dashboard
+# Optional dedicated admin secret for HTTPS remote access (Tailscale). The file
+# must be mode 0600; only its path is configured, never the secret.
+#Environment=NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE=%h/.config/ntreview/dashboard-admin.token
+# Read-only queue view, local actions disabled:
+#Environment=NTREVIEW_DASHBOARD_ADMIN=off
 
 [Install]
 WantedBy=default.target

@@ -518,6 +518,8 @@ describe("dashboard server", () => {
     expect(data.quotas[0]!.usedTokens).toBe(2400); // 2000 + 400 outside cache
     expect(data.budget).not.toBeNull();
     expect(data.budget!.usagePercentage).toBe(42.5);
+    expect((data as unknown as { plan: { enabled: boolean; policy: unknown; decisions: unknown[] } }).plan)
+      .toEqual({ enabled: false, policy: null, decisions: [] });
     expect(data.budget!.resetAt).toBe("2026-02-01T00:00:00Z");
     expect(data.budget!.paygEnabled).toBe(false);
     expect(data.usageByModel).toHaveLength(2);
