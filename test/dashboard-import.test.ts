@@ -87,6 +87,23 @@ describe("importResultsFile", () => {
     expect(reviews[0]!.reviewedAt).toBe(new Date(1222.3 * 1000).toISOString());
   });
 
+  test("retains exact usage IDs and measured zeros without assigning other models to Mistral", async () => {
+    await writeFile(join(sourceDir, "report.json"), JSON.stringify(makeReport("b".repeat(40), "a".repeat(40))));
+    await writeFile(join(sourceDir, "results.json"), JSON.stringify({ runs: [{ id: "run", report: "report.json" }] }));
+    await writeFile(join(sourceDir, "usage.json"), JSON.stringify({ run: [
+      { model: "future-model", total: 250, cached: 200 },
+      { model: "future-model", total: 30, cached: 20 },
+      { model: "zai-glm-5-3", total: 12, cached: 12 },
+      { model: "mistral-5-0-flash", total: 0, cached: 0 },
+    ] }));
+    await importResultsFile({ sourceDir, store });
+    const [review] = await store.listReviews();
+    expect(review!.tokens).toEqual({
+      total: 60, cached: 232, mistral: 0, deepseek: 0, glm: 0,
+      byModel: { "future-model": 60, "zai-glm-5-3": 0, "mistral-5-0-flash": 0 },
+    });
+  });
+
   test("rejects report paths escaping the import directory", async () => {
     const outsidePath = join(dir, "outside.json");
     await writeFile(outsidePath, JSON.stringify(makeReport("b".repeat(40), "a".repeat(40))));

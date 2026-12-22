@@ -18,6 +18,71 @@ export interface TokenUsage {
   mistral: number;
   deepseek: number;
   glm: number;
+  /**
+   * Tokens (hors cache) broken down by exact model ID, when the source data
+   * allows precise attribution (e.g. usage.json entries carry their own model
+   * field). When absent, resolveTokensByModel() derives a breakdown from the
+   * provider-family aggregates and the entry's model/verifyModel/passes.
+   */
+  byModel?: Record<string, number>;
+}
+
+/** Result of resolving token usage to per-model-ID breakdown. */
+export interface TokensByModelResult {
+  /** Tokens attributed to a specific model ID. */
+  byModel: Map<string, number>;
+  /** Tokens that could not be attributed to a single model ID. */
+  unattributed: number;
+  /** True when every token is attributed to exactly one model ID. */
+  complete: boolean;
+}
+
+/** Classify a model ID into a provider family by its name. */
+export function modelFamily(modelId: string): "mistral" | "deepseek" | "glm" | "other" {
+  const id = modelId.toLowerCase();
+  if (id.includes("deepseek")) return "deepseek";
+  if (id.includes("glm") || id.includes("zai")) return "glm";
+  if (id.includes("mistral")) return "mistral";
+  return "other";
+}
+
+/**
+ * Resolve a review entry's token usage to a per-model-ID breakdown.
+ *
+ * When tokens.byModel is present (precise import data), it is used directly.
+ * Otherwise the provider-family aggregates (mistral/deepseek/glm) are crossed
+ * with the unique model IDs declared by the entry (model, verifyModel, passes):
+ * a family's tokens are attributed to a model ID only when exactly one ID of
+ * that family exists. Ambiguous or unmatched families count as unattributed.
+ *
+ * This works on historical index entries that predate the byModel field,
+ * without requiring re-import. No assumption is made about which model ran
+ * which pass — classification is purely by model ID string.
+ */
+export function resolveTokensByModel(entry: ReviewEntry): TokensByModelResult {
+  const byModel = new Map<string, number>();
+  const tokens = entry.tokens;
+  if (!tokens) return { byModel, unattributed: 0, complete: true };
+
+  if (tokens.byModel) {
+    for (const [id, count] of Object.entries(tokens.byModel)) {
+      if (id && Number.isSafeInteger(count) && count >= 0) byModel.set(id, count);
+    }
+  } else {
+    const ids = new Set([entry.model, entry.verifyModel, ...entry.passes.map(p => p.model)]);
+    for (const family of ["mistral", "deepseek", "glm"] as const) {
+      const count = tokens[family];
+      if (!Number.isSafeInteger(count) || count <= 0) continue;
+      const matches = [...ids].filter(id => id && modelFamily(id) === family);
+      if (matches.length === 1) byModel.set(matches[0]!, count);
+    }
+  }
+
+  const attributed = [...byModel.values()].reduce((sum, count) => sum + count, 0);
+  // Reject inconsistent breakdowns rather than inflating the measured total.
+  if (attributed > tokens.total) return { byModel: new Map(), unattributed: tokens.total, complete: false };
+  const unattributed = tokens.total - attributed;
+  return { byModel, unattributed, complete: unattributed === 0 };
 }
 
 export interface ReviewEntry {

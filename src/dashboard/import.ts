@@ -22,6 +22,7 @@ import type { ReviewReport } from "../pipeline.ts";
 import { DashboardStore } from "./store.ts";
 import {
   entryFromReport,
+  modelFamily,
   reviewId,
   type ImportResult,
   type ReviewEntry,
@@ -99,7 +100,11 @@ async function tryReadJson<T>(path: string): Promise<T | null> {
   }
 }
 
-/** Aggregate token usage (outside cache) from a usage.json entries list. */
+/**
+ * Aggregate token usage (outside cache) from a usage.json entries list.
+ * Each entry carries its own model ID, so byModel is populated precisely.
+ * A zero-token entry (total=cached=0) is a valid measurement, not missing data.
+ */
 function tokensFromUsage(entries: UsageEntry[] | null): TokenUsage | null {
   if (!entries || entries.length === 0) return null;
   let total = 0;
@@ -107,18 +112,32 @@ function tokensFromUsage(entries: UsageEntry[] | null): TokenUsage | null {
   let mistral = 0;
   let deepseek = 0;
   let glm = 0;
+  const byModel: Record<string, number> = Object.create(null);
+  let seen = false;
   for (const e of entries) {
-    if (typeof e.total !== "number" || typeof e.cached !== "number") continue;
+    if (!Number.isSafeInteger(e.total) || !Number.isSafeInteger(e.cached) || e.cached < 0 || e.total < e.cached) continue;
+    seen = true;
     const outside = e.total - e.cached;
     total += outside;
     cached += e.cached;
-    const model = (e.model ?? "").toLowerCase();
-    if (model.includes("deepseek")) deepseek += outside;
-    else if (model.includes("glm") || model.includes("zai")) glm += outside;
-    else mistral += outside;
+    const modelId = typeof e.model === "string" ? e.model.trim() : "";
+    const family = modelFamily(modelId);
+    if (family === "deepseek") deepseek += outside;
+    else if (family === "glm") glm += outside;
+    else if (family === "mistral") mistral += outside;
+    if (modelId) {
+      byModel[modelId] = (byModel[modelId] ?? 0) + outside;
+    }
   }
-  if (total === 0 && cached === 0) return null;
-  return { total, cached, mistral, deepseek, glm };
+  if (!seen) return null;
+  return {
+    total,
+    cached,
+    mistral,
+    deepseek,
+    glm,
+    byModel,
+  };
 }
 
 /**
@@ -286,7 +305,9 @@ export async function importResultsFile(options: ImportOptions): Promise<ImportR
     if (typeof run.seconds === "number") durationSeconds = run.seconds;
     else if (timing) durationSeconds = timing.elapsed;
 
-    // Tokens: prefer per-run fields from results.json, fall back to usage.json.
+    // Tokens: prefer per-run family aggregates from results.json (the read-time
+    // resolution function attributes them to model IDs), fall back to usage.json
+    // which carries per-entry model IDs.
     let tokens: TokenUsage | null = null;
     if (typeof run.tokens === "number") {
       tokens = {

@@ -668,15 +668,21 @@
 
 // ---------- State ----------
 let csrfToken = null;
-let currentView = "synthesis";
 let reviewsCache = [];
-let currentDetail = null;
+let recentSort = { key: "reviewedAt", desc: true };
 let annotationTarget = null;
-let sortKey = "reviewedAt";
-let sortDesc = true;
+// Request epoch: incremented on every navigation. Async renders capture the
+// epoch at start and abort if it changed, so stale responses never overwrite
+// a newer screen.
+let renderEpoch = 0;
+let renderedHash = null;
+
+// Filter/sort state (mirrored in the history URL hash).
 let filterRepo = "";
 let filterStatus = "";
 let filterSearch = "";
+let sortKey = "reviewedAt";
+let sortDesc = true;
 
 // ---------- Helpers ----------
 function esc(text) {
@@ -697,8 +703,11 @@ function fmtNum(n) {
 function modelName(id) {
   const aliases = new Map([
     ["mistral-5-0-flash", "Mistral 5 Flash"],
+    ["mistral-5-0-nano", "Mistral 5 Nano"],
+    ["mistral-large-4-0", "Mistral Large 4"],
     ["deepseek-v4-1-flash-1017", "DeepSeek 4.1 Flash"],
     ["zai-glm-5-3", "GLM 5.3"],
+    ["zai-glm-5-3-flash", "GLM 5.3 Flash"],
   ]);
   return aliases.get(id) || id;
 }
@@ -770,39 +779,124 @@ async function initCsrf() {
   }
 }
 
+// ---------- Hash routing ----------
+// Routes:
+//   #/                      → Synthèse
+//   #/historique?...        → Historique (filters/sort in query string)
+//   #/review/<encoded-id>   → Détail d'une review
+//
+// Navigation pushes a new history entry; filter/sort changes inside the
+// history view use replaceState so typing does not spam the history stack.
+
+function parseRoute() {
+  const hash = location.hash || "#/";
+  // Strip leading "#".
+  const path = hash.slice(1);
+  if (path === "" || path === "/") return { view: "synthesis" };
+  if (path === "/historique" || path.startsWith("/historique?")) {
+    const qIndex = path.indexOf("?");
+    const params = new URLSearchParams(qIndex >= 0 ? path.slice(qIndex + 1) : "");
+    return {
+      view: "history",
+      repo: params.get("repo") || "",
+      status: params.get("status") || "",
+      q: params.get("q") || "",
+      sort: params.get("sort") || "reviewedAt",
+      desc: params.get("desc") !== "0",
+    };
+  }
+  if (path.startsWith("/review/")) {
+    const encoded = path.slice("/review/".length);
+    try {
+      return { view: "detail", id: decodeURIComponent(encoded) };
+    } catch {
+      return { view: "synthesis" }; // invalid encoding → fallback
+    }
+  }
+  return { view: "synthesis" }; // unknown route → fallback
+}
+
+function buildHistoryHash() {
+  const params = new URLSearchParams();
+  if (filterRepo) params.set("repo", filterRepo);
+  if (filterStatus) params.set("status", filterStatus);
+  if (filterSearch) params.set("q", filterSearch);
+  if (sortKey !== "reviewedAt") params.set("sort", sortKey);
+  if (!sortDesc) params.set("desc", "0");
+  const qs = params.toString();
+  return "#/historique" + (qs ? "?" + qs : "");
+}
+
+function navigate(hash) {
+  if (location.hash !== hash) history.pushState({ ntreview: true }, "", hash);
+  renderRoute();
+}
+
+function renderRoute() {
+  renderedHash = location.hash;
+  closeModal();
+  const route = parseRoute();
+  const epoch = ++renderEpoch;
+
+  // Update nav active state.
+  const navSynthesis = document.getElementById("nav-synthesis");
+  const navHistory = document.getElementById("nav-history");
+  navSynthesis.className = route.view === "synthesis" ? "active" : "";
+  navHistory.className = route.view === "history" ? "active" : "";
+
+  if (route.view === "synthesis") {
+    renderSynthesis(epoch);
+  } else if (route.view === "history") {
+    // Restore filter/sort state from the URL.
+    filterRepo = route.repo;
+    filterStatus = route.status;
+    filterSearch = route.q;
+    sortKey = route.sort;
+    sortDesc = route.desc;
+    renderHistory(epoch);
+  } else if (route.view === "detail") {
+    renderDetailRoute(route.id, epoch);
+  }
+}
+
 // ---------- Event delegation ----------
 document.addEventListener("click", function(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
 
-  // Nav buttons
+  // Nav buttons → navigate (pushes history entry).
   const navBtn = target.closest("[data-view]");
   if (navBtn) {
-    showView(navBtn.getAttribute("data-view"));
+    const view = navBtn.getAttribute("data-view");
+    navigate(view === "history" ? buildHistoryHash() : "#/");
     return;
   }
 
-  // Review row click -> open detail
+  // Review row click → navigate to detail.
   const row = target.closest("tr[data-review-id]");
   if (row) {
-    openDetail(row.getAttribute("data-review-id"));
+    navigate("#/review/" + encodeURIComponent(row.getAttribute("data-review-id")));
     return;
   }
 
-  // Sortable column headers
+  // Sortable column headers → update sort, replace URL (no history spam).
   const sortTh = target.closest("th[data-sort]");
   if (sortTh) {
     toggleSort(sortTh.getAttribute("data-sort"));
     return;
   }
 
-  // Back button
+  // Only entries pushed by this app have a known internal predecessor.
   if (target.closest("[data-action='back']")) {
-    showView("history");
+    if (history.state?.ntreview) history.back();
+    else {
+      history.replaceState(null, "", "#/historique");
+      renderRoute();
+    }
     return;
   }
 
-  // Annotation buttons (use data-* attributes, never inline interpolation)
+  // Annotation buttons.
   const annBtn = target.closest("[data-annotate]");
   if (annBtn) {
     event.stopPropagation();
@@ -822,65 +916,66 @@ document.addEventListener("click", function(event) {
     return;
   }
 
-  // Modal buttons
+  // Modal buttons.
   if (target.closest("#modal-cancel")) { closeModal(); return; }
   if (target.closest("#modal-submit")) { submitAnnotation(); return; }
-
-  // Close modal on overlay click
   if (target.id === "annotation-modal") { closeModal(); return; }
 });
 
-// Keyboard: Enter/Space on focusable rows opens detail
+// Keyboard: Enter/Space on focusable rows navigates to detail.
 document.addEventListener("keydown", function(event) {
-  if (event.key !== "Enter" && event.key !== " ") return;
   const target = event.target;
   if (!(target instanceof Element)) return;
+  if (event.key === "Escape") { closeModal(); return; }
+  if (event.key !== "Enter" && event.key !== " ") return;
   const row = target.closest("tr[data-review-id]");
   if (row && target === row) {
     event.preventDefault();
-    openDetail(row.getAttribute("data-review-id"));
+    navigate("#/review/" + encodeURIComponent(row.getAttribute("data-review-id")));
   }
-  if (event.key === "Escape") closeModal();
 });
 
-// Filter inputs
+// Filter inputs → update state, refresh table, replace URL synchronously.
+// No debounce: a debounced replaceState could fire after the user clicked
+// into a detail view and overwrite the detail URL with the history hash.
 document.addEventListener("input", function(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
   if (target.id === "filter-search") {
     filterSearch = target.value;
-    refreshTable();
+    applyFilterUpdate();
   }
 });
 
 document.addEventListener("change", function(event) {
   const target = event.target;
   if (!(target instanceof Element)) return;
-  if (target.id === "filter-repo") { filterRepo = target.value; refreshTable(); }
-  if (target.id === "filter-status") { filterStatus = target.value; refreshTable(); }
+  if (target.id === "filter-repo") { filterRepo = target.value; applyFilterUpdate(); }
+  if (target.id === "filter-status") { filterStatus = target.value; applyFilterUpdate(); }
 });
 
-function refreshTable() {
-  const wrap = document.getElementById("reviews-table");
-  if (wrap) wrap.innerHTML = renderReviewTable(filteredReviews());
+function applyFilterUpdate() {
+  if (parseRoute().view !== "history") return;
+  history.replaceState(history.state, "", buildHistoryHash());
+  renderedHash = location.hash;
+  document.getElementById("reviews-table").innerHTML = renderReviewTable(filteredReviews());
 }
 
-// ---------- Views ----------
-function showView(view) {
-  currentView = view;
-  document.getElementById("nav-synthesis").className = view === "synthesis" ? "active" : "";
-  document.getElementById("nav-history").className = view === "history" ? "active" : "";
-  if (view === "synthesis") renderSynthesis();
-  else renderHistory();
+// A traversal can emit both events for the same destination.
+function onLocationChange() {
+  if (location.hash !== renderedHash) renderRoute();
 }
+window.addEventListener("popstate", onLocationChange);
+window.addEventListener("hashchange", onLocationChange);
 
 // ---------- Synthesis view ----------
-async function renderSynthesis() {
+async function renderSynthesis(epoch) {
   const main = document.getElementById("main");
   main.innerHTML = '<div class="empty"><div class="empty-title">Chargement…</div></div>';
 
   try {
     const results = await Promise.all([api("/api/stats"), api("/api/reviews")]);
+    if (epoch !== renderEpoch) return; // stale response
     const stats = results[0];
     reviewsCache = results[1].reviews;
 
@@ -890,8 +985,7 @@ async function renderSynthesis() {
     let html = "";
     html += '<div class="stats-grid">';
     html += statCard("Analyses", fmtNum(stats.totalReviews), "", "tous dépôts confondus");
-    html += statCard("Confirmées", fmtNum(stats.totalConfirmed), "green",
-      "régressions selon GLM");
+    html += statCard("Confirmées", fmtNum(stats.totalConfirmed), "green", "régressions selon GLM");
     html += statCard("Risques", fmtNum(stats.totalRisks), "yellow", "compatibilité");
     html += statCard("Faux positifs", fmtNum(stats.totalFalsePositives), "", "signalés manuellement");
     html += statCard("Rejets GLM", fmtNum(stats.totalRejected), "dim", "propositions écartées");
@@ -906,6 +1000,11 @@ async function renderSynthesis() {
       durationAvailable ? stats.reviewsWithDuration + "/" + stats.totalReviews + " analyses" : "non mesuré");
     html += "</div>";
 
+    // Per-model token breakdown.
+    if (stats.tokensByModel) {
+      html += renderTokensByModel(stats);
+    }
+
     if (stats.totalReviews > 0) {
       html += '<div class="charts-row">';
       html += barChart("Analyses par dépôt", stats.byRepo, "var(--accent)");
@@ -918,14 +1017,66 @@ async function renderSynthesis() {
     if (reviewsCache.length === 0) {
       html += emptyState();
     } else {
-      html += '<div id="reviews-table">' + renderReviewTable(reviewsCache.slice(0, 10)) + "</div>";
+      html += '<div id="reviews-table">' + renderReviewTable(recentReviews()) + "</div>";
     }
     html += "</div>";
 
     main.innerHTML = html;
   } catch (e) {
+    if (epoch !== renderEpoch) return;
     main.innerHTML = '<div class="empty"><div class="empty-title">Erreur</div><div class="empty-hint">' + esc(e.message) + "</div></div>";
   }
+}
+
+/** Render the per-model token KPI section. */
+function renderTokensByModel(stats) {
+  const entries = Object.entries(stats.tokensByModel).sort(function(a, b) { return b[1] - a[1]; });
+  const unattributed = stats.tokensUnattributed || 0;
+  const partial = unattributed > 0;
+  const resolvedCount = stats.reviewsWithTokensResolved || 0;
+  const totalCount = stats.totalReviews;
+
+  let html = '<div class="detail-section">';
+  html += "<h3>Tokens hors cache par modèle</h3>";
+
+  if (entries.length === 0 && unattributed === 0) {
+    html += '<div class="text-faint" style="font-size:13px">0 token hors cache.</div>';
+    html += "</div>";
+    return html;
+  }
+
+  const max = Math.max(unattributed, entries[0]?.[1] ?? 0, 1);
+  for (const entry of entries) {
+    const id = entry[0];
+    const count = entry[1];
+    const pct = max > 0 ? (count / max) * 100 : 0;
+    html += '<div class="bar-row">' +
+      '<div class="bar-label" title="' + esc(id) + '">' + esc(modelName(id)) + "</div>" +
+      '<div class="bar-track"><div class="bar-fill" style="width:' + pct + "%;background:var(--blue)\"></div></div>" +
+      '<div class="bar-value" style="width:auto;min-width:80px">' + fmtNum(count) + "</div>" +
+      "</div>";
+  }
+
+  if (partial) {
+    html += '<div class="bar-row">' +
+      '<div class="bar-label" style="color:var(--text-faint)">Non attribué</div>' +
+      '<div class="bar-track"><div class="bar-fill" style="width:' + (max > 0 ? (unattributed / max) * 100 : 0) + '%;background:var(--text-faint)"></div></div>' +
+      '<div class="bar-value" style="width:auto;min-width:80px;color:var(--text-faint)">' + fmtNum(unattributed) + "</div>" +
+      "</div>";
+  }
+
+  // Data completeness hint.
+  if (resolvedCount < totalCount) {
+    html += '<div class="stat-sub" style="margin-top:8px">' +
+      esc(resolvedCount + "/" + totalCount + " analyses avec ventilation complète") +
+      (partial ? " — le reste n'a pas pu être attribué à un modèle unique" : "") +
+      "</div>";
+  } else if (partial) {
+    html += '<div class="stat-sub" style="margin-top:8px">Part des tokens non attribuable à un modèle unique.</div>';
+  }
+
+  html += "</div>";
+  return html;
 }
 
 function statCard(label, value, colorClass, sub) {
@@ -965,12 +1116,13 @@ function emptyState() {
 }
 
 // ---------- History view ----------
-async function renderHistory() {
+async function renderHistory(epoch) {
   const main = document.getElementById("main");
   main.innerHTML = '<div class="empty"><div class="empty-title">Chargement…</div></div>';
 
   try {
     const data = await api("/api/reviews");
+    if (epoch !== renderEpoch) return; // stale response
     reviewsCache = data.reviews;
 
     const repos = [];
@@ -1005,42 +1157,48 @@ async function renderHistory() {
 
     main.innerHTML = html;
   } catch (e) {
+    if (epoch !== renderEpoch) return;
     main.innerHTML = '<div class="empty"><div class="empty-title">Erreur</div><div class="empty-hint">' + esc(e.message) + "</div></div>";
   }
 }
 
 function filteredReviews() {
-  let list = currentView === "synthesis" ? reviewsCache.slice(0, 10) : reviewsCache;
-  if (currentView === "history") {
-    if (filterRepo) list = list.filter(function(r) { return r.repo === filterRepo; });
-    if (filterStatus === "ok") list = list.filter(function(r) { return r.status === "ok"; });
-    else if (filterStatus === "error") list = list.filter(function(r) { return r.status === "error"; });
-    else if (filterStatus === "confirmed") list = list.filter(function(r) { return r.summary.confirmed > 0; });
-    else if (filterStatus === "risks") list = list.filter(function(r) { return r.summary.risks > 0; });
-    else if (filterStatus === "deep") list = list.filter(function(r) { return r.routing.deep; });
-    if (filterSearch) {
-      const q = filterSearch.toLowerCase();
-      list = list.filter(function(r) {
-        return r.repo.toLowerCase().indexOf(q) >= 0 ||
-          (r.title || "").toLowerCase().indexOf(q) >= 0 ||
-          r.base.toLowerCase().indexOf(q) >= 0 ||
-          r.head.toLowerCase().indexOf(q) >= 0 ||
-          [r.model, r.verifyModel, ...r.passes.map(p => p.model)].some(m => (m + " " + modelName(m)).toLowerCase().includes(q)) ||
-          (r.prNumber && String(r.prNumber).indexOf(q) >= 0) ||
-          r.id.toLowerCase().indexOf(q) >= 0;
-      });
-    }
+  let list = reviewsCache;
+  if (filterRepo) list = list.filter(function(r) { return r.repo === filterRepo; });
+  if (filterStatus === "ok") list = list.filter(function(r) { return r.status === "ok"; });
+  else if (filterStatus === "error") list = list.filter(function(r) { return r.status === "error"; });
+  else if (filterStatus === "confirmed") list = list.filter(function(r) { return r.summary.confirmed > 0; });
+  else if (filterStatus === "risks") list = list.filter(function(r) { return r.summary.risks > 0; });
+  else if (filterStatus === "deep") list = list.filter(function(r) { return r.routing.deep; });
+  if (filterSearch) {
+    const q = filterSearch.toLowerCase();
+    list = list.filter(function(r) {
+      return r.repo.toLowerCase().indexOf(q) >= 0 ||
+        (r.title || "").toLowerCase().indexOf(q) >= 0 ||
+        r.base.toLowerCase().indexOf(q) >= 0 ||
+        r.head.toLowerCase().indexOf(q) >= 0 ||
+        [r.model, r.verifyModel, ...r.passes.map(p => p.model)].some(m => (m + " " + modelName(m)).toLowerCase().includes(q)) ||
+        (r.prNumber && String(r.prNumber).indexOf(q) >= 0) ||
+        r.id.toLowerCase().indexOf(q) >= 0;
+    });
   }
-  list = list.slice().sort(function(a, b) {
+  return sortedReviews(list, sortKey, sortDesc);
+}
+
+function recentReviews() {
+  return sortedReviews(reviewsCache.slice(0, 10), recentSort.key, recentSort.desc);
+}
+
+function sortedReviews(list, key, desc) {
+  return list.slice().sort(function(a, b) {
     let cmp = 0;
-    if (sortKey === "reviewedAt") cmp = a.reviewedAt.localeCompare(b.reviewedAt);
-    else if (sortKey === "repo") cmp = a.repo.localeCompare(b.repo);
-    else if (sortKey === "confirmed") cmp = a.summary.confirmed - b.summary.confirmed;
-    else if (sortKey === "risks") cmp = a.summary.risks - b.summary.risks;
-    else if (sortKey === "duration") cmp = (a.durationSeconds || 0) - (b.durationSeconds || 0);
-    return sortDesc ? -cmp : cmp;
+    if (key === "reviewedAt") cmp = a.reviewedAt.localeCompare(b.reviewedAt);
+    else if (key === "repo") cmp = a.repo.localeCompare(b.repo);
+    else if (key === "confirmed") cmp = a.summary.confirmed - b.summary.confirmed;
+    else if (key === "risks") cmp = a.summary.risks - b.summary.risks;
+    else if (key === "duration") cmp = (a.durationSeconds || 0) - (b.durationSeconds || 0);
+    return desc ? -cmp : cmp;
   });
-  return list;
 }
 
 function renderReviewTable(reviews) {
@@ -1094,22 +1252,28 @@ function renderReviewTable(reviews) {
 }
 
 function toggleSort(key) {
-  if (sortKey === key) sortDesc = !sortDesc;
-  else { sortKey = key; sortDesc = true; }
-  refreshTable();
+  if (parseRoute().view === "synthesis") {
+    recentSort = { key, desc: recentSort.key === key ? !recentSort.desc : true };
+    document.getElementById("reviews-table").innerHTML = renderReviewTable(recentReviews());
+    return;
+  }
+  sortDesc = sortKey === key ? !sortDesc : true;
+  sortKey = key;
+  applyFilterUpdate();
 }
 
 // ---------- Detail view ----------
-async function openDetail(id) {
+async function renderDetailRoute(id, epoch) {
   const main = document.getElementById("main");
   main.innerHTML = '<div class="empty"><div class="empty-title">Chargement…</div></div>';
 
   try {
     const detail = await api("/api/reviews/" + encodeURIComponent(id));
-    currentDetail = detail;
+    if (epoch !== renderEpoch) return; // stale response
     renderDetail(detail);
   } catch (e) {
-    main.innerHTML = '<div class="empty"><div class="empty-title">Erreur</div><div class="empty-hint">' + esc(e.message) + "</div></div>";
+    if (epoch !== renderEpoch) return;
+    main.innerHTML = '<div class="empty"><div class="empty-title">Review introuvable</div><div class="empty-hint">' + esc(e.message) + '</div><div style="margin-top:16px"><button class="btn" data-action="back">&#8592; Retour</button></div></div>';
   }
 }
 
@@ -1125,7 +1289,7 @@ function renderDetail(detail) {
   }
 
   let html = "";
-  html += '<button class="detail-back" data-action="back">&#8592; Retour à l\'historique</button>';
+  html += '<button class="detail-back" data-action="back">&#8592; Retour</button>';
 
   html += '<div class="detail-header">';
   html += '<div class="detail-title">' + esc(entry.title || (entry.repo + (entry.prNumber ? " #" + entry.prNumber : ""))) + "</div>";
@@ -1162,7 +1326,7 @@ function renderDetail(detail) {
     html += '<div class="detail-section"><h3>Passes de review</h3>';
     for (const p of entry.passes) {
       html += '<div class="pass-row">' +
-        '<span class="pass-model">' + esc(p.model) + "</span>" +
+        '<span class="pass-model">' + esc(modelName(p.model)) + ' <span class="text-faint">' + esc(p.model) + "</span></span>" +
         '<span class="pass-stat">' + p.inspections + " inspections</span>" +
         '<span class="pass-stat">' + p.submissions + " propositions</span>" +
         "</div>";
@@ -1234,7 +1398,6 @@ function renderFinding(f, type, reviewId, annMap) {
     ? '<span class="badge badge-green">confirmé</span>'
     : '<span class="badge badge-yellow">risque</span>';
 
-  // Data attributes are escaped with esc(); event delegation reads them back.
   const dataAttrs = 'data-review-id="' + esc(reviewId) + '" data-file="' + esc(f.file) + '" data-line="' + esc(f.line) + '"';
 
   let html = '<div class="finding-card' + (isFp ? " fp" : "") + '">';
@@ -1293,7 +1456,7 @@ function closeModal() {
 }
 
 async function submitAnnotation() {
-  // Capture target BEFORE closeModal() nulls it.
+  const epoch = renderEpoch;
   const target = annotationTarget;
   if (!target) return;
   const note = document.getElementById("modal-note").value;
@@ -1311,17 +1474,18 @@ async function submitAnnotation() {
       },
     });
     showToast(kind === "false-positive" ? "Marqué comme faux positif" : "Constat restauré", "success");
-    if (currentDetail) openDetail(currentDetail.entry.id);
+    if (epoch === renderEpoch) renderRoute();
   } catch (e) {
     showToast("Erreur: " + e.message, "error");
   }
 }
 
 async function cancelAnnotation(annotationId) {
+  const epoch = renderEpoch;
   try {
     await api("/api/annotations/" + encodeURIComponent(annotationId), { method: "DELETE" });
     showToast("Annotation annulée", "success");
-    if (currentDetail) openDetail(currentDetail.entry.id);
+    if (epoch === renderEpoch) renderRoute();
   } catch (e) {
     showToast("Erreur: " + e.message, "error");
   }
@@ -1330,7 +1494,9 @@ async function cancelAnnotation(annotationId) {
 // ---------- Boot ----------
 (async function boot() {
   await initCsrf();
-  showView("synthesis");
+  if (!location.hash) history.replaceState(null, "", "#/");
+  // Render the route from the current URL (handles direct load / refresh).
+  renderRoute();
 })();
 </script>
 </body>

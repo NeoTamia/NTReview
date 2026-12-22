@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DashboardStore } from "../src/dashboard/store.ts";
-import { reviewId, entryFromReport, findingKey } from "../src/dashboard/types.ts";
+import { reviewId, entryFromReport, findingKey, resolveTokensByModel } from "../src/dashboard/types.ts";
 import type { ReviewReport } from "../src/pipeline.ts";
 
 let dir: string;
@@ -235,5 +235,166 @@ describe("DashboardStore", () => {
 describe("findingKey", () => {
   test("formats file:line", () => {
     expect(findingKey("src/a.ts", 42)).toBe("src/a.ts:42");
+  });
+});
+
+describe("resolveTokensByModel", () => {
+  function makeEntry(overrides: {
+    model?: string;
+    verifyModel?: string;
+    passes?: { model: string; inspections: number; submissions: number }[];
+    tokens?: { total: number; cached: number; mistral: number; deepseek: number; glm: number; byModel?: Record<string, number> } | null;
+  }) {
+    return {
+      id: "test:repo-" + "a".repeat(12) + "-" + "b".repeat(12) + "-auto",
+      source: "import" as const,
+      repo: "test",
+      base: "a".repeat(40),
+      head: "b".repeat(40),
+      status: "ok" as const,
+      model: overrides.model ?? "mistral-5-0-flash",
+      verifyModel: overrides.verifyModel ?? "zai-glm-5-3",
+      reviewedAt: "2026-01-01T00:00:00Z",
+      durationSeconds: null,
+      tokens: overrides.tokens ?? null,
+      diff: { files: 1, addedLines: 10, changedLines: 10 },
+      routing: { deep: false, secondPass: null },
+      passes: overrides.passes ?? [{ model: "mistral-5-0-flash", inspections: 5, submissions: 1 }],
+      summary: { candidates: 1, confirmed: 1, risks: 0, rejected: 0, errors: 0 },
+      reportPath: null,
+    };
+  }
+
+  test("returns empty for entry without tokens", () => {
+    const result = resolveTokensByModel(makeEntry({ tokens: null }));
+    expect(result.byModel.size).toBe(0);
+    expect(result.unattributed).toBe(0);
+    expect(result.complete).toBe(true);
+  });
+
+  test("uses byModel directly when present", () => {
+    const result = resolveTokensByModel(makeEntry({
+      tokens: {
+        total: 1000, cached: 0, mistral: 700, deepseek: 200, glm: 100,
+        byModel: { "mistral-5-0-flash": 700, "deepseek-v4-1-flash-1017": 200, "zai-glm-5-3": 100 },
+      },
+    }));
+    expect(result.byModel.get("mistral-5-0-flash")).toBe(700);
+    expect(result.byModel.get("deepseek-v4-1-flash-1017")).toBe(200);
+    expect(result.byModel.get("zai-glm-5-3")).toBe(100);
+    expect(result.unattributed).toBe(0);
+    expect(result.complete).toBe(true);
+  });
+
+  test("byModel with partial attribution reports unattributed remainder", () => {
+    const result = resolveTokensByModel(makeEntry({
+      tokens: {
+        total: 1000, cached: 0, mistral: 700, deepseek: 0, glm: 300,
+        byModel: { "mistral-5-0-flash": 700 },
+      },
+    }));
+    expect(result.byModel.get("mistral-5-0-flash")).toBe(700);
+    expect(result.unattributed).toBe(300);
+    expect(result.complete).toBe(false);
+  });
+
+  test("resolves family aggregates to unique model IDs (single pass)", () => {
+    // Historical entry: no byModel, one Mistral pass, GLM verifier.
+    const result = resolveTokensByModel(makeEntry({
+      tokens: { total: 101086, cached: 0, mistral: 67052, deepseek: 0, glm: 34034 },
+    }));
+    expect(result.byModel.get("mistral-5-0-flash")).toBe(67052);
+    expect(result.byModel.get("zai-glm-5-3")).toBe(34034);
+    expect(result.unattributed).toBe(0);
+    expect(result.complete).toBe(true);
+  });
+
+  test("resolves deep pass with DeepSeek second pass", () => {
+    const result = resolveTokensByModel(makeEntry({
+      passes: [
+        { model: "mistral-5-0-flash", inspections: 19, submissions: 1 },
+        { model: "deepseek-v4-1-flash-1017", inspections: 13, submissions: 1 },
+      ],
+      tokens: { total: 132416, cached: 0, mistral: 86109, deepseek: 37968, glm: 8339 },
+    }));
+    expect(result.byModel.get("mistral-5-0-flash")).toBe(86109);
+    expect(result.byModel.get("deepseek-v4-1-flash-1017")).toBe(37968);
+    expect(result.byModel.get("zai-glm-5-3")).toBe(8339);
+    expect(result.unattributed).toBe(0);
+    expect(result.complete).toBe(true);
+  });
+
+  test("does not assume second pass is DeepSeek", () => {
+    // Second pass with another Mistral model: deepseek family has no matching
+    // ID, so deepseek tokens stay unattributed.
+    const result = resolveTokensByModel(makeEntry({
+      passes: [
+        { model: "mistral-5-0-flash", inspections: 10, submissions: 1 },
+        { model: "mistral-large-4-0", inspections: 8, submissions: 1 },
+      ],
+      tokens: { total: 5000, cached: 0, mistral: 3000, deepseek: 1500, glm: 500 },
+    }));
+    // Two Mistral IDs → mistral family is ambiguous → unattributed.
+    // deepseek family has no matching ID → unattributed.
+    // glm family has one ID → attributed.
+    expect(result.byModel.get("zai-glm-5-3")).toBe(500);
+    expect(result.unattributed).toBe(4500);
+    expect(result.complete).toBe(false);
+  });
+
+  test("ambiguous family (multiple IDs) stays unattributed", () => {
+    const result = resolveTokensByModel(makeEntry({
+      model: "mistral-5-0-flash",
+      verifyModel: "mistral-large-4-0",
+      passes: [{ model: "mistral-5-0-flash", inspections: 5, submissions: 1 }],
+      tokens: { total: 1000, cached: 0, mistral: 800, deepseek: 0, glm: 200 },
+    }));
+    // Two Mistral-family IDs (model + verifyModel) → ambiguous.
+    expect(result.byModel.size).toBe(0);
+    expect(result.unattributed).toBe(1000);
+    expect(result.complete).toBe(false);
+  });
+
+  test("zero tokens is a valid complete measurement", () => {
+    const result = resolveTokensByModel(makeEntry({
+      tokens: { total: 0, cached: 0, mistral: 0, deepseek: 0, glm: 0 },
+    }));
+    expect(result.byModel.size).toBe(0);
+    expect(result.unattributed).toBe(0);
+    expect(result.complete).toBe(true);
+  });
+
+  test("aggregates the 7 reference entries to expected totals", () => {
+    // Mirrors the selective-20261221 batch: 7 entries, no byModel field.
+    const entries = [
+      makeEntry({ tokens: { total: 101086, cached: 0, mistral: 67052, deepseek: 0, glm: 34034 } }),
+      makeEntry({ tokens: { total: 54220, cached: 0, mistral: 46906, deepseek: 0, glm: 7314 } }),
+      makeEntry({ tokens: { total: 173445, cached: 0, mistral: 118263, deepseek: 0, glm: 55182 } }),
+      makeEntry({ tokens: { total: 52629, cached: 0, mistral: 33914, deepseek: 0, glm: 18715 } }),
+      makeEntry({ tokens: { total: 30586, cached: 0, mistral: 30586, deepseek: 0, glm: 0 } }),
+      makeEntry({ tokens: { total: 125225, cached: 0, mistral: 75980, deepseek: 0, glm: 49245 } }),
+      makeEntry({
+        passes: [
+          { model: "mistral-5-0-flash", inspections: 19, submissions: 1 },
+          { model: "deepseek-v4-1-flash-1017", inspections: 13, submissions: 1 },
+        ],
+        tokens: { total: 132416, cached: 0, mistral: 86109, deepseek: 37968, glm: 8339 },
+      }),
+    ];
+
+    const agg = new Map<string, number>();
+    let unattributed = 0;
+    for (const e of entries) {
+      const r = resolveTokensByModel(e);
+      for (const [id, count] of r.byModel) agg.set(id, (agg.get(id) ?? 0) + count);
+      unattributed += r.unattributed;
+    }
+
+    expect(agg.get("mistral-5-0-flash")).toBe(458810);
+    expect(agg.get("deepseek-v4-1-flash-1017")).toBe(37968);
+    expect(agg.get("zai-glm-5-3")).toBe(172829);
+    expect(unattributed).toBe(0);
+    const total = [...agg.values()].reduce((a, b) => a + b, 0);
+    expect(total).toBe(669607);
   });
 });

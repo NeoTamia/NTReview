@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import type { ReviewReport } from "../pipeline.ts";
 import { importGithubCache } from "./import.ts";
 import { DashboardStore } from "./store.ts";
-import { findingKey, type ReviewDetail } from "./types.ts";
+import { findingKey, resolveTokensByModel, type ReviewDetail } from "./types.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 // fileURLToPath may or may not keep a trailing slash; strip it for safe joins.
@@ -339,6 +339,23 @@ export function createDashboardServer(config: DashboardConfig): Server {
       const withTokens = reviews.filter((r) => r.tokens !== null).length;
       const withDuration = reviews.filter((r) => r.durationSeconds !== null).length;
 
+      // Aggregate tokens by exact model ID using the shared resolution
+      // function. Works on historical entries without byModel by crossing
+      // provider-family aggregates with declared model IDs. Tracks partial
+      // attribution so the UI can show the unattributed remainder.
+      const tokensByModel = new Map<string, number>();
+      let totalUnattributed = 0;
+      let reviewsWithTokensResolved = 0;
+      for (const r of reviews) {
+        if (!r.tokens) continue;
+        const resolved = resolveTokensByModel(r);
+        if (resolved.complete) reviewsWithTokensResolved++;
+        for (const [id, count] of resolved.byModel) {
+          tokensByModel.set(id, (tokensByModel.get(id) ?? 0) + count);
+        }
+        totalUnattributed += resolved.unattributed;
+      }
+
       const byRepo = new Map<string, number>();
       const byModel = new Map<string, number>();
       let totalConfirmed = 0;
@@ -371,6 +388,10 @@ export function createDashboardServer(config: DashboardConfig): Server {
         totalDurationSeconds: withDuration > 0 ? totalDuration : null,
         reviewsWithTokens: withTokens,
         reviewsWithDuration: withDuration,
+        tokensByModel:
+          withTokens > 0 ? Object.fromEntries(tokensByModel) : null,
+        tokensUnattributed: withTokens > 0 ? totalUnattributed : null,
+        reviewsWithTokensResolved,
         byRepo: Object.fromEntries(byRepo),
         byModel: Object.fromEntries(byModel),
       });

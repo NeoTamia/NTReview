@@ -115,6 +115,16 @@ bun src/cli.ts dashboard
 
 Les nouvelles reviews GitHub apparaissent automatiquement (scan périodique du cache). Les durées proviennent du lot ou des fichiers `*.timing.json`. Le nombre de tokens hors cache vient de `usage.json` ou des champs du lot importé. Quand une mesure n'est pas disponible, le dashboard affiche « indisponible » au lieu d'inventer une valeur.
 
+### Navigation et consommation par modèle
+
+Chaque vue possède une URL partageable. Les filtres et le tri restent dans l’URL de l’historique après actualisation ou retour depuis une review.
+
+- `#/` ouvre la synthèse.
+- `#/historique?repo=night-config&status=deep&sort=duration` affiche les analyses approfondies de ce dépôt, triées par durée.
+- `#/review/<id-encodé>` ouvre une analyse précise. Le bouton « Retour » revient à la vue précédente ou à l’historique si le lien a été ouvert directement.
+
+La synthèse indique les tokens hors cache par modèle, vérification comprise. Pour les rapports historiques, NTReview utilise les modèles déclarés par chaque analyse pour répartir les compteurs par famille. Si plusieurs modèles correspondent ou si aucun ne correspond, les tokens concernés restent « Non attribués ». Aucun réimport n’est nécessaire.
+
 Les annotations (faux positifs) sont stockées dans `.ntreview/dashboard/annotations.json` et ne quittent jamais la machine. Seuls les `file:line` présents dans les findings confirmés ou les risques de compatibilité peuvent être annotés. Les rejets GLM (verdict `reject`) sont affichés séparément des annotations humaines.
 
 | Variable | Rôle |

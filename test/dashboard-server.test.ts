@@ -99,6 +99,9 @@ interface StatsResponse {
   totalFalsePositives: number;
   totalTokens: number | null;
   totalDurationSeconds: number | null;
+  tokensByModel: Record<string, number> | null;
+  tokensUnattributed: number | null;
+  reviewsWithTokensResolved: number;
 }
 
 interface ReviewsResponse {
@@ -404,5 +407,50 @@ describe("dashboard server", () => {
     const res = await fetch(`${baseUrl}/api/stats`);
     const data = (await res.json()) as StatsResponse;
     expect(data.totalErrors).toBe(1);
+  });
+
+  test("stats aggregates tokensByModel via resolveTokensByModel", async () => {
+    // Entry with family aggregates only (no byModel) — resolution crosses
+    // families with declared model IDs.
+    const report = makeReport();
+    const entry = entryFromReport(report, {
+      source: "import",
+      repo: "test-repo",
+      reviewedAt: "2026-01-01T00:00:00Z",
+      tokens: { total: 1000, cached: 0, mistral: 700, deepseek: 0, glm: 300 },
+    });
+    await store.upsertReview(entry);
+
+    const res = await fetch(`${baseUrl}/api/stats`);
+    const data = (await res.json()) as StatsResponse;
+    expect(data.tokensByModel).not.toBeNull();
+    expect(data.tokensByModel!["mistral-5-0-flash"]).toBe(700);
+    expect(data.tokensByModel!["zai-glm-5-3"]).toBe(300);
+    expect(data.tokensUnattributed).toBe(0);
+    expect(data.reviewsWithTokensResolved).toBe(1);
+  });
+
+  test("stats separate measured zero, missing and incomplete breakdowns", async () => {
+    const report = makeReport();
+    await store.upsertReviews([null, 0, 100].map((total, index) => entryFromReport(report, {
+      source: "import", repo: "test-repo", prNumber: index + 1,
+      reviewedAt: "2026-01-01T00:00:00Z",
+      tokens: total === null ? null : {
+        total, cached: 0, mistral: 0, deepseek: 0, glm: 0,
+        byModel: { "future-model": total / 2, "cached-model": 0 },
+      },
+    })));
+    const data = await (await fetch(`${baseUrl}/api/stats`)).json();
+    expect(data).toMatchObject({
+      totalReviews: 3, totalTokens: 100, reviewsWithTokens: 2, reviewsWithTokensResolved: 1,
+      tokensByModel: { "future-model": 50, "cached-model": 0 }, tokensUnattributed: 50,
+    });
+  });
+
+  test("stats reports null tokensByModel when no token data", async () => {
+    const res = await fetch(`${baseUrl}/api/stats`);
+    const data = (await res.json()) as StatsResponse;
+    expect(data.tokensByModel).toBeNull();
+    expect(data.tokensUnattributed).toBeNull();
   });
 });
