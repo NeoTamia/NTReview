@@ -24,6 +24,8 @@ import type { ReviewReport } from "../pipeline.ts";
 import { importGithubCache } from "./import.ts";
 import { DashboardStore } from "./store.ts";
 import { findingKey, resolveTokensByModel, type ReviewDetail } from "./types.ts";
+import { UsageMonitor } from "../usage.ts";
+import { join as joinPath } from "node:path";
 
 const MAX_BODY_BYTES = 64 * 1024;
 // fileURLToPath may or may not keep a trailing slash; strip it for safe joins.
@@ -42,6 +44,11 @@ export interface DashboardConfig {
   githubCacheDir?: string;
   /** Scan interval in ms (default 30s). Set to 0 to disable. */
   scanIntervalMs?: number;
+  /**
+   * Path to the usage SQLite database for /api/quotas (read-only).
+   * Falls back to <githubCacheDir>/usage.db when unset.
+   */
+  usagePath?: string;
 }
 
 interface Session {
@@ -395,6 +402,37 @@ export function createDashboardServer(config: DashboardConfig): Server {
         byRepo: Object.fromEntries(byRepo),
         byModel: Object.fromEntries(byModel),
       });
+      return;
+    }
+
+    // --- GET /api/quotas — quota state, budget, usage (READ-ONLY) ---------
+    if (req.method === "GET" && path === "/api/quotas") {
+      // Read-only: never creates files, never writes. The dashboard service
+      // may not load .env; the persisted quota config is read from the DB.
+      // Path: config.usagePath, else <githubCacheDir>/usage.db.
+      const usagePath =
+        config.usagePath ??
+        (config.githubCacheDir ? joinPath(config.githubCacheDir, "usage.db") : null);
+      if (!usagePath) {
+        sendJson(res, 200, { enabled: false, quotas: [], usageByModel: [], budget: null });
+        return;
+      }
+      try {
+        const monitor = new UsageMonitor(usagePath, {}, { readonly: true });
+        try {
+          const reviewKey = url.searchParams.get("review") ?? undefined;
+          sendJson(res, 200, {
+            enabled: monitor.enabled,
+            quotas: monitor.quotaState(reviewKey),
+            usageByModel: monitor.usageByModel(reviewKey),
+            budget: monitor.latestBudget(),
+          });
+        } finally {
+          monitor.close();
+        }
+      } catch {
+        sendJson(res, 503, { error: "Usage database unavailable" });
+      }
       return;
     }
 

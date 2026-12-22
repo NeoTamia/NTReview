@@ -974,10 +974,15 @@ async function renderSynthesis(epoch) {
   main.innerHTML = '<div class="empty"><div class="empty-title">Chargement…</div></div>';
 
   try {
-    const results = await Promise.all([api("/api/stats"), api("/api/reviews")]);
+    const results = await Promise.all([
+      api("/api/stats"),
+      api("/api/reviews"),
+      api("/api/quotas").catch(function() { return null; }), // dashboard works without quotas
+    ]);
     if (epoch !== renderEpoch) return; // stale response
     const stats = results[0];
     reviewsCache = results[1].reviews;
+    const quotas = results[2];
 
     const tokensAvailable = stats.totalTokens !== null;
     const durationAvailable = stats.totalDurationSeconds !== null;
@@ -999,6 +1004,9 @@ async function renderSynthesis(epoch) {
       durationAvailable ? "blue" : "dim",
       durationAvailable ? stats.reviewsWithDuration + "/" + stats.totalReviews + " analyses" : "non mesuré");
     html += "</div>";
+
+    // Quota state and Vibe plan budget (only when data exists — no fake measures).
+    html += renderQuotas(quotas);
 
     // Per-model token breakdown.
     if (stats.tokensByModel) {
@@ -1026,6 +1034,57 @@ async function renderSynthesis(epoch) {
     if (epoch !== renderEpoch) return;
     main.innerHTML = '<div class="empty"><div class="empty-title">Erreur</div><div class="empty-hint">' + esc(e.message) + "</div></div>";
   }
+}
+
+/**
+ * Render quota state and Vibe plan budget. Only displays data that exists —
+ * no fabricated measurements. All output is escaped.
+ * @param quotas Response from /api/quotas (or null on failure).
+ * @param reviewKey Optional PR key for per-PR quota display (detail page).
+ */
+function renderQuotas(quotas, reviewKey) {
+  if (!quotas) return '<p class="dim">Suivi des quotas indisponible</p>';
+  const hasBudget = quotas.budget != null;
+  const hasQuotas = quotas.enabled && quotas.quotas && quotas.quotas.length > 0;
+  if (!hasBudget && !hasQuotas) return "";
+
+  let html = '<div class="detail-section"><h3>Quotas et forfait</h3>';
+
+  // Vibe plan budget snapshot (only when recorded).
+  if (hasBudget) {
+    const b = quotas.budget;
+    const pct = Math.round(b.usagePercentage * 10) / 10;
+    const pctClass = pct >= 90 ? "red" : pct >= 70 ? "yellow" : "green";
+    html += '<div class="stats-grid" style="margin-bottom:12px">';
+    html += statCard("Forfait Vibe", pct + " %", pctClass,
+      "utilisé — observé le " + fmtDate(b.snapshotsAt));
+    if (b.resetAt) {
+      html += statCard("Renouvellement", fmtDate(b.resetAt), "dim",
+        b.paygEnabled ? "dépassement payant activé" : "pas de dépassement payant");
+    } else {
+      html += statCard("Renouvellement", "inconnu", "dim",
+        b.paygEnabled ? "dépassement payant activé" : "pas de dépassement payant");
+    }
+    html += "</div>";
+  }
+
+  // Local quota budgets and consumption.
+  if (hasQuotas) {
+    for (const q of quotas.quotas) {
+      // Skip PR-scoped quotas on the synthesis page (no reviewKey context).
+      if (q.kind === "pr" && !reviewKey) continue;
+      // Skip PR-scoped quotas that don't match the current review.
+      if (q.kind === "pr" && reviewKey && q.key !== reviewKey) continue;
+      const label = q.kind === "day" ? "Journée UTC du " + q.period : "PR " + q.key;
+      const pct = q.usedTokens === null ? null : Math.round(q.usedTokens / q.limitTokens * 100);
+      const text = pct === null ? "Mesure incomplète · suspendu"
+        : fmtNum(q.usedTokens) + " / " + fmtNum(q.limitTokens) + " hors cache (" + pct + " %)";
+      html += '<p>' + esc(label) + ' · ' + esc(text) + '</p>';
+    }
+  }
+
+  html += "</div>";
+  return html;
 }
 
 /** Render the per-model token KPI section. */
@@ -1269,15 +1328,20 @@ async function renderDetailRoute(id, epoch) {
 
   try {
     const detail = await api("/api/reviews/" + encodeURIComponent(id));
+    if (epoch !== renderEpoch) return;
+    const entry = detail.entry;
+    const key = entry.prNumber ? entry.repo + "#" + entry.prNumber : null;
+    const quotas = await api("/api/quotas" + (key ? "?review=" + encodeURIComponent(key) : ""))
+      .catch(function() { return null; });
     if (epoch !== renderEpoch) return; // stale response
-    renderDetail(detail);
+    renderDetail(detail, quotas);
   } catch (e) {
     if (epoch !== renderEpoch) return;
     main.innerHTML = '<div class="empty"><div class="empty-title">Review introuvable</div><div class="empty-hint">' + esc(e.message) + '</div><div style="margin-top:16px"><button class="btn" data-action="back">&#8592; Retour</button></div></div>';
   }
 }
 
-function renderDetail(detail) {
+function renderDetail(detail, quotas) {
   const entry = detail.entry;
   const report = detail.report;
   const annotations = detail.annotations;
@@ -1317,6 +1381,8 @@ function renderDetail(detail) {
   html += statCard("Tokens (hors cache)", entry.tokens ? fmtNum(entry.tokens.total) : "indisponible", entry.tokens ? "blue" : "dim", entry.tokens ? "M:" + fmtNum(entry.tokens.mistral) + " D:" + fmtNum(entry.tokens.deepseek) + " G:" + fmtNum(entry.tokens.glm) : "non mesuré");
   html += statCard("Lignes changées", fmtNum(entry.diff.changedLines), "dim", entry.diff.files + " fichier(s), +" + entry.diff.addedLines);
   html += "</div>";
+
+  html += renderQuotas(quotas, entry.repo + (entry.prNumber ? "#" + entry.prNumber : ""));
 
   if (entry.error) {
     html += '<div class="detail-section"><h3>Erreur</h3><div class="text-red">' + esc(entry.error) + "</div></div>";

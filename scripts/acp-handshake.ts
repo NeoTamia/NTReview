@@ -5,9 +5,11 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { UsageMonitor } from "../src/usage.ts";
 import { openAcpSession } from "../src/acp.ts";
 
-const model = process.argv[2] ?? "mistral-5-0-flash";
+const refresh = process.argv[2] === "--budget";
+const model = process.argv[refresh ? 3 : 2] ?? "mistral-5-0-flash";
 const workDir = await mkdtemp(join(tmpdir(), "ntreview-handshake-"));
 try {
   await writeFile(
@@ -25,10 +27,21 @@ try {
     if (handle.activeModel !== model) {
       throw new Error(`model mismatch: requested ${model}, active ${handle.activeModel}`);
     }
-    console.log(
-      `ACP handshake OK — session ${handle.sessionId}, model ${handle.activeModel}, ` +
-        "MCP server spawned. No prompt sent, no model called.",
-    );
+    if (refresh) {
+      const budget = await handle.readBudget();
+      if (!budget) throw new Error("Vibe account budget unavailable");
+      const path = process.env.NTREVIEW_USAGE_PATH ??
+        join(process.env.NTREVIEW_CACHE_DIR ?? ".ntreview/cache", "usage.db");
+      const monitor = new UsageMonitor(path, {}, { local: true });
+      try {
+        monitor.recordBudget(budget);
+        console.log("Vibe budget refreshed. No prompt sent.");
+      } finally {
+        monitor.close();
+      }
+    } else {
+      console.log(`ACP handshake OK — model ${handle.activeModel}. No prompt sent.`);
+    }
   } finally {
     handle.close();
   }

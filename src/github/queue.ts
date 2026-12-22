@@ -1,0 +1,439 @@
+// Durable webhook delivery queue backed by bun:sqlite. Replaces the in-memory
+// promise chain: every accepted delivery is persisted BEFORE the 202 response,
+// deduplicated by X-GitHub-Delivery, and processed by a single sequential
+// worker. Interrupted jobs are recovered on startup. Transient failures retry
+// with bounded exponential backoff; terminal failures are recorded and not
+// retried. A 'publishing' status is persisted immediately before the GitHub
+// createReview call so a crash mid-publication is never blindly reposted.
+// No prompt text, secrets, or raw exception messages are stored.
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import type { PullRequestEvent } from "./webhook.ts";
+
+export type JobStatus =
+  | "pending"
+  | "running"
+  | "publishing"
+  | "done"
+  | "dead"
+  | "quota_wait";
+
+export interface QueuedJob {
+  id: number;
+  deliveryId: string;
+  event: PullRequestEvent;
+  publish: boolean;
+  status: JobStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextAttemptAt: number;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  lastError: string | null;
+  result: string | null;
+}
+
+export interface QueueOptions {
+  /** Maximum delivery attempts before a job is marked dead. Default 5. */
+  maxAttempts?: number;
+  /** Base backoff in ms. Default 1000. Doubles each attempt, capped at 60s. */
+  baseBackoffMs?: number;
+  /** Maximum backoff in ms. Default 60000. */
+  maxBackoffMs?: number;
+}
+
+const DEFAULT_MAX_ATTEMPTS = 5;
+const DEFAULT_BASE_BACKOFF_MS = 1_000;
+const DEFAULT_MAX_BACKOFF_MS = 60_000;
+
+/** Error category for compact, safe persistence. */
+export type ErrorCategory =
+  | "network"
+  | "http_429"
+  | "http_5xx"
+  | "http_4xx"
+  | "github_auth"
+  | "github_not_found"
+  | "vibe_acp"
+  | "timeout"
+  | "rate_limit"
+  | "quota_exhausted"
+  | "terminal"
+  | "unknown";
+
+/**
+ * Classify an error into a compact category. Reads error.status (Octokit
+ * errors carry it) before falling back to message heuristics. The raw message
+ * is never persisted — only the category and optional HTTP status code.
+ */
+export function categorizeError(error: unknown): { category: ErrorCategory; status?: number } {
+  // Octokit / RequestError carries a numeric status.
+  if (typeof error === "object" && error !== null && "status" in error) {
+    const status = (error as { status: unknown }).status;
+    if (typeof status === "number") {
+      if (status === 429) return { category: "http_429", status };
+      if (status === 403) {
+        const { message, response } = error as {
+          message?: string;
+          response?: { headers?: Record<string, string> };
+        };
+        const headers = response?.headers;
+        if (/rate limit|secondary rate/i.test(message ?? "") ||
+          headers?.["x-ratelimit-remaining"] === "0" || headers?.["retry-after"]) {
+          return { category: "rate_limit", status };
+        }
+      }
+      if (status === 401 || status === 403) return { category: "github_auth", status };
+      if (status === 404) return { category: "github_not_found", status };
+      if (status >= 500) return { category: "http_5xx", status };
+      if (status >= 400) return { category: "http_4xx", status };
+    }
+  }
+  if (!(error instanceof Error)) return { category: "unknown" };
+  const msg = error.message.toLowerCase();
+  if (error.name === "QuotaExceededError" || msg.includes("quota exhausted")) {
+    return { category: "quota_exhausted" };
+  }
+  if (msg.includes("rate limit") || msg.includes("secondary rate")) {
+    return { category: "rate_limit" };
+  }
+  if (/unauthori[sz]ed|authentication|invalid credentials|quota exceeded|model not found|unexpected acp model/.test(msg)) {
+    return { category: "terminal" };
+  }
+  if (/acp connection|session stopped: (cancelled|max_turn_requests)|vibe.*(unavailable|connection)/.test(msg)) {
+    return { category: "vibe_acp" };
+  }
+  if (msg.includes("timeout") || msg.includes("etimedout") || msg.includes("aborted")) {
+    return { category: "timeout" };
+  }
+  if (
+    msg.includes("econnrefused") ||
+    msg.includes("econnreset") ||
+    msg.includes("enotfound") ||
+    msg.includes("epipe") ||
+    msg.includes("network") ||
+    msg.includes("socket")
+  ) {
+    return { category: "network" };
+  }
+  if (/\b429\b/.test(msg)) return { category: "http_429" };
+  if (/\b5\d\d\b/.test(msg)) return { category: "http_5xx" };
+  return { category: "unknown" };
+}
+
+/** Transient categories are retried; the rest are terminal. */
+const TRANSIENT_CATEGORIES = new Set<ErrorCategory>([
+  "network",
+  "http_429",
+  "http_5xx",
+  "vibe_acp",
+  "timeout",
+  "rate_limit",
+]);
+
+export function isTransientCategory(category: ErrorCategory): boolean {
+  return TRANSIENT_CATEGORIES.has(category);
+}
+
+/** Format a compact error label for persistence: category + optional status. */
+export function errorLabel(category: ErrorCategory, status?: number): string {
+  return status !== undefined ? `${category}:${status}` : category;
+}
+
+/** Compute the next attempt timestamp with exponential backoff + full jitter. */
+export function nextAttemptAt(
+  attempts: number,
+  baseMs: number,
+  maxMs: number,
+  now: number,
+): number {
+  const exponential = baseMs * Math.pow(2, attempts - 1);
+  const capped = Math.min(exponential, maxMs);
+  const jitter = Math.floor(Math.random() * (capped + 1));
+  return now + jitter;
+}
+
+/** Milliseconds until the next UTC midnight (for quota daily reset). */
+export function msUntilUtcMidnight(now: number = Date.now()): number {
+  const d = new Date(now);
+  const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0);
+  return next - now;
+}
+
+export class WebhookQueue {
+  private readonly db: Database;
+  private readonly maxAttempts: number;
+  private readonly baseBackoffMs: number;
+  private readonly maxBackoffMs: number;
+
+  constructor(private readonly dbPath: string, options: QueueOptions = {}) {
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+    this.db = new Database(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+    this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
+    this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.migrate();
+  }
+
+  // Separate SQLite file so the OS releases ownership on process death
+  // without holding a transaction on the delivery database during reviews.
+  acquireWorker(): () => void {
+    const lock = new Database(this.dbPath === ":memory:" ? ":memory:" : this.dbPath + ".worker");
+    try {
+      lock.exec("BEGIN EXCLUSIVE");
+      return () => lock.close();
+    } catch (cause) {
+      lock.close();
+      throw new Error("Cannot acquire exclusive webhook worker lock", { cause });
+    }
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        received_at INTEGER NOT NULL,
+        event_type TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        delivery_id TEXT NOT NULL UNIQUE REFERENCES deliveries(delivery_id),
+        event_json TEXT NOT NULL,
+        publish INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL,
+        next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        last_error TEXT,
+        publication_key TEXT,
+        result TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_publication
+        ON jobs(publication_key) WHERE status = 'publishing';
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_next
+        ON jobs(status, next_attempt_at);
+    `);
+  }
+
+  /**
+   * Enqueue a delivery. Deduplicates by delivery_id: returns false if this
+   * delivery was already recorded. The job captures the publish mode at
+   * enqueue time so a later config change does not retroactively publish a
+   * dry-run job (or vice versa).
+   */
+  enqueue(deliveryId: string, event: PullRequestEvent, publish: boolean): boolean {
+    const now = Date.now();
+    const tx = this.db.transaction(() => {
+      const existing = this.db
+        .query("SELECT delivery_id FROM deliveries WHERE delivery_id = ?")
+        .get(deliveryId);
+      if (existing) return false;
+      this.db
+        .query("INSERT INTO deliveries (delivery_id, received_at, event_type) VALUES (?, ?, ?)")
+        .run(deliveryId, now, event.action);
+      this.db
+        .query(
+          `INSERT INTO jobs (delivery_id, event_json, publish, max_attempts, created_at, next_attempt_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(deliveryId, JSON.stringify(event), publish ? 1 : 0, this.maxAttempts, now, now);
+      return true;
+    });
+    return tx();
+  }
+
+  /**
+   * Atomically claim the next pending job whose backoff has elapsed.
+   * Uses UPDATE ... RETURNING so the caller sees the post-update row
+   * (attempts already incremented, status 'running'). Jobs that have
+   * exhausted their attempts are skipped (left for dead-letter handling).
+   */
+  claimNext(): QueuedJob | null {
+    const now = Date.now();
+    const row = this.db
+      .query(
+        `UPDATE jobs SET status = 'running', started_at = ?, attempts = attempts + 1
+         WHERE id = (
+           SELECT id FROM jobs
+           WHERE status = 'pending' AND next_attempt_at <= ? AND attempts < max_attempts
+           ORDER BY created_at, id LIMIT 1
+         )
+         RETURNING *`,
+      )
+      .get(now, now) as Record<string, unknown> | null;
+    return row ? this.rowToJob(row) : null;
+  }
+
+  /**
+   * Persist the 'publishing' status immediately before the GitHub
+   * createReview call. On recovery, jobs in 'publishing' are NOT automatically
+   * re-run — the publication outcome is uncertain and a blind repost could
+   * duplicate comments. They are surfaced for manual resolution.
+   */
+  markPublishing(jobId: number, revision?: string): void {
+    const result = this.db
+      .query(`UPDATE OR IGNORE jobs SET status = 'publishing', publication_key = ?
+              WHERE id = ? AND status = 'running'`)
+      .run(revision ?? null, jobId);
+    if (!result.changes) throw new Error("Inactive job or unresolved publication for this revision");
+  }
+
+  /** Mark a job as successfully completed. */
+  complete(jobId: number, result: string): void {
+    this.db
+      .query("UPDATE jobs SET status = 'done', finished_at = ?, result = ? WHERE id = ?")
+      .run(Date.now(), result, jobId);
+  }
+
+  /**
+   * Record a job failure. Transient errors schedule a retry with backoff;
+   * terminal errors or exhausted attempts mark the job dead. Only the error
+   * category (and optional HTTP status) is persisted, never the raw message.
+   * Jobs in 'publishing' status are NEVER retried: the GitHub createReview
+   * outcome is uncertain and a blind repost could duplicate comments.
+   */
+  fail(jobId: number, error: unknown): { retry: boolean; dead: boolean; category: ErrorCategory } {
+    const job = this.db.query("SELECT * FROM jobs WHERE id = ?").get(jobId) as Record<string, unknown> | null;
+    if (!job) return { retry: false, dead: false, category: "unknown" };
+    const currentStatus = job.status as JobStatus;
+    const attempts = (job.attempts as number) ?? 0;
+    const maxAttempts = (job.max_attempts as number) ?? this.maxAttempts;
+    const { category, status } = categorizeError(error);
+    const label = errorLabel(category, status);
+    const now = Date.now();
+
+    // Publishing jobs are never retried — the publication outcome is uncertain.
+    if (currentStatus === "publishing") {
+      this.db
+        .query("UPDATE jobs SET finished_at = ?, last_error = ? WHERE id = ?")
+        .run(now, `publishing_uncertain:${label}`, jobId);
+      return { retry: false, dead: false, category };
+    }
+
+    if (!isTransientCategory(category) || attempts >= maxAttempts) {
+      this.db
+        .query("UPDATE jobs SET status = 'dead', finished_at = ?, last_error = ? WHERE id = ?")
+        .run(now, label, jobId);
+      return { retry: false, dead: true, category };
+    }
+
+    let next = nextAttemptAt(attempts, this.baseBackoffMs, this.maxBackoffMs, now);
+    if (category === "rate_limit" || category === "http_429") {
+      const headers = (error as { response?: { headers?: Record<string, string> } }).response?.headers;
+      const delay = Number(headers?.["retry-after"]);
+      const reset = Number(headers?.["x-ratelimit-reset"]);
+      if (Number.isFinite(delay) && delay > 0) next = Math.max(next, now + delay * 1000);
+      else if (headers?.["x-ratelimit-remaining"] === "0" && Number.isFinite(reset)) {
+        next = Math.max(next, reset * 1000);
+      }
+    }
+    this.db
+      .query(
+        "UPDATE jobs SET status = 'pending', next_attempt_at = ?, last_error = ? WHERE id = ?",
+      )
+      .run(next, label, jobId);
+    return { retry: true, dead: false, category };
+  }
+
+  /** Refund the claim only if the daily limit blocked the first session. */
+  parkUntilUtcMidnight(jobId: number, reason: string, consumed = false): void {
+    const now = Date.now();
+    this.db.query(
+      `UPDATE jobs SET status = 'quota_wait', next_attempt_at = ?, last_error = ?,
+       attempts = MAX(0, attempts - ?) WHERE id = ? AND status = 'running'`,
+    ).run(now + msUntilUtcMidnight(now), reason, consumed ? 0 : 1, jobId);
+    this.retireExhausted();
+  }
+
+  private retireExhausted(): void {
+    this.db.query(
+      `UPDATE jobs SET status = 'dead', finished_at = ?, last_error = COALESCE(last_error, 'interrupted')
+       WHERE status IN ('running','pending','quota_wait') AND attempts >= max_attempts`,
+    ).run(Date.now());
+  }
+
+  /** Re-queue quota_wait jobs whose wait has elapsed (daily reset passed). */
+  releaseQuotaWaits(now = Date.now()): number {
+    const result = this.db
+      .query(
+        "UPDATE jobs SET status = 'pending', next_attempt_at = 0 WHERE status = 'quota_wait' AND next_attempt_at <= ?",
+      )
+      .run(now);
+    return result.changes;
+  }
+
+  /**
+   * Recover jobs left in 'running' state by a previous process (crash or
+   * restart). They are reset to 'pending' for immediate retry.
+   * Jobs in 'publishing' are NOT touched: the GitHub createReview call may
+   * have succeeded before the crash, and a blind repost would duplicate
+   * comments. They remain visible in counts() for manual resolution.
+   */
+  recover(): { running: number; publishing: number } {
+    this.retireExhausted();
+    const running = this.db
+      .query(
+        "UPDATE jobs SET status = 'pending', started_at = NULL, next_attempt_at = 0 WHERE status = 'running'",
+      )
+      .run().changes;
+    const publishing = this.db
+      .query("SELECT COUNT(*) as n FROM jobs WHERE status = 'publishing'")
+      .get() as { n: number };
+    return { running, publishing: publishing.n };
+  }
+
+  /** Count jobs by status, for monitoring. */
+  counts(): Record<JobStatus, number> {
+    const rows = this.db.query("SELECT status, COUNT(*) as n FROM jobs GROUP BY status").all() as {
+      status: JobStatus;
+      n: number;
+    }[];
+    const counts: Record<JobStatus, number> = {
+      pending: 0,
+      running: 0,
+      publishing: 0,
+      done: 0,
+      dead: 0,
+      quota_wait: 0,
+    };
+    for (const row of rows) counts[row.status] = row.n;
+    return counts;
+  }
+
+  /** Pending job count (including backoff-waiting and quota_wait). */
+  pendingCount(): number {
+    const row = this.db
+      .query("SELECT COUNT(*) as n FROM jobs WHERE status IN ('pending', 'running', 'quota_wait')")
+      .get() as { n: number };
+    return row.n;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private rowToJob(row: Record<string, unknown>): QueuedJob {
+    return {
+      id: row.id as number,
+      deliveryId: row.delivery_id as string,
+      event: JSON.parse(row.event_json as string) as PullRequestEvent,
+      publish: (row.publish as number) === 1,
+      status: row.status as JobStatus,
+      attempts: row.attempts as number,
+      maxAttempts: row.max_attempts as number,
+      nextAttemptAt: row.next_attempt_at as number,
+      createdAt: row.created_at as number,
+      startedAt: row.started_at as number | null,
+      finishedAt: row.finished_at as number | null,
+      lastError: row.last_error as string | null,
+      result: row.result as string | null,
+    };
+  }
+}

@@ -70,11 +70,14 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | `NTREVIEW_GITHUB_PRIVATE_KEY_PATH` | Chemin du fichier PEM, ou contenu dans `NTREVIEW_GITHUB_PRIVATE_KEY` |
 | `NTREVIEW_HOST` et `NTREVIEW_PORT` | Écoute sur `127.0.0.1:8787` par défaut |
 | `NTREVIEW_CACHE_DIR` | Dépôts Git nus et rapports locaux dans `./.ntreview/cache` par défaut |
+| `NTREVIEW_QUEUE_PATH` et `NTREVIEW_USAGE_PATH` | Bases SQLite dans le cache, respectivement `queue.db` et `usage.db` |
+| `NTREVIEW_QUOTA_DAILY_TOKENS` | Plafond de tokens hors cache par jour UTC, facultatif |
+| `NTREVIEW_QUOTA_PR_TOKENS` | Plafond de tokens hors cache par PR, facultatif |
 | `NTREVIEW_STATE_PATH` | Suivi des analyses dans `./.ntreview/reviewed.json` par défaut |
 | `NTREVIEW_MODEL` et `NTREVIEW_VERIFY_MODEL` | Mêmes modèles par défaut que la CLI |
 | `NTREVIEW_PUBLISH` | Seule la valeur `1` active la publication |
 
-**Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après avoir activé la publication, une nouvelle livraison du même événement peut publier les résultats. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR.
+**Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR.
 
 Le serveur vérifie la signature HMAC-SHA256 et accepte les actions `opened`, `synchronize` et `ready_for_review`. Il relit la PR via Octokit avant et après l’analyse, ignore les brouillons, les PR fermées et les révisions périmées, puis mémorise les analyses réussies. Le jeton d’installation sert à lire les références GitHub, y compris pour les dépôts privés. Git ne le stocke pas dans l’URL du dépôt. Le diff commence à l’ancêtre commun des deux branches.
 
@@ -141,5 +144,30 @@ Voir [deploy/README.md](deploy/README.md) pour la procédure de déploiement sys
 - Le [skill de review](skills/review/SKILL.md) traite le code comme une donnée non fiable. Le modèle compare les mêmes entrées avant et après le changement, y compris les cas limites. Il soumet chaque alerte avec un exemple et une correction ou indique explicitement qu’il n’en a trouvé aucune. Un second avis reste une évaluation par modèle.
 - Au-delà de 400 000 caractères de diff, l’analyse échoue. La copie de travail est limitée à 200 000 octets par fichier, 8 Mo et 3 000 fichiers. Le rapport liste les fichiers ignorés. Une suppression pure ne fournit aucune ligne ajoutée à commenter.
 - Les extraits consultés sont envoyés à Vibe. Protégez le compte de service, les journaux Vibe, les dépôts en cache et les rapports. Les répertoires temporaires sont supprimés après la review. L’isolation du contexte ne constitue pas un bac à sable système.
-- Un seul processus traite les événements en série après avoir répondu HTTP 202. La file en mémoire est perdue au redémarrage. Relivrez les événements interrompus si nécessaire. Une coupure entre publication et écriture de l’état peut causer un doublon.
 - [ReviewProvider](src/provider.ts) permet de changer de fournisseur. Les tests hors ligne utilisent des dépôts Git temporaires, un serveur MCP réel, de faux modèles et un client GitHub simulé. Ils n’envoient aucun commentaire.
+
+## File durable du webhook
+
+Après vérification de la signature et filtrage, le webhook enregistre la livraison dans SQLite avant de répondre `202 accepted`. L’en-tête `X-GitHub-Delivery` est obligatoire pour ces événements. Une relivraison du même identifiant reçoit `202 duplicate`.
+
+Un seul worker détient le verrou SQLite `queue.db.worker` et traite les jobs dans l’ordre de disponibilité. À l’arrêt, il termine le job en cours. Après un incident, les jobs `running` reprennent au démarrage dans la limite de cinq tentatives. Les erreurs réseau, les limitations de débit et les erreurs HTTP 5xx déclenchent un délai exponentiel aléatoire. Le worker respecte aussi les délais indiqués par GitHub. Les échecs définitifs passent en `dead`. La file conserve la catégorie d’erreur et le code HTTP éventuel.
+
+Une publication nécessite `NTREVIEW_PUBLISH=1` à la réception **et** au traitement. Avant l’appel GitHub, le job passe en `publishing`. Si l’issue reste incertaine, le worker bloque toute autre publication de la même révision. Contrôlez les commentaires sur GitHub avant de traiter manuellement ces jobs. Pour repérer les livraisons à examiner, ouvrez la base de la file en lecture seule et lancez la requête suivante.
+
+```sql
+SELECT id, delivery_id, status, attempts, last_error, publication_key
+FROM jobs WHERE status IN ('dead', 'publishing', 'quota_wait');
+```
+
+## Suivi du forfait Vibe et limites locales
+
+Le dashboard affiche le dernier relevé du **compte Vibe entier**. Après chaque session, NTReview demande le pourcentage consommé, la date de renouvellement et l’état du dépassement payant via `_account/read`. Il conserve ces valeurs et la date du relevé. Si la lecture échoue, le dernier relevé reste daté. Pour l’actualiser sans envoyer de prompt, lancez `bun run budget`.
+
+Les **limites locales** portent sur les sessions NTReview enregistrées dans la même base. Elles sont désactivées par défaut. Définissez un entier positif pour chaque limite souhaitée puis redémarrez le webhook. Une configuration invalide bloque le démarrage.
+
+- `NTREVIEW_QUOTA_DAILY_TOKENS` couvre le webhook et les reviews CLI de la journée UTC. Le webhook reporte les jobs à minuit UTC. Une tentative sans appel modèle est restituée. Une tentative déjà entamée compte et la review reprend depuis le début. La CLI s’arrête immédiatement si la limite est atteinte.
+- `NTREVIEW_QUOTA_PR_TOKENS` couvre toutes les révisions d’une même PR GitHub. À épuisement, le job passe en `dead` même si le quota quotidien est également épuisé.
+- Le contrôle précède chaque session de review et de vérification. La session en cours peut dépasser la limite. Le compte du forfait est informatif et les plafonds locaux sont indépendants du pourcentage Vibe.
+- Chaque session compte une fois, y compris les tentatives échouées dont les mesures sont disponibles. Les tokens hors cache valent `totalTokens - cachedReadTokens`. À défaut de réponse chiffrée, NTReview utilise la dernière notification cumulative de la session à prompt unique. Une mesure manquante rend le total inconnu et suspend les appels soumis à la limite concernée. Un arrêt brutal avant réception des compteurs peut empêcher l’enregistrement de cette session.
+
+Le dashboard lit `GET /api/quotas` pour la synthèse et `GET /api/quotas?review=NeoTamia%2FNTReview%2342` pour le détail d’une PR. Les rapports historiques importés alimentent les indicateurs du dashboard sans modifier les quotas. Les personnes ayant accès au dashboard voient aussi le relevé du forfait.

@@ -6,6 +6,7 @@ import type { Server } from "node:http";
 import { createDashboardServer } from "../src/dashboard/server.ts";
 import { DashboardStore } from "../src/dashboard/store.ts";
 import { entryFromReport } from "../src/dashboard/types.ts";
+import { UsageMonitor, usageFromAcp } from "../src/usage.ts";
 import type { ReviewReport } from "../src/pipeline.ts";
 import type { Annotation, ReviewEntry } from "../src/dashboard/types.ts";
 
@@ -452,5 +453,109 @@ describe("dashboard server", () => {
     const data = (await res.json()) as StatsResponse;
     expect(data.tokensByModel).toBeNull();
     expect(data.tokensUnattributed).toBeNull();
+  });
+
+  test("GET /api/quotas returns empty state when no usage DB exists", async () => {
+    const res = await fetch(`${baseUrl}/api/quotas`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      enabled: boolean;
+      quotas: unknown[];
+      usageByModel: unknown[];
+      budget: unknown;
+    };
+    expect(data.enabled).toBe(false);
+    expect(data.quotas).toEqual([]);
+    expect(data.usageByModel).toEqual([]);
+    expect(data.budget).toBeNull();
+  });
+
+  test("GET /api/quotas reads quota state, budget and usage from SQLite (readonly)", async () => {
+    // Seed a usage DB in write mode (simulates what the CLI/pipeline does).
+    const usageDbPath = join(dir, "usage.db");
+    const monitor = new UsageMonitor(usageDbPath, { dailyTokens: 10000, prTokens: 5000 });
+    monitor.recordSession("s1", "test-repo#1", "mistral-5-0-flash", "review",
+      usageFromAcp({ totalTokens: 3000, cachedReadTokens: 1000 })!);
+    monitor.recordSession("s2", "test-repo#1", "zai-glm-5-3", "verify",
+      usageFromAcp({ totalTokens: 500, cachedReadTokens: 100 })!);
+    monitor.recordBudget({
+      usagePercentage: 42.5,
+      resetAt: "2026-02-01T00:00:00Z",
+      paygEnabled: false,
+      snapshotsAt: "2026-01-15T10:00:00Z",
+    });
+    monitor.close();
+
+    // Restart server with usagePath pointing at the seeded DB.
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    server = createDashboardServer({
+      dataDir: join(dir, "dashboard"),
+      host: "127.0.0.1",
+      port: 0,
+      scanIntervalMs: 0,
+      usagePath: usageDbPath,
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing address");
+    baseUrl = `http://127.0.0.1:${address.port}`;
+
+    // Global quotas (no review filter).
+    const res = await fetch(`${baseUrl}/api/quotas`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      enabled: boolean;
+      quotas: { kind: string; key: string; limitTokens: number; usedTokens: number; remainingTokens: number }[];
+      usageByModel: { model: string; outsideCacheTokens: number; sessions: number }[];
+      budget: { usagePercentage: number; resetAt: string | null; paygEnabled: boolean; snapshotsAt: string } | null;
+    };
+    expect(data.enabled).toBe(true);
+    expect(data.quotas).toHaveLength(1); // only day quota without reviewKey
+    expect(data.quotas[0]!.kind).toBe("day");
+    expect(data.quotas[0]!.limitTokens).toBe(10000);
+    expect(data.quotas[0]!.usedTokens).toBe(2400); // 2000 + 400 outside cache
+    expect(data.budget).not.toBeNull();
+    expect(data.budget!.usagePercentage).toBe(42.5);
+    expect(data.budget!.resetAt).toBe("2026-02-01T00:00:00Z");
+    expect(data.budget!.paygEnabled).toBe(false);
+    expect(data.usageByModel).toHaveLength(2);
+
+    // Per-PR quotas (with review filter).
+    const prRes = await fetch(`${baseUrl}/api/quotas?review=${encodeURIComponent("test-repo#1")}`);
+    const prData = (await prRes.json()) as typeof data;
+    expect(prData.quotas).toHaveLength(2); // day + pr
+    const prQuota = prData.quotas.find((q) => q.kind === "pr");
+    expect(prQuota).toBeDefined();
+    expect(prQuota!.limitTokens).toBe(5000);
+    expect(prQuota!.usedTokens).toBe(2400);
+  });
+
+  test("GET /api/quotas does not create the usage DB file", async () => {
+    const usageDbPath = join(dir, "should-not-exist.db");
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    server = createDashboardServer({
+      dataDir: join(dir, "dashboard"),
+      host: "127.0.0.1",
+      port: 0,
+      scanIntervalMs: 0,
+      usagePath: usageDbPath,
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing address");
+    baseUrl = `http://127.0.0.1:${address.port}`;
+
+    const res = await fetch(`${baseUrl}/api/quotas`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { enabled: boolean };
+    expect(data.enabled).toBe(false);
+
+    // The file must NOT have been created by the readonly open.
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(usageDbPath)).toBe(false);
   });
 });

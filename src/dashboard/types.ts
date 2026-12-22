@@ -214,6 +214,32 @@ export function entryFromReport(
     secondPass: routing.secondPass,
   });
 
+  // Token usage: prefer the report's own measured tokens (live reviews with
+  // ACP usage collection), fall back to import sidecar data. When neither is
+  // available, tokens stay null (explicitly unknown, not zero).
+  let tokens: TokenUsage | null = options.tokens ?? null;
+  if (report.tokens && typeof report.tokens.total === "number") {
+    const byModel = report.tokens.byModel ?? {};
+    // Classify byModel entries into provider families for the legacy fields.
+    let mistral = 0;
+    let deepseek = 0;
+    let glm = 0;
+    for (const [modelId, count] of Object.entries(byModel)) {
+      const family = modelFamily(modelId);
+      if (family === "deepseek") deepseek += count;
+      else if (family === "glm") glm += count;
+      else if (family === "mistral") mistral += count;
+    }
+    tokens = {
+      total: report.tokens.total,
+      cached: report.tokens.cached ?? 0,
+      mistral,
+      deepseek,
+      glm,
+      byModel: Object.keys(byModel).length > 0 ? byModel : undefined,
+    };
+  }
+
   return {
     id,
     source: options.source,
@@ -228,7 +254,7 @@ export function entryFromReport(
     verifyModel: report.verifyModel ?? "unknown",
     reviewedAt: options.reviewedAt,
     durationSeconds: options.durationSeconds ?? null,
-    tokens: options.tokens ?? null,
+    tokens,
     diff: {
       files: Array.isArray(diff.files) ? diff.files.length : 0,
       addedLines: typeof diff.addedLines === "number" ? diff.addedLines : 0,

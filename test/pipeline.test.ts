@@ -1,3 +1,5 @@
+import { metering, QuotaExceededError } from "../src/metering.ts";
+import { usageFromAcp, UsageMonitor } from "../src/usage.ts";
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -499,5 +501,75 @@ describe("selective second pass", () => {
     expect(result.status).toBe("error");
     expect(result.findings).toHaveLength(0);
     expect(result.verification.attempted).toBe(0);
+  });
+});
+
+describe("session metering", () => {
+  const key = "octo/demo#42";
+  const usage = usageFromAcp({ totalTokens: 80, cachedReadTokens: 30 })!;
+
+  test("a depleted PR wins over the daily limit before verification", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const monitor = new UsageMonitor(":memory:", { prTokens: 50, dailyTokens: 50 });
+    const provider = new FakeProvider({
+      review: () => [VALID_FINDING],
+      onSession(req) {
+        req.onUsage!("session", usage);
+        req.onUsage!("session", usage);
+      },
+    });
+    try {
+      await runReview({ repo: dir, base, head, skill: SKILL, providerFactory: () => provider,
+        ...metering(monitor, key) });
+      throw new Error("expected quota rejection");
+    } catch (error) {
+      expect(error).toBeInstanceOf(QuotaExceededError);
+      expect(error).toMatchObject({ scope: "pr", consumed: true });
+    }
+    expect(provider.requests.map(r => r.mode)).toEqual(["review"]);
+    expect(monitor.dailyUsed()).toBe(50);
+    monitor.close();
+  });
+
+  test("a missing second pass invalidates partial totals and suspends the affected quota", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const monitor = new UsageMonitor(":memory:", { dailyTokens: 300 });
+    const provider = new FakeProvider({
+      onSession(req) {
+        if (req.model.startsWith("mistral")) req.onUsage!("s1", usage);
+      },
+    });
+    const opts = metering(monitor, key);
+    const report = await runReview({ repo: dir, base, head, deep: true, skill: SKILL,
+      providerFactory: () => provider, ...opts });
+    expect(report.status).toBe("error");
+    expect(report.tokens).toBeNull();
+    expect(monitor.dailyUsed()).toBeNull();
+    expect(monitor.prUsed(key)).toBeNull();
+    expect(monitor.dailyUsed(Date.now() + 86_400_000)).toBe(0);
+    expect(() => opts.checkQuota()).toThrow(QuotaExceededError);
+    monitor.close();
+  });
+
+  test("failed verification charges both models and retains the Vibe snapshot", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const monitor = new UsageMonitor(":memory:");
+    const budget = {usagePercentage: 37, paygEnabled: false, resetAt: null, snapshotsAt: new Date().toISOString()};
+    const provider = new FakeProvider({
+      review: () => [VALID_FINDING],
+      verify: () => new Error("verification interrupted"),
+      onSession(req) {
+        req.onUsage!(req.mode, usage);
+        req.onBudget!(budget);
+      },
+    });
+    const report = await runReview({ repo: dir, base, head, skill: SKILL,
+      providerFactory: () => provider, ...metering(monitor, key) });
+    expect(report.status).toBe("error");
+    expect(report.tokens).toEqual({total: 100, cached: 60,
+      byModel: {"mistral-5-0-flash": 50, "zai-glm-5-3": 50}});
+    expect(monitor.prUsed(key)).toBe(100);
+    expect(monitor.latestBudget()).toEqual(budget);
+    monitor.close();
   });
 });

@@ -23,6 +23,7 @@ import type {
   SessionMode,
 } from "./provider.ts";
 import type { TraceEntry } from "./snapshot.ts";
+import { usageFromAcp, type AccountBudget, type SessionUsage } from "./usage.ts";
 import {
   ENABLED_TOOLS_PATTERN,
   MCP_SERVER_NAME,
@@ -109,8 +110,20 @@ export interface AcpHandle {
   readonly sessionId: string;
   /** Active model reported by the session config options. */
   readonly activeModel: string | undefined;
-  /** Sends the prompt; this is the only call that invokes the model. */
-  prompt(text: string): Promise<{ stopReason: string | null }>;
+  /**
+   * Sends the prompt; this is the only call that invokes the model.
+   * Returns the stop reason and, when the server reports it, the per-turn
+   * token usage (PromptResponse.usage — a delta, not a cumulative counter).
+   */
+  prompt(text: string): Promise<{ stopReason: string | null; usage?: SessionUsage }>;
+  readonly lastUsage?: SessionUsage;
+  /**
+   * Optional account budget snapshot via the Vibe "_account/read" extension
+   * method. No prompt is sent. Returns only the three validated fields plus
+   * the snapshot date; nothing else is retained. Short timeout; failures
+   * return null (budget unknown, not zero).
+   */
+  readBudget(): Promise<AccountBudget | null>;
   close(): void;
 }
 
@@ -148,8 +161,23 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
   const terminate = () => child.kill("SIGKILL");
   signal.addEventListener("abort", terminate, { once: true });
   const names = new Map<string, unknown>();
+  let activeSession: string | undefined;
+  let lastUsage: SessionUsage | undefined;
   const app = client({ name: "ntreview" })
-    .onNotification(methods.client.session.update, ({ params: { update } }) => {
+    .onNotification(methods.client.session.update, ({ params: { update, sessionId } }) => {
+      // One prompt per session. Keep only the latest nonempty cumulative
+      // notification for this session, never add it to the final delta.
+      if (sessionId === activeSession && String(update.sessionUpdate) === "usage_update") {
+        const meta = update._meta as Record<string, number> | undefined;
+        if (meta && meta.totalTokens && meta.totalTokens > 0) {
+          lastUsage = usageFromAcp({
+            totalTokens: meta.totalTokens,
+            cachedReadTokens: meta.cachedTokens,
+            inputTokens: meta.promptTokens,
+            outputTokens: meta.completionTokens,
+          }) ?? undefined;
+        }
+      }
       if (update.sessionUpdate === "tool_call")
         names.set(update.toolCallId, update._meta?.tool_name);
     })
@@ -201,12 +229,61 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
     return {
       sessionId,
       activeModel,
+      get lastUsage() { return lastUsage; },
       async prompt(text: string) {
+        activeSession = sessionId;
+        lastUsage = undefined;
         const result = await agent.request(methods.agent.session.prompt, {
           sessionId,
           prompt: [{ type: "text", text }],
         });
-        return { stopReason: result.stopReason };
+        // PromptResponse.usage is declared in the ACP unstable schema but may
+        // be absent from the stable v1 types. Access it defensively: the
+        // installed Vibe server (agent.py) sends per-turn deltas for
+        // totalTokens and cachedReadTokens (absent when zero).
+        const raw = result as { stopReason: string | null; usage?: unknown };
+        let usage: SessionUsage | undefined;
+        if (raw.usage && typeof raw.usage === "object") {
+          // usageFromAcp returns null for missing/malformed data — explicitly
+          // unknown, never invented zeros.
+          usage = usageFromAcp(raw.usage as Parameters<typeof usageFromAcp>[0]) ?? undefined;
+        }
+        if (raw.usage != null) lastUsage = usage;
+        return { stopReason: raw.stopReason, usage: lastUsage };
+      },
+      async readBudget(): Promise<AccountBudget | null> {
+        // Vibe extension method: no prompt, read-only account budget.
+        // Short timeout; only the three validated fields are kept.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const result = (await Promise.race([
+            agent.request("_account/read", { sessionId }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error("budget read timeout")), 3000);
+            }),
+          ])) as { budget?: unknown };
+          const budget = result?.budget;
+          if (!budget || typeof budget !== "object") return null;
+          const b = budget as Record<string, unknown>;
+          if (
+            typeof b.usagePercentage !== "number" ||
+            !Number.isFinite(b.usagePercentage) || b.usagePercentage < 0 ||
+            (b.resetAt !== null && (typeof b.resetAt !== "string" || !Number.isFinite(Date.parse(b.resetAt)))) ||
+            typeof b.paygEnabled !== "boolean"
+          ) {
+            return null;
+          }
+          return {
+            usagePercentage: b.usagePercentage,
+            resetAt: b.resetAt,
+            paygEnabled: b.paygEnabled,
+            snapshotsAt: new Date().toISOString(),
+          };
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
       },
       close,
     };
@@ -233,7 +310,17 @@ export class VibeAcpProvider implements ReviewProvider {
       if (handle.activeModel !== req.model) {
         throw new Error(`Unexpected ACP model: ${handle.activeModel}`);
       }
-      const result = await handle.prompt(req.prompt);
+      let result;
+      try {
+        result = await handle.prompt(req.prompt);
+      } finally {
+        if (handle.lastUsage) req.onUsage?.(handle.sessionId, handle.lastUsage);
+        else req.onMissingUsage?.(handle.sessionId);
+        if (req.onBudget && !req.signal.aborted) {
+          const budget = await handle.readBudget();
+          if (budget) req.onBudget(budget);
+        }
+      }
       if (result.stopReason !== "end_turn")
         throw new Error(`Session stopped: ${result.stopReason}`);
       const submissions = await readJsonl(join(req.workDir, "submissions.jsonl"));
@@ -242,10 +329,10 @@ export class VibeAcpProvider implements ReviewProvider {
         if (!submissions.length) throw new Error("Missing review submission");
         if (submissions.some((s) => s === null)) {
           if (submissions.length !== 1) throw new Error("Contradictory review submissions");
-          return { model: req.model, submissions: [], trace };
+          return { model: req.model, submissions: [], trace, sessionId: handle.sessionId, usage: result.usage };
         }
       }
-      return { model: req.model, submissions, trace };
+      return { model: req.model, submissions, trace, sessionId: handle.sessionId, usage: result.usage };
     } finally {
       handle.close();
     }

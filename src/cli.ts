@@ -7,6 +7,8 @@
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { configFromEnv, createWebhookServer } from "./github/server.ts";
+import { metering } from "./metering.ts";
+import { quotaConfigFromEnv, UsageMonitor } from "./usage.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "./pipeline.ts";
 import type { ReviewProvider, SessionMode } from "./provider.ts";
 import { createDashboardServer } from "./dashboard/server.ts";
@@ -157,7 +159,22 @@ async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
     err(`${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
   }
-  const report = await runReview(options);
+  let report: ReviewReport;
+  let usage: UsageMonitor | undefined;
+  try {
+    if (!deps.providerFactory) {
+      const path = process.env.NTREVIEW_USAGE_PATH ??
+        resolve(process.env.NTREVIEW_CACHE_DIR ?? ".ntreview/cache", "usage.db");
+      usage = new UsageMonitor(path, quotaConfigFromEnv(), { local: true });
+      Object.assign(options, metering(usage));
+    }
+    report = await runReview(options);
+  } catch (error) {
+    err((error instanceof Error ? error.message : String(error)) + "\n");
+    return 1;
+  } finally {
+    usage?.close();
+  }
   const json = JSON.stringify(report, null, 2) + "\n";
   if (flags.out) await writeFile(flags.out, json, { mode: 0o600 });
   else out(json);
@@ -194,8 +211,9 @@ async function serveCommand(args: string[], deps: CliDeps): Promise<number> {
           `(publish=${config.publish ? "ON" : "off, dry-run"})\n`,
       );
     });
-    process.once("SIGINT", () => server.close(() => resolve()));
-    process.once("SIGTERM", () => server.close(() => resolve()));
+    server.once("drained", resolve);
+    process.once("SIGINT", () => server.close());
+    process.once("SIGTERM", () => server.close());
   });
   return 0;
 }
@@ -235,6 +253,7 @@ async function dashboardCommand(args: string[], deps: CliDeps): Promise<number> 
     nookUrl: process.env.NOOK_URL,
     nookLanUrl: process.env.NOOK_LAN_URL,
     nookTailscaleUrl: process.env.NOOK_TAILSCALE_URL,
+    usagePath: process.env.NTREVIEW_USAGE_PATH,
     githubCacheDir: githubCacheDir ? resolve(githubCacheDir) : undefined,
   });
 

@@ -1,9 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
-import { createWebhookServer, type WebhookConfig } from "../src/github/server.ts";
+import { once } from "node:events";
+import { configFromEnv, createWebhookServer, type WebhookConfig } from "../src/github/server.ts";
+import { WebhookQueue } from "../src/github/queue.ts";
 import {
   parseDeepComment,
   parsePullRequestEvent,
@@ -17,16 +21,33 @@ const fixture = (name: string) =>
 const sign = (body: string, secret = SECRET) =>
   "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
 
-const config: WebhookConfig = {
-  secret: SECRET,
-  appId: "1",
-  privateKeyPem: "unused-in-tests",
-  cacheDir: "/tmp/ntreview-test-cache",
-  statePath: "/tmp/ntreview-test-state.json",
-  publish: false,
-  port: 0,
-  host: "127.0.0.1",
-};
+let dir: string;
+let config: WebhookConfig;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "ntreview-webhook-test-"));
+  config = {
+    secret: SECRET,
+    appId: "1",
+    privateKeyPem: "unused-in-tests",
+    cacheDir: dir,
+    statePath: join(dir, "state.json"),
+    publish: false,
+    port: 0,
+    host: "127.0.0.1",
+    queuePath: join(dir, "queue.db"),
+    usagePath: join(dir, "usage.db"),
+  };
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** Open a separate read connection to inspect queue state during tests. */
+function inspectQueue(): WebhookQueue {
+  return new WebhookQueue(config.queuePath!);
+}
 
 describe("verifySignature", () => {
   test("accepts a valid signature and rejects tampered or foreign ones", () => {
@@ -72,32 +93,42 @@ describe("parsePullRequestEvent", () => {
 });
 
 describe("webhook server", () => {
-  test("verifies signatures, filters events and dispatches handled ones", async () => {
-    const received: PullRequestEvent[] = [];
-    const handled = Promise.withResolvers<void>();
+  test("verifies signatures, filters events and enqueues handled ones", async () => {
+    // Block the worker so enqueued jobs stay pending during assertions.
+    const release = Promise.withResolvers<void>();
     const server = createWebhookServer(config, {
-      handleEvent: async (event) => {
-        received.push(event);
-        handled.resolve();
+      handleJob: async () => {
+        await release.promise;
+        return "done";
       },
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as AddressInfo).port;
     const post = (body: string, headers: Record<string, string>) =>
       fetch(`http://127.0.0.1:${port}/webhook`, { method: "POST", headers, body });
+    const inspect = inspectQueue();
     try {
       const opened = fixture("webhook-opened.json");
-      // Valid signature, handled event.
+      // Valid signature, handled event → enqueued before 202.
       let res = await post(opened, {
         "x-github-event": "pull_request",
         "x-hub-signature-256": sign(opened),
+        "x-github-delivery": "delivery-1",
         "content-type": "application/json",
       });
       expect(res.status).toBe(202);
       expect(await res.text()).toBe("accepted");
-      await handled.promise;
-      expect(received).toHaveLength(1);
-      expect(received[0]).toMatchObject({ action: "opened", number: 42 });
+      expect(inspect.pendingCount()).toBe(1);
+
+      // Same delivery ID → deduplicated.
+      res = await post(opened, {
+        "x-github-event": "pull_request",
+        "x-hub-signature-256": sign(opened),
+        "x-github-delivery": "delivery-1",
+      });
+      expect(res.status).toBe(202);
+      expect(await res.text()).toBe("duplicate");
+      expect(inspect.pendingCount()).toBe(1);
 
       // Invalid signature.
       res = await post(opened, {
@@ -126,7 +157,6 @@ describe("webhook server", () => {
       });
       expect(res.status).toBe(202);
       expect(await res.text()).toBe("ignored");
-      expect(received).toHaveLength(1);
 
       // Invalid JSON with a valid signature.
       res = await post("{not json", {
@@ -138,43 +168,56 @@ describe("webhook server", () => {
       // Health endpoint and 404.
       expect((await fetch(`http://127.0.0.1:${port}/health`)).status).toBe(200);
       expect((await fetch(`http://127.0.0.1:${port}/nope`)).status).toBe(404);
-      expect(received).toHaveLength(1);
     } finally {
+      release.resolve();
+      inspect.close();
       server.close();
     }
   });
-});
 
-test("two signed deliveries cannot race on the same review state", async () => {
-  const release = Promise.withResolvers<void>();
-  const both = Promise.withResolvers<void>();
-  let started = 0;
-  const server = createWebhookServer(config, {
-    handleEvent: async () => {
-      if (++started === 1) await release.promise;
-      else both.resolve();
-    },
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  try {
+  test("worker processes enqueued jobs sequentially", async () => {
+    const processed: string[] = [];
+    const first = Promise.withResolvers<void>();
+    const last = Promise.withResolvers<void>();
+    const server = createWebhookServer(config, {
+      handleJob: async (job) => {
+        processed.push(job.deliveryId);
+        if (job.deliveryId === "d1") await first.promise;
+        if (job.deliveryId === "d3") last.resolve();
+        return "done";
+      },
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
     const body = fixture("webhook-opened.json");
-    const { port } = server.address() as AddressInfo;
-    const post = () =>
-      fetch(`http://127.0.0.1:${port}/webhook`, {
-        method: "POST",
-        body,
-        headers: { "x-github-event": "pull_request", "x-hub-signature-256": sign(body) },
-      });
-    const results = await Promise.all([post(), post()]);
-    expect(results.map((r) => r.status)).toEqual([202, 202]);
-    expect(started).toBe(1);
-    release.resolve();
-    await both.promise;
-    expect(started).toBe(2);
-  } finally {
-    release.resolve();
-    server.close();
-  }
+    const inspect = inspectQueue();
+    try {
+      for (const id of ["d1", "d2", "d3"]) {
+        await fetch(`http://127.0.0.1:${port}/webhook`, {
+          method: "POST",
+          body,
+          headers: {
+            "x-github-event": "pull_request",
+            "x-hub-signature-256": sign(body),
+            "x-github-delivery": id,
+          },
+        });
+      }
+      expect(processed).toEqual(["d1"]);
+      expect(inspect.counts().pending).toBe(2);
+      first.resolve();
+      await last.promise;
+      const drained = once(server, "drained");
+      server.close();
+      await drained;
+      expect(processed).toEqual(["d1", "d2", "d3"]);
+      expect(inspect.counts().done).toBe(3);
+    } finally {
+      first.resolve();
+      inspect.close();
+      if (server.listening) server.close();
+    }
+  });
 });
 
 const deepPayload = {
@@ -199,32 +242,79 @@ test("only an exact new command from a human on a PR is accepted", () => {
     expect(parseDeepComment({ ...deepPayload, ...override })).toBeNull();
 });
 
-test("dispatches a signed issue_comment command and ignores other headers", async () => {
-  const handled = Promise.withResolvers<PullRequestEvent>();
+test("dispatches a signed issue_comment command into the queue", async () => {
+  const received = Promise.withResolvers<PullRequestEvent>();
   const server = createWebhookServer(config, {
-    handleEvent: async (event) => handled.resolve(event),
+    handleJob: async job => {
+      received.resolve(job.event);
+      return "done";
+    },
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
   const body = JSON.stringify(deepPayload);
-  const send = (kind: string, signature = sign(body)) =>
+  const send = (kind: string, signature = sign(body), delivery?: string) =>
     fetch(`http://127.0.0.1:${port}/webhook`, {
       method: "POST",
       body,
-      headers: { "x-github-event": kind, "x-hub-signature-256": signature },
+      headers: {
+        "x-github-event": kind,
+        "x-hub-signature-256": signature,
+        ...(delivery ? { "x-github-delivery": delivery } : {}),
+      },
     });
   try {
     expect((await send("issue_comment", sign("bad"))).status).toBe(401);
-    expect(await (await send("pull_request")).text()).toBe("ignored");
-    expect(await (await send("issue_comment")).text()).toBe("accepted");
-    expect(await handled.promise).toEqual({
+    expect(await (await send("pull_request", sign(body), "d-pr")).text()).toBe("ignored");
+    expect(await (await send("issue_comment", sign(body), "d-deep")).text()).toBe("accepted");
+    expect(await received.promise).toEqual({
       action: "deep",
       number: 42,
       repoFullName: "octo/demo",
       installationId: 1234,
       requester: "alex",
     });
+    expect((await send("issue_comment")).status).toBe(400);
   } finally {
     server.close();
   }
+});
+
+test("serve rejects invalid quotas before receiving any delivery", async () => {
+  await expect(configFromEnv({
+    NTREVIEW_GITHUB_APP_ID: "1",
+    NTREVIEW_WEBHOOK_SECRET: SECRET,
+    NTREVIEW_GITHUB_PRIVATE_KEY: "unused",
+    NTREVIEW_QUOTA_DAILY_TOKENS: "0.5",
+  })).rejects.toThrow("NTREVIEW_QUOTA_DAILY_TOKENS");
+});
+
+test("shutdown drains the current job before releasing the SQLite lock", async () => {
+  const inspect = inspectQueue();
+  inspect.enqueue("blocked", parseDeepComment(deepPayload)!, false);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const server = createWebhookServer(config, {
+    handleJob: async () => {
+      started.resolve();
+      await release.promise;
+      return "done";
+    },
+  });
+  server.listen(0, "127.0.0.1");
+  await started.promise;
+  const closed = once(server, "close");
+  const drained = once(server, "drained");
+  server.close();
+  await closed;
+  try {
+    expect(inspect.counts().running).toBe(1);
+    expect(() => inspect.acquireWorker()).toThrow();
+  } finally {
+    release.resolve();
+    await drained;
+  }
+  expect(inspect.counts().done).toBe(1);
+  inspect.acquireWorker()();
+  inspect.close();
 });

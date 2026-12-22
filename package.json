@@ -9,6 +9,7 @@
     "serve": "bun src/cli.ts serve",
     "dashboard": "bun src/cli.ts dashboard",
     "import": "bun src/cli.ts import",
+    "budget": "bun scripts/acp-handshake.ts --budget",
     "handshake": "bun scripts/acp-handshake.ts",
     "test": "bun test",
     "check": "tsc --noEmit"

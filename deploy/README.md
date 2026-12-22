@@ -84,7 +84,11 @@ systemctl --user status ntreview-dashboard ntreview-webhook
 
 Le webhook lit `.env` et peut écrire dans `.ntreview` et `~/.vibe`.
 Le dashboard ignore `.env` pour éviter de charger les secrets GitHub.
-Il peut écrire dans `.ntreview/dashboard`. Si le cache du webhook change,
+Il peut écrire dans `.ntreview/dashboard`. Il lit les limites effectives et le
+dernier relevé Vibe dans `usage.db`. Le webhook enregistre les limites au
+démarrage. Pour actualiser le relevé sans lancer de review, utiliser `bun run budget`
+sous le même compte. Voir le [fonctionnement des quotas](../README.md#suivi-du-forfait-vibe-et-limites-locales).
+Si le cache du webhook ou le chemin de la base change,
 aligner les chemins avec `systemctl --user edit ntreview-dashboard` et redémarrer
 le service. Exemple de configuration pour les valeurs par défaut
 
@@ -92,6 +96,7 @@ le service. Exemple de configuration pour les valeurs par défaut
 [Service]
 Environment=NTREVIEW_DASHBOARD_PORT=8788
 Environment=NTREVIEW_DASHBOARD_GITHUB_CACHE=.ntreview/cache
+Environment=NTREVIEW_USAGE_PATH=.ntreview/cache/usage.db
 ```
 
 ## 5. Raccorder Caddy et vérifier le routage

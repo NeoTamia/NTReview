@@ -3,6 +3,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { QuotaExceededError } from "./metering.ts";
 import { VibeAcpProvider } from "./acp.ts";
 import { changedFlagContext, relatedTestExcerpts } from "./evidence.ts";
 import { diffRevisions, parseDiff, readSnapshot, resolveRevision } from "./git.ts";
@@ -12,6 +13,7 @@ import {
   DEFAULT_REVIEW_MODEL,
   DEFAULT_VERIFY_MODEL,
   SECOND_REVIEW_MODEL,
+  type ProviderSessionRequest,
   type ReviewProvider,
   type SessionMode,
 } from "./provider.ts";
@@ -32,6 +34,20 @@ export interface RunReviewOptions {
   providerFactory?: (mode: SessionMode, model: string) => ReviewProvider;
   /** Skill text override (tests). Defaults to skills/review/SKILL.md. */
   skill?: string;
+  /**
+   * Called with each ACP session's ID and measured token usage after the
+   * session completes. Used for quota accounting. Sessions that fail after
+   * consuming tokens still report usage (the tokens were spent).
+   */
+  onUsage?: (sessionId: string, usage: import("./usage.ts").SessionUsage, model: string, mode: SessionMode) => void;
+  /**
+   * Called BEFORE each provider session (review passes and verification).
+   * Throw to abort the review — e.g. QuotaExceededError when a budget is
+   * exhausted. The error propagates to the caller unmodified.
+   */
+  checkQuota?: () => void;
+  onBudget?: ProviderSessionRequest["onBudget"];
+  onMissingUsage?: (sessionId: string, model: string, mode: SessionMode) => void;
 }
 
 export interface ReviewedFinding extends Finding {
@@ -67,6 +83,17 @@ export interface ReviewReport {
     errors: string[];
   };
   findings: ConfirmedFinding[];
+  /**
+   * Measured token usage aggregated from all ACP sessions in this review.
+   * Absent in older reports or when no session reported usage (explicitly
+   * unknown, not zero). Tokens are outside cache (totalTokens - cachedReadTokens
+   * per session).
+   */
+  tokens?: {
+    total: number;
+    cached?: number;
+    byModel: Record<string, number>;
+  } | null;
   error?: string;
 }
 
@@ -126,6 +153,43 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     verification: { verdicts: [], attempted: 0, confirmed: 0, rejected: 0, errors: [] },
     findings: [],
   };
+  const seen = new Set<string>();
+  const byModel: Record<string, number> = Object.create(null);
+  let total = 0;
+  let cached = 0;
+  let incomplete = false;
+  async function runSession(req: ProviderSessionRequest) {
+    options.checkQuota?.();
+    const { model, mode } = req;
+    let accounted = false;
+    const onUsage: NonNullable<ProviderSessionRequest["onUsage"]> = (id, usage) => {
+      accounted = true;
+      if (seen.has(id)) return;
+      seen.add(id);
+      options.onUsage?.(id, usage, model, mode);
+      total += usage.outsideCacheTokens;
+      cached += usage.cachedReadTokens;
+      byModel[model] = (byModel[model] ?? 0) + usage.outsideCacheTokens;
+      if (!incomplete) report.tokens = { total, cached, byModel };
+    };
+    const onMissingUsage = (id: string) => {
+      if (accounted) return;
+      accounted = true;
+      incomplete = true;
+      report.tokens = null;
+      options.onMissingUsage?.(id, model, mode);
+    };
+    let result;
+    try {
+      result = await factory(mode, model).runSession({ ...req, onUsage, onMissingUsage, onBudget: options.onBudget });
+    } catch (error) {
+      if (!accounted) report.tokens = null;
+      throw error;
+    }
+    if (!accounted && result.usage && result.sessionId) onUsage(result.sessionId, result.usage);
+    if (!accounted) onMissingUsage(result.sessionId ?? crypto.randomUUID());
+    return result;
+  }
   const work = await mkdtemp(join(tmpdir(), "ntreview-"));
   try {
     let baseSha: string;
@@ -194,7 +258,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
       let session;
       try {
-        session = await factory("review", reviewer).runSession({
+        session = await runSession({
           mode: "review",
           model: reviewer,
           prompt: reviewPrompt,
@@ -202,6 +266,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           signal: AbortSignal.timeout(options.reviewTimeoutMs ?? 360_000),
         });
       } catch (error) {
+        // Quota errors propagate to the caller unmodified.
+        if (error instanceof QuotaExceededError) throw error;
         return fail(report, `Review session failed (${reviewer}): ${message(error)}`);
       }
       report.review.passes.push({
@@ -255,7 +321,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       });
       let verifySession;
       try {
-        verifySession = await factory("verify", verifyModel).runSession({
+        verifySession = await runSession({
           mode: "verify",
           model: verifyModel,
           prompt: verifyPrompt,
@@ -264,6 +330,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           finding,
         });
       } catch (error) {
+        // Quota errors propagate to the caller unmodified.
+        if (error instanceof QuotaExceededError) throw error;
         report.verification.errors.push(`${finding.file}:${finding.line}: ${message(error)}`);
         return fail(
           report,
@@ -304,6 +372,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     report.findings = findings;
     return report;
   } catch (error) {
+    // Quota errors propagate to the caller unmodified — the worker needs to
+    // distinguish them from review failures to park until the daily reset.
+    if (error instanceof QuotaExceededError) throw error;
     return fail(report, message(error));
   } finally {
     await rm(work, { recursive: true, force: true });

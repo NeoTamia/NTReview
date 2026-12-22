@@ -6,6 +6,7 @@
 // fake provider; no other provider is wired in and there is no paid fallback.
 import type { TraceEntry } from "./snapshot.ts";
 import type { Finding } from "./findings.ts";
+import type { SessionUsage, AccountBudget } from "./usage.ts";
 
 export type SessionMode = "review" | "verify";
 
@@ -18,12 +19,24 @@ export interface ProviderSessionRequest {
   signal: AbortSignal;
   /** Set in verify mode: the candidate finding under verification. */
   finding?: Finding;
+  /**
+   * Called with the ACP session ID and measured token usage after the session
+   * completes. Used for quota accounting. Optional: providers that cannot
+   * measure usage simply omit it (usage stays explicitly unknown).
+   */
+  onUsage?: (sessionId: string, usage: SessionUsage) => void;
+  onMissingUsage?: (sessionId: string) => void;
+  onBudget?: (budget: AccountBudget) => void;
 }
 
 export interface ProviderSessionResult {
   model: string;
   submissions: unknown[];
   trace: TraceEntry[];
+  /** ACP session ID, when the provider exposes one. */
+  sessionId?: string;
+  /** Measured token usage, when the provider reports it. */
+  usage?: SessionUsage;
 }
 
 export interface ReviewProvider {

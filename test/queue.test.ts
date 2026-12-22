@@ -1,0 +1,256 @@
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  WebhookQueue,
+  categorizeError,
+  isTransientCategory,
+  errorLabel,
+  msUntilUtcMidnight,
+  nextAttemptAt,
+} from "../src/github/queue.ts";
+import type { PullRequestEvent } from "../src/github/webhook.ts";
+
+let dir: string;
+let queue: WebhookQueue;
+
+const event: PullRequestEvent = {
+  action: "opened",
+  number: 1,
+  repoFullName: "octo/demo",
+  installationId: 1,
+  headSha: "a".repeat(40),
+  baseSha: "b".repeat(40),
+  draft: false,
+};
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "ntreview-queue-test-"));
+  queue = new WebhookQueue(join(dir, "queue.db"), {
+    maxAttempts: 3,
+    baseBackoffMs: 0,
+    maxBackoffMs: 0,
+  });
+});
+
+afterEach(() => {
+  queue.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("categorizeError", () => {
+  test("reads error.status for Octokit errors", () => {
+    expect(categorizeError({ status: 429 })).toEqual({ category: "http_429", status: 429 });
+    expect(categorizeError({ status: 500 })).toEqual({ category: "http_5xx", status: 500 });
+    expect(categorizeError({ status: 401 })).toEqual({ category: "github_auth", status: 401 });
+    expect(categorizeError({ status: 404 })).toEqual({ category: "github_not_found", status: 404 });
+    expect(categorizeError({ status: 422 })).toEqual({ category: "http_4xx", status: 422 });
+  });
+
+  test("classifies network and Vibe errors from message", () => {
+    expect(categorizeError(new Error("ECONNREFUSED"))).toEqual({ category: "network" });
+    expect(categorizeError(new Error("ACP connection closed"))).toEqual({ category: "vibe_acp" });
+    expect(categorizeError(new Error("request timeout"))).toEqual({ category: "timeout" });
+    expect(categorizeError(new Error("rate limit exceeded"))).toEqual({ category: "rate_limit" });
+  });
+
+  test("transient categories are retried, others terminal", () => {
+    expect(isTransientCategory("network")).toBe(true);
+    expect(isTransientCategory("http_429")).toBe(true);
+    expect(isTransientCategory("http_5xx")).toBe(true);
+    expect(isTransientCategory("vibe_acp")).toBe(true);
+    expect(isTransientCategory("github_auth")).toBe(false);
+    expect(isTransientCategory("github_not_found")).toBe(false);
+    expect(isTransientCategory("http_4xx")).toBe(false);
+  });
+
+  test("errorLabel is compact", () => {
+    expect(errorLabel("http_5xx", 503)).toBe("http_5xx:503");
+    expect(errorLabel("network")).toBe("network");
+  });
+});
+
+describe("WebhookQueue", () => {
+  test("enqueue deduplicates by delivery ID", () => {
+    expect(queue.enqueue("d1", event, false)).toBe(true);
+    expect(queue.enqueue("d1", event, false)).toBe(false);
+    expect(queue.enqueue("d2", event, false)).toBe(true);
+    expect(queue.pendingCount()).toBe(2);
+  });
+
+  test("claimNext returns post-update row with incremented attempts", () => {
+    queue.enqueue("d1", event, false);
+    const job = queue.claimNext();
+    expect(job).not.toBeNull();
+    expect(job!.status).toBe("running");
+    expect(job!.attempts).toBe(1);
+  });
+
+  test("claimNext skips jobs that exhausted attempts", () => {
+    queue.enqueue("d1", event, false);
+    // Exhaust all 3 attempts.
+    for (let i = 0; i < 3; i++) {
+      const job = queue.claimNext();
+      expect(job).not.toBeNull();
+      queue.fail(job!.id, new Error("ECONNREFUSED"));
+    }
+    // No more claims available.
+    expect(queue.claimNext()).toBeNull();
+  });
+
+  test("complete marks job done", () => {
+    queue.enqueue("d1", event, false);
+    const job = queue.claimNext()!;
+    queue.complete(job.id, "dry-run");
+    expect(queue.counts().done).toBe(1);
+  });
+
+  test("transient failure retries with backoff", () => {
+    queue.enqueue("d1", event, false);
+    const job = queue.claimNext()!;
+    const result = queue.fail(job.id, new Error("ECONNREFUSED"));
+    expect(result.retry).toBe(true);
+    expect(result.dead).toBe(false);
+    expect(queue.counts().pending).toBe(1);
+  });
+
+  test("terminal failure marks job dead", () => {
+    queue.enqueue("d1", event, false);
+    const job = queue.claimNext()!;
+    const result = queue.fail(job.id, Object.assign(new Error("auth failed"), { status: 401 }));
+    expect(result.retry).toBe(false);
+    expect(result.dead).toBe(true);
+    expect(queue.counts().dead).toBe(1);
+  });
+
+  test("publishing jobs are never retried", () => {
+    queue.enqueue("d1", event, true);
+    const job = queue.claimNext()!;
+    queue.markPublishing(job.id);
+    const result = queue.fail(job.id, new Error("network timeout"));
+    expect(result.retry).toBe(false);
+    expect(result.dead).toBe(false);
+    // Status remains 'publishing' for manual resolution.
+    expect(queue.counts().publishing).toBe(1);
+  });
+
+  test("recover resets running jobs but not publishing", () => {
+    queue.enqueue("d1", event, false);
+    queue.enqueue("d2", event, true);
+    const j1 = queue.claimNext()!;
+    const j2 = queue.claimNext()!;
+    queue.markPublishing(j2.id);
+    const recovered = queue.recover();
+    expect(recovered.running).toBe(1);
+    expect(recovered.publishing).toBe(1);
+    // j1 is back to pending, j2 stays publishing.
+    expect(queue.counts().pending).toBe(1);
+    expect(queue.counts().publishing).toBe(1);
+  });
+
+  test("parkUntilUtcMidnight decrements attempts and parks until midnight", () => {
+    queue.enqueue("d1", event, false);
+    const job = queue.claimNext()!;
+    expect(job.attempts).toBe(1);
+    queue.parkUntilUtcMidnight(job.id, "quota:day");
+    expect(queue.counts().quota_wait).toBe(1);
+    // The job is parked until next UTC midnight — releaseQuotaWaits won't
+    // release it yet because next_attempt_at is in the future.
+    expect(queue.releaseQuotaWaits()).toBe(0);
+    expect(queue.counts().quota_wait).toBe(1);
+    expect(queue.releaseQuotaWaits(Date.now() + 86_400_000)).toBe(1);
+    expect(queue.claimNext()?.attempts).toBe(1);
+  });
+
+  test("days with model calls consume attempts until the job is retired", () => {
+    queue.enqueue("spent", event, false);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const job = queue.claimNext()!;
+      expect(job.attempts).toBe(attempt);
+      queue.parkUntilUtcMidnight(job.id, "quota:day", true);
+      queue.releaseQuotaWaits(Date.now() + 86_400_000);
+    }
+    expect(queue.counts().dead).toBe(1);
+    expect(queue.pendingCount()).toBe(0);
+  });
+
+  test("recovery retires the last interrupted attempt", () => {
+    queue.enqueue("crash", event, true);
+    for (let i = 1; i <= 3; i++) {
+      expect(queue.claimNext()?.attempts).toBe(i);
+      queue.recover();
+    }
+    expect(queue.counts().dead).toBe(1);
+    expect(queue.pendingCount()).toBe(0);
+  });
+
+  test("an uncertain publication blocks another delivery of the revision", () => {
+    queue.enqueue("first", event, true);
+    queue.enqueue("second", event, true);
+    const first = queue.claimNext()!;
+    queue.markPublishing(first.id, "repo#1@head:base");
+    queue.recover();
+    const second = queue.claimNext()!;
+    expect(() => queue.markPublishing(second.id, "repo#1@head:base")).toThrow();
+    expect(queue.counts().publishing).toBe(1);
+    expect(() => queue.markPublishing(first.id)).toThrow();
+    queue.markPublishing(second.id, "repo#1@other:base");
+  });
+
+  test("exclusive worker lock protects live jobs until the worker exits", () => {
+    const other = new WebhookQueue(join(dir, "queue.db"));
+    const release = queue.acquireWorker();
+    try {
+      expect(() => other.acquireWorker()).toThrow();
+    } finally {
+      release();
+    }
+    other.acquireWorker()();
+    other.close();
+  });
+
+  test("distinguishes rate-limited 403 from denied requests", () => {
+    expect(categorizeError({ status: 403 }).category).toBe("github_auth");
+    expect(categorizeError({ status: 403, message: "secondary rate limit" }).category).toBe("rate_limit");
+    expect(categorizeError({ status: 403, response: { headers: { "x-ratelimit-remaining": "0" } } }).category).toBe("rate_limit");
+  });
+
+  test("only stores error category, never raw message", () => {
+    queue.enqueue("d1", event, false);
+    const job = queue.claimNext()!;
+    const secretMessage = "failed with token sk-abcdef123456789 at /home/user/secret/path";
+    queue.fail(job.id, Object.assign(new Error(secretMessage), { status: 500 }));
+    // The stored error should be the category label, not the raw message.
+    const counts = queue.counts();
+    expect(counts.pending).toBe(1);
+    // Re-claim and check lastError.
+    const reclaimed = queue.claimNext();
+    expect(reclaimed?.lastError).toBe("http_5xx:500");
+    expect(reclaimed?.lastError).not.toContain("sk-");
+    expect(reclaimed?.lastError).not.toContain("/home");
+  });
+});
+
+describe("msUntilUtcMidnight", () => {
+  test("returns positive milliseconds until next UTC midnight", () => {
+    const now = Date.now();
+    const ms = msUntilUtcMidnight(now);
+    expect(ms).toBeGreaterThan(0);
+    expect(ms).toBeLessThanOrEqual(86_400_000);
+  });
+});
+
+describe("nextAttemptAt", () => {
+  test("backoff grows exponentially with jitter", () => {
+    const now = 1_000_000;
+    const first = nextAttemptAt(1, 1000, 60000, now);
+    const second = nextAttemptAt(2, 1000, 60000, now);
+    // Both should be >= now (jitter is 0..capped).
+    expect(first).toBeGreaterThanOrEqual(now);
+    expect(second).toBeGreaterThanOrEqual(now);
+    // Second attempt has higher cap than first.
+    expect(second - now).toBeLessThanOrEqual(2000);
+    expect(first - now).toBeLessThanOrEqual(1000);
+  });
+});

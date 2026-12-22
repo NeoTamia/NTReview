@@ -36,6 +36,12 @@ export interface GitHubReviewDeps {
   fetchRefs?: (mirror: string, refspecs: string[], url: string, token?: string) => Promise<void>;
   hasObject?: (mirror: string, sha: string) => Promise<boolean>;
   saveReport?: (report: ReviewReport) => Promise<void>;
+  /**
+   * Called immediately before the GitHub createReview call. The webhook queue
+   * uses this to persist a 'publishing' status so a crash mid-publication is
+   * never blindly reposted on recovery.
+   */
+  beforePublish?: (head: string, base: string) => void;
 }
 
 export interface PullRequestResult {
@@ -186,6 +192,9 @@ export async function reviewPullRequest(
   const fresh = report.findings.filter((f) => !posted.has(anchor(f)));
   if (deps.publish && fresh.length > 0) {
     try {
+      // Persist the intent to publish BEFORE the API call. If the process
+      // crashes here, recovery will not blindly repost.
+      deps.beforePublish?.(headSha, baseSha);
       await deps.octokit.pulls.createReview({
         ...target,
         commit_id: headSha,
