@@ -59,6 +59,12 @@ describe("YAML subset", () => {
       .toEqual(["N'accepte jamais les régressions"]);
     expect(parseRepoConfig('version: 1\nrules: ["Virgule, conservée", "Deux"]\n').rules)
       .toEqual(["Virgule, conservée", "Deux"]);
+    expect(parseRepoConfig("version: 1\nrules:\n  - l'un, 'deux # commentaire\n").rules)
+      .toEqual(["l'un, 'deux"]);
+    expect(parseRepoConfig("version: 1\nrules:\n  - a:'b # commentaire\n").rules)
+      .toEqual(["a:'b"]);
+    expect(parseRepoConfig("version: 1\nrules: [\"a # b\", 'c # d']\n").rules)
+      .toEqual(["a # b", "c # d"]);
   });
 
   test("rejects unsupported YAML features", () => {
@@ -152,14 +158,22 @@ describe("ignore matching", () => {
     expect(ignored("secret/😀.txt")).toBe(false);
   });
 
+  test("ignore globs match LF and CR in paths", () => {
+    for (const pattern of ["gen", "gen/**"]) {
+      const ignored = compileIgnore([pattern]);
+      expect(ignored("gen/a\nb.ts")).toBe(true);
+      expect(ignored("gen/a\rb.ts")).toBe(true);
+    }
+  });
+
   test("Git pathspecs and the local matcher agree on a real diff", async () => {
     const files = {
       "src/a.ts": "a\n", "src/sub/a.gen.ts": "g\n", "src/a.gen.ts": "g\n", "generated/x/y.ts": "y\n",
       "web/app.min.js": "m\n", "docs/readme.md": "d\n", "docsite/x.md": "x\n",
-      "secret/a.txt": "a\n", "secret/é.txt": "e\n",
+      "secret/a.txt": "a\n", "secret/é.txt": "e\n", "gen/a\nb.ts": "n\n",
     };
     const { dir, base, head } = await makeRepo({}, files);
-    const patterns = ["generated/**", "**/*.min.js", "docs", "src/*.gen.ts", "secret/?.txt"];
+    const patterns = ["generated/**", "**/*.min.js", "docs", "src/*.gen.ts", "secret/?.txt", "gen"];
     const diff = await diffRevisions(dir, base, head, undefined, ignorePathspecs(patterns));
     const ignored = compileIgnore(patterns);
     const kept = parseDiff(diff.text).files.sort();

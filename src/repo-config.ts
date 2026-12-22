@@ -65,13 +65,18 @@ interface Line {
 const KEY = /^[a-z][a-z0-9_]{0,40}$/;
 
 /** Quotes are special at the start of a scalar, not inside plain text. */
-function quoteStartsScalar(raw: string, index: number): boolean {
-  let previous = index - 1;
-  while (previous >= 0 && /\s/.test(raw[previous]!)) previous--;
-  if (previous < 0) return true;
-  const c = raw[previous]!;
-  if (c === ":" || c === "[" || c === ",") return true;
-  return c === "-" && raw.slice(0, previous).trim() === "";
+function quoteStartsBlockScalar(raw: string, index: number): boolean {
+  const prefix = raw.slice(0, index);
+  if (/^\s*$/.test(prefix) || /^\s*-\s+$/.test(prefix)) return true;
+  if (/^\s*[a-z][a-z0-9_]{0,40}:\s+$/.test(prefix)) return true;
+  if (!/^\s*[a-z][a-z0-9_]{0,40}:\s*\[/.test(prefix)) return false;
+  const last = prefix.trimEnd().at(-1);
+  return last === "[" || last === ",";
+}
+
+function quoteStartsFlowItem(body: string, index: number): boolean {
+  const prefix = body.slice(0, index);
+  return /^\s*$/.test(prefix) || /,\s*$/.test(prefix);
 }
 
 function stripComment(raw: string, no: number): string {
@@ -84,7 +89,7 @@ function stripComment(raw: string, no: number): string {
         if (quote === "'" && raw[i + 1] === "'") i++;
         else quote = null;
       }
-    } else if ((c === '"' || c === "'") && quoteStartsScalar(raw, i)) {
+    } else if ((c === '"' || c === "'") && quoteStartsBlockScalar(raw, i)) {
       quote = c;
     } else if (c === "#" && (i === 0 || raw[i - 1] === " ")) {
       return raw.slice(0, i).trimEnd();
@@ -143,7 +148,7 @@ function splitFlowItems(body: string, no: number): string[] {
         if (quote === "'" && body[i + 1] === "'") i++;
         else quote = null;
       }
-    } else if ((c === '"' || c === "'") && quoteStartsScalar(body, i)) {
+    } else if ((c === '"' || c === "'") && quoteStartsFlowItem(body, i)) {
       quote = c;
     } else if (c === ",") {
       parts.push(body.slice(start, i));
@@ -414,7 +419,7 @@ export function compileIgnore(patterns: readonly string[]): (path: string) => bo
       if (part === "**") source += last ? ".*" : "(?:[^/]+/)*";
       else source += segmentRegex(part) + (last ? "" : "/");
     });
-    return new RegExp(`^${source}(?:/.*)?$`);
+    return new RegExp(`^${source}(?:/.*)?$`, "s");
   });
   return (path: string) => {
     // Git wildmatch is byte-oriented: `?` consumes one UTF-8 byte, not one

@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
 import { reviewPullRequest, type GitHubReviewDeps } from "../src/github/pr.ts";
-import { git, makeRepo, LIMITS_BASE, LIMITS_HEAD } from "./helpers.ts";
+import { FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD } from "./helpers.ts";
 import { ReviewStore } from "../src/github/store.ts";
-import type { ReviewReport, RunReviewOptions } from "../src/pipeline.ts";
+import { runReview, type ReviewReport, type RunReviewOptions } from "../src/pipeline.ts";
 
 const HEAD = "1111111111111111111111111111111111111111";
 const BASE = "2222222222222222222222222222222222222222";
@@ -286,6 +286,42 @@ test("bare fetch reviews the merge base of diverged branches without storing a c
   expect(result.status).toBe("dry-run");
   expect(reviewCalls[0]).toMatchObject({ repo: mirror, base, head });
   expect(await readFile(join(mirror, "config"), "utf8")).not.toContain("fixture-token");
+});
+
+test("repository config resolves the fetched base tip in a bare mirror", async () => {
+  const oldConfig = "version: 1\nrules: [\"OLD_BASE\"]\n";
+  const currentConfig = "version: 1\nrules: [\"BASE_CURRENT\"]\n";
+  const headConfig = "version: 1\nrules: [\"HEAD_EVIL\"]\nignore: [\"src\"]\n";
+  const { dir, base: oldBase, head: prHead } = await makeRepo(
+    { ...LIMITS_BASE, ".ntreview.yml": oldConfig },
+    { ...LIMITS_HEAD, ".ntreview.yml": headConfig },
+  );
+  git(dir, "switch", "-q", "-C", "main", oldBase);
+  await writeFile(join(dir, ".ntreview.yml"), currentConfig);
+  git(dir, "add", ".ntreview.yml");
+  git(dir, "commit", "-q", "-m", "current base config");
+  const currentBase = git(dir, "rev-parse", "HEAD").trim();
+  git(dir, "update-ref", "refs/pull/42/head", prHead);
+
+  const { deps } = await harness({
+    prData: { head: { sha: prHead }, base: { sha: oldBase, ref: "main" }, state: "open", draft: false },
+  });
+  const mirror = join(deps.cacheDir, "octo", "demo.git");
+  git(dir, "init", "-q", "--bare", mirror);
+  git(mirror, "config", "url." + dir + ".insteadOf", "https://github.com/octo/demo.git");
+  delete deps.ensureMirror;
+  delete deps.fetchRefs;
+  delete deps.mergeBase;
+  delete deps.hasObject;
+  const provider = new FakeProvider();
+  deps.runReview = (options) => runReview(options);
+  deps.reviewOptions = { providerFactory: () => provider };
+
+  const result = await reviewPullRequest(deps, { ...REF, headSha: prHead, baseSha: oldBase });
+  expect(result.status).toBe("dry-run");
+  expect(result.report?.repoConfig).toMatchObject({ status: "loaded", revision: currentBase, rules: 1 });
+  expect(result.report?.diff.files).toContain("src/limits.ts");
+  expect(provider.requests).toHaveLength(1);
 });
 
 test("publication keeps an audit report without posting compatibility risks or rejected cases", async () => {
