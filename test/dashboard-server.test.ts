@@ -124,6 +124,13 @@ describe("dashboard server", () => {
     expect(text).toContain("NTReview");
   });
 
+  test("GET /logo.svg serves the logo", async () => {
+    const res = await fetch(`${baseUrl}/logo.svg`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/svg+xml");
+    expect(await res.text()).toContain("<svg");
+  });
+
   test("GET /api/stats returns aggregate metrics", async () => {
     await seedReview();
     const res = await fetch(`${baseUrl}/api/stats`);

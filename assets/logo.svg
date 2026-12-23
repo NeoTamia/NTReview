@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="36 51 440 440" role="img" aria-labelledby="t d">
+  <title id="t">NTReview</title>
+  <desc id="d">Un tamia aux joues pleines tient un gland marqué d’une coche.</desc>
+  <defs>
+    <path id="face" d="M256 84C316 84 358 112 376 164C384 188 394 204 412 230C446 282 424 352 358 368C326 376 290 378 256 378S186 376 154 368C88 352 66 282 100 230C118 204 128 188 136 164C154 112 196 84 256 84Z"/>
+    <clipPath id="head"><use xlink:href="#face"/></clipPath>
+    <!-- Moitié droite, reprise en miroir à gauche -->
+    <g id="ear">
+      <ellipse cx="356" cy="108" rx="40" ry="48" transform="rotate(28 356 108)" fill="#e8833a"/>
+      <ellipse cx="354" cy="114" rx="21" ry="29" transform="rotate(28 354 114)" fill="#4a2418"/>
+    </g>
+    <g id="side">
+      <path d="M288 226C290 178 336 156 400 172L440 252C400 280 330 286 296 256Z" fill="#fff0d9"/>
+      <path d="M286 232C312 208 356 200 430 214V240C376 232 326 236 286 232Z" fill="#4a2418"/>
+    </g>
+    <g id="eye">
+      <ellipse cx="336" cy="220" rx="29" ry="32" fill="#1a0f14"/>
+    </g>
+    <path id="paw" d="M300 392C300 374 318 364 336 370C358 377 364 402 350 418C336 433 310 428 303 412Z" fill="#e8833a" stroke="#4a2418" stroke-width="8"/>
+  </defs>
+
+  <use xlink:href="#ear"/><use xlink:href="#ear" transform="matrix(-1 0 0 1 512 0)"/>
+  <g clip-path="url(#head)">
+    <path fill="#e8833a" d="M50 60H462V400H50Z"/>
+    <use xlink:href="#side"/><use xlink:href="#side" transform="matrix(-1 0 0 1 512 0)"/>
+    <path d="M238 70H274L268 176Q256 200 244 176Z" fill="#4a2418"/>
+    <path d="M256 238C292 238 306 268 330 290C360 318 350 390 256 390S152 318 182 290C206 268 220 238 256 238Z" fill="#fff0d9"/>
+    <path d="M196 60H222V92Q222 128 214 150Q200 124 196 88ZM316 60H290V92Q290 128 298 150Q312 124 316 88Z" fill="#4a2418"/>
+  </g>
+  <use xlink:href="#face" fill="none" stroke="#e8833a" stroke-width="14"/>
+  <use xlink:href="#eye"/><use xlink:href="#eye" transform="matrix(-1 0 0 1 512 0)"/>
+  <g fill="#fff"><circle cx="346" cy="208" r="10"/><circle cx="186" cy="208" r="10"/></g>
+  <path d="M234 256Q256 246 278 256Q282 276 256 286Q230 276 234 256Z" fill="#1a0f14"/>
+  <path d="M242 306H270V324Q270 330 264 330H248Q242 330 242 324Z" fill="#fff"/>
+  <path d="M256 284V304M218 298Q236 314 256 304Q276 314 294 298M256 306V328" fill="none" stroke="#4a2418" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Gland : l’alerte confirmée -->
+  <path d="M196 388H316C316 436 288 462 256 480C224 462 196 436 196 388Z" fill="#ffc64d" stroke="#4a2418" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M184 390C184 356 216 344 256 344S328 356 328 390Q328 398 320 398H192Q184 398 184 390Z" fill="#8a4a26" stroke="#4a2418" stroke-width="8"/>
+  <path d="M232 428L250 446L282 412" fill="none" stroke="#14683a" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <use xlink:href="#paw"/><use xlink:href="#paw" transform="matrix(-1 0 0 1 512 0)"/>
+</svg>

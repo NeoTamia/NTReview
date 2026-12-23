@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>NTReview — Tableau de bord</title>
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
 <style>
   :root {
     --bg: #0a0a0b;
@@ -69,18 +70,7 @@
     gap: 10px;
   }
 
-  .logo-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    background: var(--accent);
-    border-radius: var(--radius-sm);
-    font-size: 13px;
-    font-weight: 800;
-    color: white;
-  }
+  .logo img { display: block; }
 
   nav { display: flex; gap: 4px; }
 
@@ -639,7 +629,7 @@
 <div class="app">
   <header>
     <div class="logo">
-      <span class="logo-badge">N</span>
+      <img src="/logo.svg" alt="" width="32" height="32">
       NTReview
     </div>
     <nav>

@@ -44,6 +44,7 @@ import { QueueAdminChannel, type AdminActor } from "../github/queue-admin.ts";
 import { isJobStatus, readJobState, readQueueView } from "../github/queue-view.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
+const LOGO_PATH = fileURLToPath(new URL("../../assets/logo.svg", import.meta.url));
 // fileURLToPath may or may not keep a trailing slash; strip it for safe joins.
 const PUBLIC_DIR = fileURLToPath(new URL("./public", import.meta.url)).replace(/[/\\]$/, "");
 
@@ -696,6 +697,16 @@ export function createDashboardServer(config: DashboardConfig): Server {
   }
 
   async function serveStatic(res: ServerResponse, url: URL): Promise<void> {
+    if (url.pathname === "/logo.svg") {
+      const logo = await readFile(LOGO_PATH);
+      res.writeHead(200, {
+        "Content-Type": "image/svg+xml",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "public, max-age=3600",
+      });
+      res.end(logo);
+      return;
+    }
     if (url.pathname !== "/" && url.pathname !== "/index.html") {
       res.writeHead(404);
       res.end("not found");
