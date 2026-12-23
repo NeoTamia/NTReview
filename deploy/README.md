@@ -143,7 +143,28 @@ Voir [l’exemple](ntreview.example.yml) et la
 [documentation](../README.md#configuration-par-dépôt-ntreviewyml).
 `NTREVIEW_ALLOWED_MODELS` restreint les modèles que ces fichiers peuvent choisir.
 
-## 5. Raccorder Caddy et vérifier le routage
+## 5. Exposer le webhook avec Nook + Cloudflare
+
+Après avoir renseigné `.env` avec les identifiants de la GitHub App et conservé
+`NTREVIEW_PUBLISH=0`, lancer depuis le dossier du projet :
+
+```sh
+nook run --name ntreview-webhook --tunnel cloudflare --no-lan --no-tailscale -- bun src/cli.ts serve --port '{port}'
+```
+
+Le tunnel est **public**. Nook affiche l’URL à déclarer dans GitHub et la transmet
+dans `NOOK_TUNNEL_URL`. Dans ce mode, `GET /health` est désactivé : seul
+`POST /webhook` reste accessible, les autres routes répondent 404. Le dashboard
+Nook existant est un processus séparé et n’est pas exposé par ce tunnel.
+Vérifier dans les logs `publish=off, dry-run` avant la première livraison.
+
+Pour arrêter le webhook et retirer le tunnel :
+
+```sh
+nook stop ntreview-webhook.localhost
+```
+
+## 6. Raccorder Caddy et vérifier le routage
 
 Intégrer le bloc de [Caddyfile](Caddyfile) dans la configuration existante en
 remplaçant `review.example.com` par le domaine choisi. Conserver les autres sites.

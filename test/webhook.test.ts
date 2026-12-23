@@ -220,6 +220,38 @@ describe("webhook server", () => {
   });
 });
 
+test("Nook tunnel disables the health endpoint in environment config", async () => {
+  const env = {
+    NTREVIEW_GITHUB_APP_ID: "1",
+    NTREVIEW_WEBHOOK_SECRET: SECRET,
+    NTREVIEW_GITHUB_PRIVATE_KEY: "unused",
+  };
+  expect((await configFromEnv(env)).healthEndpoint).toBeUndefined();
+  expect((await configFromEnv({
+    ...env,
+    NOOK_TUNNEL_URL: "https://ntreview-webhook.alwyn974.re",
+  })).healthEndpoint).toBe(false);
+});
+
+test("public tunnel keeps the webhook route but refuses health and other paths", async () => {
+  config.healthEndpoint = false;
+  const server = createWebhookServer(config, { handleJob: async () => "done" });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    expect((await fetch(`http://127.0.0.1:${port}/health`)).status).toBe(404);
+    expect((await fetch(`http://127.0.0.1:${port}/`)).status).toBe(404);
+    const res = await fetch(`http://127.0.0.1:${port}/webhook`, {
+      method: "POST",
+      body: fixture("webhook-opened.json"),
+      headers: { "x-github-event": "pull_request" },
+    });
+    expect(res.status).toBe(401);
+  } finally {
+    server.close();
+  }
+});
+
 const deepPayload = {
   action: "created",
   repository: { full_name: "octo/demo" },

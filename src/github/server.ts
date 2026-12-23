@@ -43,6 +43,8 @@ export interface WebhookConfig {
   publish: boolean;
   port: number;
   host: string;
+  /** False when Nook exposes a public tunnel: only POST /webhook remains. */
+  healthEndpoint?: boolean;
   model?: string;
   verifyModel?: string;
   /** SQLite queue database path. Default: <cacheDir>/queue.db */
@@ -101,6 +103,7 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     publish: env.NTREVIEW_PUBLISH === "1",
     port: Number(env.NTREVIEW_PORT ?? 8787),
     host: env.NTREVIEW_HOST ?? "127.0.0.1",
+    healthEndpoint: env.NOOK_TUNNEL_URL ? false : undefined,
     model: env.NTREVIEW_MODEL,
     verifyModel: env.NTREVIEW_VERIFY_MODEL,
     queuePath: env.NTREVIEW_QUEUE_PATH ?? join(cacheDir, "queue.db"),
@@ -381,7 +384,7 @@ export function createWebhookServer(
 
   const server = createServer(async (req, res) => {
     try {
-      if (req.method === "GET" && req.url === "/health") {
+      if (config.healthEndpoint !== false && req.method === "GET" && req.url === "/health") {
         res.writeHead(200, { "Content-Type": "text/plain" });
         res.end("ok");
         return;
