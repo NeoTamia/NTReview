@@ -11,3 +11,4 @@ coverage/
 *.db*
 .ntreview/
 nook.local.toml
+.idea/
