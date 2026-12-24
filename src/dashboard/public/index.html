@@ -1557,6 +1557,9 @@ async function renderQueue(epoch) {
     }
     html += "</tbody></table></div>";
     html += '<p class="text-faint">' + esc(data.jobs.length) + " job(s) affiché(s), au plus " + esc(data.limit) + ". Actualisation automatique toutes les 10 s.</p>";
+    if (data.detailsHidden) {
+      html += '<p class="text-faint">Le détail des échecs est réservé à la machine locale et aux administrateurs.</p>';
+    }
   }
   if (data.commands && data.commands.length) {
     html += '<div class="detail-section"><h3>Demandes récentes</h3>';

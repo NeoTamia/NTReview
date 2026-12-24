@@ -19,7 +19,8 @@
 //   retry}) reads queue.db read-only and never writes it: requests go to the
 //   queue-admin.db channel applied by the webhook worker. Mutations need CSRF,
 //   an exact Origin and an admin actor (admin.ts); anonymous LAN access stays
-//   read-only.
+//   read-only. The free-text error detail of a job is returned only to an
+//   admin actor or a local request; other readers keep the category.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile, realpath } from "node:fs/promises";
 import { join, normalize, resolve, sep } from "node:path";
@@ -578,7 +579,11 @@ export function createDashboardServer(config: DashboardConfig): Server {
       } catch {
         commands = [];
       }
-      sendJson(res, 200, { ...view, commands, admin: adminState(req, route) });
+      // The detail is redacted free text: only an administrator or the machine itself reads it.
+      const state = adminState(req, route);
+      const detailsHidden = state.actor === null && !isLocalRequest(req, route.kind);
+      const jobs = detailsHidden ? view.jobs.map((job) => ({ ...job, errorDetail: null })) : view.jobs;
+      sendJson(res, 200, { ...view, jobs, detailsHidden, commands, admin: state });
       return;
     }
 
