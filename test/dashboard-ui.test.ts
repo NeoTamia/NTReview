@@ -164,6 +164,7 @@ describe("queue error detail", () => {
     const { queueErrorCell } = await loadRenderDetail();
     const html = queueErrorCell({
       id: 9,
+      status: "dead",
       error: "review_failed",
       errorDetail: {
         name: "ReviewFailedError",
@@ -182,8 +183,15 @@ describe("queue error detail", () => {
     expect(html).not.toContain("<b>");
     expect(html.match(/<\/details>/g)).toHaveLength(1);
     expect(html).not.toContain(" open>");
-    expect(queueErrorCell({ id: 9, error: "git", errorDetail: { name: "Error", message: "m" } }, new Set(["9"])))
+    expect(queueErrorCell({ id: 9, status: "pending", error: "git", errorDetail: { name: "Error", message: "m" } }, new Set(["9"])))
       .toContain('data-job-id="9" open>');
+    // Only a failed, retrying or uncertain row shows it: elsewhere it would be stale.
+    const detail = { name: "Error", message: "socket hang up" };
+    expect(queueErrorCell({ id: 3, status: "publishing", error: "publishing_uncertain:http_5xx:502", errorDetail: detail }))
+      .toContain("socket hang up");
+    for (const status of ["done", "cancelled", "quota_wait", "running"]) {
+      expect(queueErrorCell({ id: 4, status, error: "quota:day", errorDetail: detail })).not.toContain("<details");
+    }
     // Nothing to show: the category alone, no empty disclosure.
     expect(queueErrorCell({ id: 1, error: "unknown", errorDetail: null })).toBe("erreur inconnue");
     expect(queueErrorCell({ id: 2, error: null, result: "dry-run" })).toBe("résultat : dry-run");
