@@ -184,10 +184,20 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   expect(await state.pendingPublication("octo/demo", 1)).toEqual({ headSha: next, lines: ["a.ts:1", "b.ts:1"] });
 });
 
-test("a dead job keeps its category, a redacted detail and logs the same line", async () => {
+test("a session whose only finding has no added line completes with nothing found", async () => {
   // Job 109: the only finding of the session lies outside the added lines.
   const finding = { file: "a.ts", line: 5, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b" };
-  const { head, push } = await setup(false, finding);
+  const { head, push, reviews } = await setup(true, finding);
+  const done = await push("d1", head);
+  expect(done.job).toMatchObject({ status: "done" });
+  expect(done.report).toMatchObject({ status: "ok", findings: [] });
+  expect(done.report!.review.invalid).toEqual([{ error: "Not an added line of the diff: a.ts:5" }]);
+  expect(reviews).toHaveLength(0);
+});
+
+test("a dead job keeps its category, a redacted detail and logs the same line", async () => {
+  // A malformed finding: the session did not follow the protocol.
+  const { head, push } = await setup(false, { file: "a.ts", line: 1 });
   const dead = await push("d1", head);
   expect(dead.log).toBe(
     "job 1: dead (invalid_submission) - ReviewFailedError [code=invalid_submission]: No valid finding submitted",
