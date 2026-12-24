@@ -12,7 +12,8 @@ describe("mentions", () => {
     ["a team: @org/team-name", "a team: `@org/team-name`"],
     ["## @octocat", "## `@octocat`"],
     ["- @octocat\n> @octocat", "- `@octocat`\n> `@octocat`"],
-    ["*@octocat* and _@octocat_", "*`@octocat`* and _`@octocat_`"],
+    ["*@octocat* and _@octocat_", "*`@octocat`* and _`@octocat`_"],
+    ["__@octocat__ and @my_name_", "__`@octocat`__ and `@my_name`_"],
     ["full width \uff20octocat, small \ufe6boctocat", "full width `\uff20octocat`, small `\ufe6boctocat`"],
     ["\\@octocat", "\\\\`@octocat`"],
     ["x_@octocat", "x_`@octocat`"],
@@ -69,6 +70,8 @@ describe("references and links", () => {
     ["owner/repo#12 and owner/re.po-x#3", "`owner/repo#12` and `owner/re.po-x#3`"],
     ["GH-12, gh-7", "`GH-12`, `gh-7`"],
     ["#12ab34 and #1st", "`#12ab34` and `#1st`"],
+    // Emphasis stays around the reference.
+    ["_GH-12_, __#12__, _owner/repo#3_", "_`GH-12`_, __`#12`__, _`owner/repo#3`_"],
     ["https://github.com/o/r/issues/1", "`https://github.com/o/r/issues/1`"],
     ["(see https://github.com/o/r/pull/2).", "(see `https://github.com/o/r/pull/2`)."],
     ["github.com/o/r/discussions/3", "`github.com/o/r/discussions/3`"],

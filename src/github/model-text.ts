@@ -213,16 +213,20 @@ function prose(text: string, out: Piece[]): void {
     for (let found; (found = tokens.exec(word));) {
       const { 0: token, index } = found;
       let start = index;
+      // _GH-12_ is emphasis around a reference: the underscores stay prose.
+      let end = index + token.length;
+      while (word[end - 1] === "_") end--;
       if (token[0] === "#") {
         // owner/repo#12 is one reference.
         while (start > last && /[\w./-]/.test(word[start - 1]!)) start--;
+        while (word[start] === "_") start++;
       } else if (/^[@\uff20\ufe6b]/.test(token) && emailAt(word, index, last, at === 0 || /\s/.test(text[at - 1]!))) {
         // What follows the at sign of an email address is read again.
         tokens.lastIndex = index + 1;
         continue;
       }
-      emit(at + start, at + index + token.length);
-      last = index + token.length;
+      emit(at + start, at + end);
+      last = end;
     }
   }
   if (done < text.length) out.push(plain(text.slice(done).replace(ESCAPED, "\\$&")));
