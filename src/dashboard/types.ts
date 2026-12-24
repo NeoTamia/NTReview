@@ -120,6 +120,8 @@ export interface ReviewEntry {
     risks: number;
     rejected: number;
     errors: number;
+    /** Part of confirmed and risks already counted at an earlier head of the PR. */
+    carried?: { confirmed: number; risks: number };
   };
   error?: string;
   /** Relative path of the full report JSON inside the dashboard data dir. */
@@ -199,6 +201,10 @@ export function entryFromReport(
   const candidates = Array.isArray(report.review?.candidates) ? report.review.candidates : [];
   const findings = Array.isArray(report.findings) ? report.findings : [];
   const risks = Array.isArray(report.compatibilityRisks) ? report.compatibilityRisks : [];
+  const carried = {
+    confirmed: findings.filter((f) => f.carriedFrom).length,
+    risks: risks.filter((f) => f.carriedFrom).length,
+  };
   const verification = report.verification ?? {
     verdicts: [],
     attempted: 0,
@@ -278,6 +284,7 @@ export function entryFromReport(
       risks: risks.length,
       rejected: typeof verification.rejected === "number" ? verification.rejected : 0,
       errors: Array.isArray(verification.errors) ? verification.errors.length : 0,
+      ...(carried.confirmed || carried.risks ? { carried } : {}),
     },
     error: typeof report.error === "string" ? report.error : undefined,
     reportPath: options.reportPath ?? null,

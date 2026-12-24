@@ -453,8 +453,9 @@ export function createDashboardServer(config: DashboardConfig): Server {
         for (const p of r.passes) {
           byModel.set(p.model, (byModel.get(p.model) ?? 0) + 1);
         }
-        totalConfirmed += r.summary.confirmed;
-        totalRisks += r.summary.risks;
+        // A finding kept across pushes counts once, at the head that found it.
+        totalConfirmed += r.summary.confirmed - (r.summary.carried?.confirmed ?? 0);
+        totalRisks += r.summary.risks - (r.summary.carried?.risks ?? 0);
         totalRejected += r.summary.rejected;
         // Count verification errors plus reviews that failed before verification
         // (status="error" with no verification errors recorded).

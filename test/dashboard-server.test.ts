@@ -124,6 +124,22 @@ describe("dashboard server", () => {
     expect(text).toContain("NTReview");
   });
 
+  test("a finding kept across pushes is counted once", async () => {
+    await seedReview();
+    const report = makeReport();
+    report.head = "c".repeat(40);
+    report.findings[0]!.carriedFrom = "b".repeat(40);
+    report.findings.push({ ...makeReport().findings[0]!, line: 9 });
+    report.compatibilityRisks.push({ ...report.findings[0]!, line: 12 });
+    const entry = entryFromReport(report, {
+      source: "import", repo: "test-repo", prNumber: 1, reviewedAt: "2026-01-02T00:00:00Z",
+    });
+    await store.upsertReview(entry);
+    expect(entry.summary).toMatchObject({ confirmed: 2, risks: 1, carried: { confirmed: 1, risks: 1 } });
+    const stats = (await (await fetch(`${baseUrl}/api/stats`)).json()) as StatsResponse;
+    expect(stats).toMatchObject({ totalReviews: 2, totalConfirmed: 2, totalRisks: 0 });
+  });
+
   test("GET /logo.svg serves the logo", async () => {
     const res = await fetch(`${baseUrl}/logo.svg`);
     expect(res.status).toBe(200);

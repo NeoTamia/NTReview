@@ -685,7 +685,7 @@ const QUEUE_ERROR_LABELS = {
   network: "réseau", http_429: "limitation HTTP 429", http_5xx: "erreur serveur", http_4xx: "requête refusée",
   github_auth: "authentification GitHub", github_not_found: "introuvable sur GitHub", vibe_acp: "connexion Vibe",
   timeout: "délai dépassé", rate_limit: "limitation de débit", quota_exhausted: "quota épuisé",
-  terminal: "erreur définitive", unknown: "erreur inconnue", interrupted: "interrompu",
+  diff_too_large: "diff trop volumineux", terminal: "erreur définitive", unknown: "erreur inconnue", interrupted: "interrompu",
   "cancelled:admin": "annulé par un administrateur", "quota:day": "quota quotidien",
   "plan:reserve": "réserve du forfait", "plan:plan_exhausted": "forfait épuisé",
   "plan:deep_cutoff": "passes approfondies suspendues", "plan:budget_missing": "relevé du forfait absent",
@@ -1668,11 +1668,25 @@ function renderDetail(detail, quotas) {
     }
     const routing = report && report.review && report.review.routing;
     if (routing && routing.secondPassSkipped) {
-      html += '<p class="text-yellow">Passe DeepSeek non lancée : ' + esc(routing.secondPassSkipped.indexOf("plan:") === 0
+      html += '<p class="text-yellow">Passe DeepSeek ' + (routing.secondPass ? "interrompue" : "non lancée") + " : " + esc(routing.secondPassSkipped.indexOf("plan:") === 0
         ? "garde-fou du forfait (" + (PLAN_REASONS[routing.secondPassSkipped.slice(5)] || routing.secondPassSkipped) + ")"
         : routing.secondPassSkipped) + ". La vérification GLM a été conservée.</p>";
     }
     html += "</div>";
+  }
+
+  const scope = [];
+  if (report && report.diff && report.diff.batches) scope.push("Diff réparti en " + report.diff.batches + " lots");
+  if (report && report.diff && report.diff.omitted) scope.push("Fichiers non relus : " + report.diff.omitted.join(", "));
+  if (report && report.incremental) {
+    const inc = report.incremental;
+    scope.push(inc.mode === "incremental"
+      ? "Review incrémentale depuis " + shortSha(inc.previousHead) + " : " + inc.reusedFiles.length +
+        " fichier(s) inchangé(s) non renvoyé(s), " + inc.carriedFindings + " alerte(s) revérifiée(s)"
+      : "Review complète, rapport de " + shortSha(inc.previousHead) + " non réutilisable (" + inc.reason + ")");
+  }
+  if (scope.length > 0) {
+    html += '<div class="detail-section"><h3>Portée</h3><p>' + scope.map(esc).join("<br>") + "</p></div>";
   }
 
   const rc = report && report.repoConfig;

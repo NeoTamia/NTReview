@@ -108,4 +108,16 @@ describe("dashboard detail empty state", () => {
     expect(main.innerHTML).toContain('<span class="badge badge-gray">unverified</span>');
     expect(main.innerHTML).not.toContain("Régressions confirmées");
   });
+
+  test("shows what was left out or reused", async () => {
+    const report = makeReport();
+    report.diff.batches = 2;
+    report.diff.omitted = ["bun.lock"];
+    report.incremental = { previousHead: "c".repeat(40), mode: "incremental", reusedFiles: ["a", "b"], carriedFindings: 1 };
+    const { renderDetail, main } = await loadRenderDetail();
+    renderDetail(detailFor(report), null);
+    expect(main.innerHTML).toContain("Diff réparti en 2 lots");
+    expect(main.innerHTML).toContain("Fichiers non relus : bun.lock");
+    expect(main.innerHTML).toContain("2 fichier(s) inchangé(s) non renvoyé(s), 1 alerte(s) revérifiée(s)");
+  });
 });
