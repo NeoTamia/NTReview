@@ -232,8 +232,9 @@ export interface ReviewReport {
  * from the first session and most likely stop at the same point.
  * - diff_too_large: the diff does not fit in the session caps.
  * - session_timeout, review_deadline: a session or the whole job ran out of time.
- * - invalid_submission: every finding of a review session was invalid (outside
- *   the added lines, malformed) or its submissions contradicted each other.
+ * - invalid_submission: a review session submitted only invalid findings, at
+ *   least one of them malformed, or its submissions contradicted each other. A
+ *   well-formed finding outside the added lines is only recorded as invalid.
  * - missing_submission: a review session ended without any submission.
  * - invalid_verdict: a verification returned no verdict or an invalid one.
  * - model_stopped: the model stopped for another reason than the end of its
@@ -723,9 +724,11 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         report.review.inspections.push(...session.trace);
         if (!session.submissions.length) continue;
         let valid = false;
+        let malformed = false;
         for (const raw of session.submissions) {
           const parsedFinding = parseFinding(raw);
           if (!parsedFinding.ok) {
+            malformed = true;
             report.review.invalid.push({ error: parsedFinding.error });
             continue;
           }
@@ -742,7 +745,12 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           fresh.push(finding);
         }
         report.review.candidates = [...carried, ...fresh];
-        if (!valid) return fail(report, "No valid finding submitted", undefined, "invalid_submission");
+        // A malformed answer means the session did not follow the protocol. A
+        // well-formed finding with no added line to anchor it (a renamed file)
+        // is recorded as invalid and the session counts as finding nothing.
+        if (!valid && malformed) {
+          return fail(report, "No valid finding submitted", undefined, "invalid_submission");
+        }
       }
     }
     const kept = fresh.slice(0, freshSlots);

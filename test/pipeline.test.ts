@@ -615,10 +615,24 @@ describe("session metering", () => {
 });
 
 describe("stable codes of a failed review", () => {
-  test("a session whose only finding lies outside the added lines fails with invalid_submission", async () => {
+  test("a session whose only finding lies outside the added lines finds nothing", async () => {
     // Job 109: the model anchored its only finding on a renamed file without added lines.
     const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
     const review = new FakeProvider({ review: () => [{ ...VALID_FINDING, line: 1 }] });
+    const verify = new FakeProvider();
+    const report = await runReview({
+      repo: dir, base, head, skill: SKILL, providerFactory: factory(review, verify),
+    });
+    expect(report.status).toBe("ok");
+    expect(report.findings).toEqual([]);
+    expect(report.review.candidates).toEqual([]);
+    expect(report.review.invalid).toEqual([{ error: `Not an added line of the diff: ${VALID_FINDING.file}:1` }]);
+    expect(verify.requests).toHaveLength(0);
+  });
+
+  test("a session whose only finding is malformed fails with invalid_submission", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const review = new FakeProvider({ review: () => [{ line: 2 }] });
     const report = await runReview({
       repo: dir, base, head, skill: SKILL, providerFactory: factory(review, new FakeProvider()),
     });
