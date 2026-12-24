@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
 import { reviewPullRequest, type GitHubReviewDeps } from "../src/github/pr.ts";
-import { commit, FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD } from "./helpers.ts";
+import { commit, FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD, VALID_FINDING } from "./helpers.ts";
+import { loadSavedReport } from "../src/github/server.ts";
 import { ReviewStore } from "../src/github/store.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "../src/pipeline.ts";
 
@@ -474,7 +475,7 @@ describe("successive pushes", () => {
       };
       return reviewPullRequest(h.deps, { ...REF, headSha: sha, baseSha: base });
     };
-    return { ...h, dir, head, review };
+    return { ...h, dir, base, head, data, review };
   }
 
   test("a comment is never repeated on a line that did not change", async () => {
@@ -517,6 +518,33 @@ describe("successive pushes", () => {
     await reviewPullRequest(deps, command);
     expect(asked).toHaveLength(1);
     expect(reviewCalls[2]!.previousReport).toBeUndefined();
+    expect(comments).toHaveLength(0);
+  });
+
+  test("two dry-run pushes with the real pipeline and saved reports", async () => {
+    const { dir, base, head, data, deps, comments } = await pushes(false);
+    const provider = new FakeProvider({
+      // Only the session that is shown a.ts reports it.
+      review: (req) => (req.prompt.includes("+a1") ? [{ ...VALID_FINDING, file: "a.ts" }] : []),
+      verify: ({ finding }) => [
+        { file: finding!.file, line: finding!.line, verdict: "confirm", evidence: "direct", reason: "ok" },
+      ],
+    });
+    deps.runReview = runReview;
+    deps.reviewOptions = { providerFactory: () => provider, repoConfig: false };
+    deps.saveReport = (report) =>
+      writeFile(join(deps.cacheDir, `42-${report.head}.json`), JSON.stringify(report));
+    deps.loadReport = (sha) => loadSavedReport(deps.cacheDir, 42, sha);
+    const push = (sha: string) => {
+      data.head.sha = sha;
+      return reviewPullRequest(deps, { ...REF, headSha: sha, baseSha: base });
+    };
+    expect((await push(head)).report?.incremental).toBeUndefined();
+    const { status, report } = await push(await commit(dir, { "b.ts": "new\n" }));
+    expect(status).toBe("dry-run");
+    expect(report?.incremental).toMatchObject({ mode: "incremental", reusedFiles: ["a.ts"], carriedFindings: 1 });
+    expect(report?.findings.map((f) => [f.file, f.line, f.carriedFrom])).toEqual([["a.ts", 2, head]]);
+    expect(provider.requests.map((r) => r.mode)).toEqual(["review", "verify", "review", "verify"]);
     expect(comments).toHaveLength(0);
   });
 
