@@ -171,6 +171,26 @@ describe("code", () => {
     expect(inertMarkdown("```a`b\n@x")).toBe("\\`\\`\\`a\\`b\n`@x`");
   });
 
+  test("a span holding a pipe is kept when the text holds no table", () => {
+    for (const code of ["a || b", "__init__ | __del__", "string | null", "ls | grep @x", "a|b"]) {
+      expect(inertMarkdown(`use \`${code}\` here`)).toBe(`use \`${code}\` here`);
+    }
+    // A line of dashes alone, or with text, is no delimiter row.
+    expect(inertMarkdown("`a | b`\n\nsome - text")).toBe("`a | b`\n\nsome - text");
+  });
+
+  test.each([
+    "| a | b |\n|---|:-:|\n| `x | @y` | z |",
+    "a | b\n-|-\n`x|@y` | z",
+    "> a | b\n> --- | ---\n> `x|@y` | z",
+    "- a | b\n  - | -\n  `x|@y`",
+    "`x|@y`\n\n|-|",
+  ])("a span holding a pipe stays prose when the text may hold a table: %j", (text) => {
+    const out = inertMarkdown(text);
+    expect(out).not.toContain("`x|@y`");
+    expectInert(out);
+  });
+
   test("a span holding a pipe stays prose, since a table cell would split it", () => {
     const out = inertMarkdown("| `a|@b` |\n|---|");
     expect(out).toBe("| \\`a|`@b`\\` |\n|---|");
@@ -268,7 +288,7 @@ describe("adversarial text", () => {
     "https://x.y", "https://x`y", "www.x`y", "github.com/o/r/issues/1", "![i](u)", "[x](u)", "[x]: u",
     "_", "__", "*", "**", "\\", "$", "$$", "&", "&#64;", "<b>", "<!--", "-->", "<", ">", "|", "|-|-|",
     " ", " ", "  ", "    ", "\t", "\n", "\n", "\n\n", "> ", "- ", "1. ", "# ", "===", "a", "1", "(", ")", ".",
-    "\u200b", "\u202e", "\ud83d", "\r",
+    "\u200b", "\u202e", "\ud83d", "\r", "\n|-|-|\n", "\n-|-\n", "\n> |---|\n", " | ", "`a|b`", "||",
   ];
 
   test("random compositions render with nothing active outside code", () => {

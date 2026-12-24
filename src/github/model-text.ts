@@ -49,6 +49,13 @@ export const INVISIBLE =
 const UNSAFE = new RegExp(`[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]|${INVISIBLE}`, "gu");
 /** Escaped in prose: they could open code, HTML, an entity, a link, a fence or math. */
 const ESCAPED = /[\\`<&[~$]/g;
+/**
+ * A line that could be the delimiter row of a table (|---|:-:|), also in a
+ * quote or a list. Without one, GitHub makes no table and a pipe in a code
+ * span is only a pipe. Its header row is not looked for: a line too many
+ * only shows a few spans as prose.
+ */
+const DELIMITER_ROW = /^(?=.*-)[\s>*+\-:|.)0-9]*$/;
 /** A fence line, at any indentation: the output puts every block at the start of a line. */
 const OPENING = /^(\s*)(`{3,}|~{3,})(.*)$/;
 const CLOSING = /^\s*(`{3,}|~{3,})\s*$/;
@@ -78,6 +85,7 @@ export function inertMarkdown(text: string): string {
 export function inertPieces(text: string): Piece[] {
   const lines = text.toWellFormed().replace(/\r\n?/g, "\n").replace(UNSAFE, "\ufffd").split("\n");
   const out: Piece[] = [];
+  const table = lines.some((line) => DELIMITER_ROW.test(line));
   for (let i = 0; i < lines.length; i++) {
     const open = OPENING.exec(lines[i]!);
     // A backtick fence cannot have a backtick in its info string.
@@ -96,7 +104,7 @@ export function inertPieces(text: string): Piece[] {
       continue;
     }
     if (i > 0) out.push(plain("\n"));
-    proseLine(lines[i]!, out);
+    proseLine(lines[i]!, table, out);
   }
   for (const piece of out) if (piece.code !== undefined) piece.text += literalSpan(piece.code);
   return out;
@@ -147,10 +155,11 @@ function codeBlock(body: string[], info: string): [string, string] {
 
 /**
  * A line outside fenced blocks. A backtick run opens a code span closed by the
- * next run of the same length on the line; a span holding `|` stays prose,
- * since a table cell would split it. Runs left alone are escaped.
+ * next run of the same length on the line. When the text may hold a table, a
+ * span holding `|` stays prose, since a table cell would split it. Runs left
+ * alone are escaped.
  */
-function proseLine(line: string, out: Piece[]): void {
+function proseLine(line: string, table: boolean, out: Piece[]): void {
   const runs = [...line.matchAll(/`+/g)].map((m) => ({ start: m.index, end: m.index + m[0].length }));
   const byLength = new Map<number, number[]>();
   runs.forEach((run, k) => {
@@ -172,7 +181,7 @@ function proseLine(line: string, out: Piece[]): void {
     if (p === same.length) continue;
     const close = runs[same[p]!]!;
     const content = line.slice(run.end, close.start);
-    if (!content.includes("|")) {
+    if (!table || !content.includes("|")) {
       prose(line.slice(done, run.start), out);
       // GitHub removes one space on each side when there is one on both.
       const padded = content.length > 2 && content.startsWith(" ") && content.endsWith(" ") && /[^ ]/.test(content);
