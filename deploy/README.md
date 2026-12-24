@@ -64,7 +64,8 @@ install -m 600 /chemin/vers/la-cle.pem .ntreview/github-app.pem
 Renseigner `NTREVIEW_WEBHOOK_SECRET` et `NTREVIEW_GITHUB_APP_ID` dans `.env`.
 Vérifier `NTREVIEW_GITHUB_PRIVATE_KEY_PATH`. Les chemins sont relatifs au dossier du
 projet. Laisser **`NTREVIEW_PUBLISH=0`**. La publication nécessite à la fois
-`NTREVIEW_PUBLISH=1` et le droit d’écriture sur **Pull requests**.
+`NTREVIEW_PUBLISH=1`, la liste `NTREVIEW_PUBLISH_REPOS` des dépôts qui publient
+(ou `*`) et le droit d’écriture sur **Pull requests**.
 
 Tester avec `bun run serve`. Dans un autre terminal, vérifier
 `curl -fsS http://127.0.0.1:8787/health`, puis arrêter le processus avec Ctrl+C.

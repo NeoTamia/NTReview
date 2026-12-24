@@ -70,7 +70,7 @@ Serve environment:
   NTREVIEW_CACHE_DIR                 local mirror cache (default ./.ntreview/cache)
   NTREVIEW_STATE_PATH                dedup state file (default ./.ntreview/reviewed.json)
   NTREVIEW_PUBLISH=1                 enable inline comment publication (default: dry-run)
-  NTREVIEW_PUBLISH_REPOS=o/r,o/r2    with NTREVIEW_PUBLISH=1, publish only on these repositories
+  NTREVIEW_PUBLISH_REPOS=o/r,o/r2    required with NTREVIEW_PUBLISH=1: repositories that publish, or *
   NTREVIEW_PORT / NTREVIEW_HOST      listen address (default 127.0.0.1:8787)
   NTREVIEW_MODEL / NTREVIEW_VERIFY_MODEL
   NTREVIEW_ALLOWED_MODELS            models a .ntreview.yml may select (comma list)
@@ -260,7 +260,7 @@ async function serveCommand(args: string[], deps: CliDeps): Promise<number> {
     server.listen(config.port, config.host, () => {
       err(
         `ntreview webhook listening on http://${config.host}:${config.port}/webhook ` +
-          `(publish=${!config.publish ? "off, dry-run" : config.publishRepos ? `ON for ${[...config.publishRepos].join(", ")}, dry-run elsewhere` : "ON"})\n`,
+          `(publish=${!config.publish ? "off, dry-run" : config.publishRepos ? `ON for ${[...config.publishRepos].join(", ")}, dry-run elsewhere` : "ON for ALL repositories"})\n`,
       );
     });
     server.once("drained", resolve);

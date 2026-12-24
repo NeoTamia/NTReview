@@ -46,7 +46,7 @@ export interface WebhookConfig {
   publish: boolean;
   /**
    * Lowercased owner/repo names allowed to publish when publish is on.
-   * Undefined: every repository the App is installed on.
+   * Undefined ("*"): every repository the App is installed on.
    */
   publishRepos?: ReadonlySet<string>;
   port: number;
@@ -107,10 +107,20 @@ export function jobTimeoutFromEnv(env: NodeJS.ProcessEnv): number {
   return minutes * 60_000;
 }
 
-/** Comma-separated owner/repo list of NTREVIEW_PUBLISH_REPOS; unset or empty: no restriction. */
+/**
+ * NTREVIEW_PUBLISH_REPOS: a comma-separated owner/repo list, or "*" for every
+ * repository (undefined). With NTREVIEW_PUBLISH=1 the variable is required, so
+ * a missing or misspelt line never opens publication to the whole installation.
+ */
 export function publishReposFromEnv(env: NodeJS.ProcessEnv): ReadonlySet<string> | undefined {
   const raw = env.NTREVIEW_PUBLISH_REPOS?.trim();
-  if (!raw) return undefined;
+  if (!raw) {
+    if (env.NTREVIEW_PUBLISH === "1") {
+      throw new Error("NTREVIEW_PUBLISH=1 requires NTREVIEW_PUBLISH_REPOS (owner/repo list, or * for every repository)");
+    }
+    return new Set();
+  }
+  if (raw === "*") return undefined;
   const repos = new Set<string>();
   for (const entry of raw.split(",")) {
     const name = entry.trim();
@@ -257,20 +267,23 @@ async function defaultHandleJob(
   }
   context.assertActive();
 
-  const { octokit, gitToken } = await installationOctokit(
-    config.appId,
-    config.privateKeyPem,
-    event.installationId,
-  );
-  const store = new ReviewStore(config.statePath);
-  const startTime = Date.now() / 1000;
-  const reportDir = join(config.cacheDir, "reports", owner, repo);
-
   // Publication requires BOTH the job's captured publish mode AND the
   // current config. A dry-run job enqueued before NTREVIEW_PUBLISH=1 was set
   // must not suddenly publish on retry. A repository taken out of
   // NTREVIEW_PUBLISH_REPOS stops publishing, even for queued jobs.
   const effectivePublish = job.publish && publishesTo(config, event.repoFullName);
+  // The token only reaches this repository, read-only unless it publishes.
+  const scope = { repository: repo, publish: effectivePublish };
+  const { octokit, gitToken } = await installationOctokit(
+    config.appId,
+    config.privateKeyPem,
+    event.installationId,
+    scope,
+  );
+  const store = new ReviewStore(config.statePath);
+  const startTime = Date.now() / 1000;
+  const reportDir = join(config.cacheDir, "reports", owner, repo);
+
 
   const result = await reviewPullRequest(
     {
@@ -290,7 +303,7 @@ async function defaultHandleJob(
       },
       assertActive: context.assertActive,
       refreshOctokit: async () =>
-        (await installationOctokit(config.appId, config.privateKeyPem, event.installationId)).octokit,
+        (await installationOctokit(config.appId, config.privateKeyPem, event.installationId, scope)).octokit,
       saveReport: async (report) => {
         await mkdir(reportDir, { recursive: true, mode: 0o700 });
         const suffix = event.action === "deep" ? "-deep" : "";
