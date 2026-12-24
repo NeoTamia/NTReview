@@ -1,7 +1,10 @@
 // Deduplication store: remembers the head SHA already reviewed for each
-// pull request, in a small JSON file written atomically (mode 0600).
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+// pull request, in a small JSON file replaced atomically and durably (mode
+// 0600): it protects against repeated comments, so a write that returned must
+// survive a machine crash.
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { writeFileDurable } from "../durable.ts";
 
 interface Entry {
   headSha: string;
@@ -75,8 +78,6 @@ export class ReviewStore {
 
   private async write(data: Record<string, Entry | PendingPublication>): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
-    const tmp = `${this.path}.tmp`;
-    await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-    await rename(tmp, this.path);
+    await writeFileDurable(this.path, JSON.stringify(data, null, 2));
   }
 }

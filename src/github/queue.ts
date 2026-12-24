@@ -205,6 +205,10 @@ export class WebhookQueue {
     // The dashboard opens this file read-only from a sandbox without write
     // access to the cache. WAL would require it to create -shm/-wal files.
     this.db.exec("PRAGMA journal_mode = DELETE");
+    // The 'publishing' marker must be on disk before the GitHub call: FULL
+    // syncs every commit. It is SQLite's default, stated here so that a build
+    // with another default cannot weaken the protection against duplicates.
+    this.db.exec("PRAGMA synchronous = FULL");
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;

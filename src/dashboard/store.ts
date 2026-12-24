@@ -1,12 +1,13 @@
 // Persistent JSON store for the dashboard. Keeps a reviews index and an
 // annotations ledger in a dedicated data directory, separate from the review
-// cache and the GitHub dedup state. Writes are atomic (tmp file + rename) and
-// restricted to mode 0600. The store never reads outside its data directory.
+// cache and the GitHub dedup state. Writes are atomic and durable (tmp file,
+// fsync, rename, directory fsync) and restricted to mode 0600. The store never reads outside its data directory.
 //
 // All mutations go through a serial write queue so that concurrent HTTP
 // requests cannot interleave read-modify-write cycles and lose updates.
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { writeFileDurable } from "../durable.ts";
 import type { Annotation, DashboardData, ReviewEntry } from "./types.ts";
 
 const REVIEWS_FILE = "reviews.json";
@@ -23,9 +24,7 @@ async function readJson<T>(path: string, fallback: T): Promise<T> {
 
 async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.tmp.${process.pid}.${Date.now()}`;
-  await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  await rename(tmp, path);
+  await writeFileDurable(path, JSON.stringify(data, null, 2));
 }
 
 /** A simple promise-chain mutex: each mutation waits for the previous one. */
