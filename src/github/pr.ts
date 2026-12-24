@@ -59,8 +59,8 @@ export interface PullRequestResult {
   report?: ReviewReport;
   comments?: string[];
   /**
-   * The createReview call failed. `refused`: GitHub answered with a 4xx, so
-   * nothing was posted. Otherwise the outcome is unknown.
+   * The createReview call failed. `refused`: GitHub answered with one of the
+   * REFUSALS, so nothing was posted. Otherwise the outcome is unknown.
    */
   publication?: { refused: boolean; status?: number; headers: Record<string, string> };
   /** False when GitHub refused the inline comments and the findings went into the body. */
@@ -274,7 +274,7 @@ export async function reviewPullRequest(
       // GitHub refused the request, so nothing was posted. Any other failure
       // (network, 5xx, unknown) may have happened after the comments were.
       const status = httpStatus(error);
-      const refused = status !== undefined && status >= 400 && status < 500;
+      const refused = status !== undefined && REFUSALS.has(status);
       if (refused) await deps.store.setPendingPublication(fullName, ref.number, uncertain);
       return {
         status: "error",
@@ -307,6 +307,15 @@ export async function reviewPullRequest(
   }
   return { status: "published", report, comments };
 }
+
+/**
+ * Answers proving that GitHub did not create the review: malformed request,
+ * missing permission or rate limit (401, 403, 429), unknown pull request,
+ * invalid review (422). A 408 can come from a proxy after GitHub received the
+ * request, a 409 reports a conflict with a concurrent change: neither proves
+ * that nothing was posted, so they count as unknown outcomes, like other 4xx.
+ */
+const REFUSALS = new Set([400, 401, 403, 404, 422, 429]);
 
 function httpStatus(error: unknown): number | undefined {
   const status = (error as { status?: unknown } | null)?.status;

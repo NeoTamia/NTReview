@@ -154,8 +154,8 @@ export function categorizeError(error: unknown): { category: ErrorCategory; stat
 }
 
 /**
- * GitHub answered the createReview call with a 4xx: the review was refused as
- * a whole, so nothing was posted. Carries the HTTP status and the rate limit
+ * GitHub refused the createReview call (400, 401, 403, 404, 422 or 429): the
+ * review was refused as a whole, so nothing was posted. Carries the HTTP status and the rate limit
  * headers for categorizeError and the backoff.
  */
 export class PublicationRefusedError extends Error {
@@ -414,7 +414,7 @@ export class WebhookQueue {
    * category (and optional HTTP status) is persisted, never the raw message.
    * Jobs in 'publishing' status are NEVER retried: the GitHub createReview
    * outcome is uncertain and a blind repost could duplicate comments. The
-   * exception is a PublicationRefusedError (4xx, nothing posted): the job then
+   * exception is a PublicationRefusedError (nothing posted): the job then
    * follows the usual policy, with the 'publication_refused:' prefix.
    */
   fail(

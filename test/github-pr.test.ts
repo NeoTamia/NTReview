@@ -6,7 +6,8 @@ import type { Octokit } from "@octokit/rest";
 import { reviewPullRequest, type GitHubReviewDeps } from "../src/github/pr.ts";
 import { MAX_BODY_LENGTH, reviewBody } from "../src/github/review-text.ts";
 import { commit, FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD, VALID_FINDING } from "./helpers.ts";
-import { loadSavedReport } from "../src/github/server.ts";
+import { PublicationRefusedError, WebhookQueue } from "../src/github/queue.ts";
+import { loadSavedReport, reviewFailure } from "../src/github/server.ts";
 import { ReviewStore } from "../src/github/store.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "../src/pipeline.ts";
 
@@ -314,6 +315,12 @@ describe("reviewPullRequest", () => {
       for (const [error, refused] of [
         [refusal(403, { "retry-after": "60" }), true],
         [refusal(404), true],
+        [refusal(400), true],
+        [refusal(429, { "retry-after": "60" }), true],
+        // A proxy timeout or a conflict does not prove that nothing was posted.
+        [refusal(408), false],
+        [refusal(409), false],
+        [refusal(410), false],
         [refusal(502), false],
         [new Error("socket hang up"), false],
       ] as const) {
@@ -323,11 +330,53 @@ describe("reviewPullRequest", () => {
         expect(calls).toHaveLength(1);
         expect(result.status).toBe("error");
         expect(result.publication?.refused).toBe(refused);
-        expect(result.publication?.headers).toEqual("status" in error && error.status === 403 ? { "retry-after": "60" } : {});
+        const limited = "status" in error && (error.status === 403 || error.status === 429);
+        expect(result.publication?.headers).toEqual(limited ? { "retry-after": "60" } : {});
         expect(await store.pendingPublication("octo/demo", 42)).toEqual(
           refused ? undefined : { headSha: HEAD, lines: ["src/limits.ts:2"] },
         );
       }
+    });
+
+    test("an unknown outcome of the resend after a 422 keeps the job in publishing", async () => {
+      for (const second of [refusal(502), new Error("socket hang up")]) {
+        const { deps, store } = await harness({ publish: true });
+        const calls = failing(deps, [refusal(422), second]);
+        const result = await reviewPullRequest(deps, REF);
+        expect(calls).toHaveLength(2);
+        expect(result).toMatchObject({ status: "error", publication: { refused: false } });
+        expect(await store.pendingPublication("octo/demo", 42)).toEqual({ headSha: HEAD, lines: ["src/limits.ts:2"] });
+        const queue = new WebhookQueue(":memory:");
+        queue.enqueue("d", { action: "opened", number: 42, repoFullName: "octo/demo", installationId: 1,
+          headSha: HEAD, baseSha: BASE, draft: false }, true);
+        const job = queue.claimNext()!;
+        queue.markPublishing(job.id, "key");
+        expect(queue.fail(job.id, reviewFailure(result))).toMatchObject({ retry: false, dead: false });
+        expect(queue.status(job.id)).toBe("publishing");
+        queue.close();
+      }
+    });
+
+    test("a rate-limited refusal reaches the queue as retryable, with GitHub's delay", async () => {
+      const { deps } = await harness({ publish: true });
+      failing(deps, [refusal(429, { "retry-after": "30" })]);
+      const result = await reviewPullRequest(deps, REF);
+      const error = reviewFailure(result);
+      expect(error).toBeInstanceOf(PublicationRefusedError);
+      const queue = new WebhookQueue(":memory:");
+      queue.enqueue("d", { action: "opened", number: 42, repoFullName: "octo/demo", installationId: 1,
+        headSha: HEAD, baseSha: BASE, draft: false }, true);
+      const job = queue.claimNext()!;
+      queue.markPublishing(job.id, "key");
+      const before = Date.now();
+      expect(queue.fail(job.id, error)).toEqual({ retry: true, dead: false, category: "http_429", refused: true });
+      expect(queue.status(job.id)).toBe("pending");
+      expect(queue.claimNext()).toBeNull(); // not before the delay
+      const row = (queue as unknown as { db: { query: (q: string) => { get: () => unknown } } }).db
+        .query("SELECT next_attempt_at, last_error, publication_key FROM jobs").get() as Record<string, unknown>;
+      expect(row.next_attempt_at as number).toBeGreaterThanOrEqual(before + 30_000);
+      expect(row).toMatchObject({ last_error: "publication_refused:http_429:429", publication_key: null });
+      queue.close();
     });
 
     test("a refused notice without inline comment is not sent again", async () => {
