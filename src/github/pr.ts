@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Octokit } from "@octokit/rest";
 import { survivingLines } from "../git.ts";
-import { runReview, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
+import { runReview, type ReviewErrorCode, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
 import { formatComment, reviewBody } from "./review-text.ts";
 import type { ReviewStore } from "./store.ts";
 
@@ -58,6 +58,8 @@ export interface GitHubReviewDeps {
 export interface PullRequestResult {
   status: "skipped" | "stale" | "error" | "dry-run" | "ok" | "published";
   reason?: string;
+  /** Stable cause of an error found before the review, such as a missing Git object. */
+  errorCode?: ReviewErrorCode;
   report?: ReviewReport;
   comments?: string[];
   /**
@@ -180,7 +182,7 @@ export async function reviewPullRequest(
     ["base", baseSha],
   ] as const) {
     if (!(await hasObject(mirror, sha))) {
-      return { status: "error", reason: `${label} object ${sha} unavailable in the local mirror` };
+      return { status: "error", reason: `${label} object ${sha} unavailable in the local mirror`, errorCode: "git" };
     }
   }
 

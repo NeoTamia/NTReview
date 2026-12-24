@@ -50,6 +50,18 @@ export class DiffTooLargeError extends Error {
   }
 }
 
+/**
+ * True for a failed Git command: an execFile error ("Command failed: git ...",
+ * with the exit code) or a streamed command that exited with an error code.
+ */
+export function isGitFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const cmd = (error as { cmd?: unknown }).cmd;
+  return (typeof cmd === "string" && /^git(\s|$)/.test(cmd)) ||
+    /^Command failed: git\b/.test(error.message) ||
+    /^git [a-z-]+ exited with code \d+/.test(error.message);
+}
+
 export interface DiffResult {
   text: string;
   truncated: boolean;

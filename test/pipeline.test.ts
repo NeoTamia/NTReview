@@ -4,6 +4,8 @@ import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runReview } from "../src/pipeline.ts";
+import { categorizeError } from "../src/github/queue.ts";
+import { reviewFailure } from "../src/github/server.ts";
 import type { ProviderSessionRequest } from "../src/provider.ts";
 import { FakeProvider, LIMITS_BASE, LIMITS_HEAD, makeRepo, VALID_FINDING } from "./helpers.ts";
 
@@ -152,6 +154,7 @@ describe("runReview pipeline", () => {
       });
       expect(report.status).toBe("error");
       expect(report.error).toContain("invalid verdict");
+      expect(report.errorCode).toBe("invalid_verdict");
       expect(report.findings).toEqual([]);
     }
   });
@@ -610,3 +613,54 @@ describe("session metering", () => {
     monitor.close();
   });
 });
+
+describe("stable codes of a failed review", () => {
+  test("a session whose only finding lies outside the added lines fails with invalid_submission", async () => {
+    // Job 109: the model anchored its only finding on a renamed file without added lines.
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const review = new FakeProvider({ review: () => [{ ...VALID_FINDING, line: 1 }] });
+    const report = await runReview({
+      repo: dir, base, head, skill: SKILL, providerFactory: factory(review, new FakeProvider()),
+    });
+    expect(report).toMatchObject({ status: "error", error: "No valid finding submitted", errorCode: "invalid_submission" });
+    expect(report.errorCause).toBeUndefined();
+    const failure = reviewFailure({ status: "error", reason: report.error, report });
+    expect(categorizeError(failure)).toEqual({ category: "invalid_submission" });
+  });
+
+  test("session outcome codes and the error class reach the report, never the cause message", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const cases: [Error, string | undefined, string][] = [
+      [Object.assign(new Error("Missing review submission"), { code: "missing_submission" }), "missing_submission", "Error"],
+      [Object.assign(new Error("Session stopped: refusal"), { code: "model_stopped" }), "model_stopped", "Error"],
+      [Object.assign(new Error("Internal error"), { name: "RequestError", code: -32603 }), undefined, "RequestError"],
+      [new SyntaxError("Unexpected token"), undefined, "SyntaxError"],
+    ];
+    for (const [error, code, name] of cases) {
+      const report = await runReview({
+        repo: dir, base, head, skill: SKILL, providerFactory: factory(new FakeProvider({ review: () => error }), new FakeProvider()),
+      });
+      expect(report.status).toBe("error");
+      expect(report.errorCode).toBe(code as never);
+      expect(report.errorCause?.name).toBe(name);
+      expect(JSON.stringify(report.errorCause)).not.toContain(error.message);
+    }
+    const protocol = await runReview({
+      repo: dir, base, head, skill: SKILL,
+      providerFactory: factory(new FakeProvider({ review: () => Object.assign(new Error("Internal error"), { name: "RequestError", code: -32603 }) }), new FakeProvider()),
+    });
+    expect(protocol.errorCause).toEqual({ name: "RequestError", code: -32603 });
+    expect(categorizeError(reviewFailure({ status: "error", reason: protocol.error, report: protocol })))
+      .toEqual({ category: "acp_protocol" });
+  });
+
+  test("unknown revisions and an invalid repository configuration have their own codes", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const missing = await runReview({ repo: dir, base: "f".repeat(40), head, skill: SKILL, providerFactory: () => new FakeProvider() });
+    expect(missing).toMatchObject({ status: "error", errorCode: "git" });
+    const bad = await makeRepo({ ...LIMITS_BASE, ".ntreview.yml": "version: 1\nunknown_key: 1\n" }, LIMITS_HEAD);
+    const invalid = await runReview({ repo: bad.dir, base: bad.base, head: bad.head, skill: SKILL, providerFactory: () => new FakeProvider() });
+    expect(invalid).toMatchObject({ status: "error", errorCode: "repo_config", errorCause: { name: "RepoConfigError" } });
+  });
+});
+
