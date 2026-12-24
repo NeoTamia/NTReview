@@ -686,6 +686,10 @@ const QUEUE_ERROR_LABELS = {
   github_auth: "authentification GitHub", github_not_found: "introuvable sur GitHub", vibe_acp: "connexion Vibe",
   timeout: "délai dépassé", rate_limit: "limitation de débit", quota_exhausted: "quota épuisé",
   diff_too_large: "diff trop volumineux", session_timeout: "session trop longue", review_deadline: "durée maximale du job atteinte", terminal: "erreur définitive", unknown: "erreur inconnue", interrupted: "interrompu",
+  invalid_submission: "propositions du modèle invalides", missing_submission: "aucune proposition du modèle",
+  invalid_verdict: "verdict de vérification invalide", model_stopped: "session arrêtée par le modèle",
+  repo_config: "configuration du dépôt invalide", git: "erreur Git", acp_protocol: "erreur du protocole Vibe",
+  parse_error: "réponse JSON illisible", filesystem: "erreur de fichier", review_failed: "review en échec (voir le rapport)",
   "cancelled:admin": "annulé par un administrateur", "quota:day": "quota quotidien",
   "plan:reserve": "réserve du forfait", "plan:plan_exhausted": "forfait épuisé",
   "plan:deep_cutoff": "passes approfondies suspendues", "plan:budget_missing": "relevé du forfait absent",
@@ -1431,6 +1435,32 @@ function queueErrorLabel(code) {
   return label;
 }
 
+/** Detail of the last failed attempt, as plain text. Untrusted: always escaped by the caller. */
+function queueErrorDetailText(detail) {
+  if (!detail || typeof detail !== "object") return "";
+  const extras = [];
+  if (detail.code != null) extras.push("code " + detail.code);
+  if (detail.status != null) extras.push("HTTP " + detail.status);
+  let text = String(detail.name || "Error") + (extras.length ? " (" + extras.join(", ") + ")" : "") + " : " + String(detail.message || "");
+  if (detail.cause) text += " · cause : " + String(detail.cause);
+  return text;
+}
+
+/**
+ * Error cell of the queue table: category label, then the escaped detail on
+ * demand. `openIds` keeps a detail open across the automatic refresh.
+ */
+function queueErrorCell(job, openIds) {
+  let html = esc(queueErrorLabel(job.error) || (job.result ? "résultat : " + job.result : ""));
+  const text = queueErrorDetailText(job.errorDetail);
+  if (text) {
+    const open = openIds && openIds.has(String(job.id)) ? " open" : "";
+    html += '<details class="queue-detail" data-job-id="' + esc(job.id) + '"' + open + '><summary class="cell-faint">Détail du dernier échec</summary>' +
+      '<div class="mono" style="font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-width:42em">' + esc(text) + "</div></details>";
+  }
+  return html;
+}
+
 function renderAdminBox(admin) {
   let html = '<div class="detail-section"><h3>Administration</h3>';
   if (admin.mode === "off") {
@@ -1468,6 +1498,8 @@ async function renderQueue(epoch) {
   if (epoch !== renderEpoch) return;
   const admin = data.admin || { mode: "off" };
   const canAct = admin.actor === "local" || admin.actor === "token";
+  const openDetails = new Set(Array.from(main.querySelectorAll ? main.querySelectorAll("details.queue-detail[open]") : [])
+    .map(function(d) { return d.getAttribute("data-job-id"); }));
   let html = '<div id="queue-view">';
   html += '<div class="detail-header"><div class="detail-title">File d’attente du webhook</div>';
   html += '<button class="btn" data-queue-refresh="1">Actualiser</button></div>';
@@ -1517,7 +1549,7 @@ async function renderQueue(epoch) {
       html += '<td class="cell-num">' + esc(job.attempts) + "/" + esc(job.maxAttempts) + (job.adminRetries ? '<div class="cell-faint" style="font-size:12px">' + esc(job.adminRetries) + " relance(s)</div>" : "") + "</td>";
       html += '<td class="cell-dim nowrap hide-mobile">' + esc(fmtEpoch(job.createdAt)) + "</td>";
       html += '<td class="cell-dim hide-mobile">' + esc(when) + "</td>";
-      html += '<td class="cell-dim">' + esc(queueErrorLabel(job.error) || (job.result ? "résultat : " + job.result : "")) + "</td>";
+      html += '<td class="cell-dim">' + queueErrorCell(job, openDetails) + "</td>";
       html += "<td>" + actions + "</td></tr>";
     }
     html += "</tbody></table></div>";
