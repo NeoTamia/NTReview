@@ -119,5 +119,15 @@ describe("dashboard detail empty state", () => {
     expect(main.innerHTML).toContain("Diff réparti en 2 lots");
     expect(main.innerHTML).toContain("Fichiers non relus : bun.lock");
     expect(main.innerHTML).toContain("2 fichier(s) inchangé(s) non renvoyé(s), 1 alerte(s) revérifiée(s)");
+
+    report.diff.deferred = ["src/late.ts"];
+    report.review.dropped = ["src/a.ts:3"];
+    report.review.routing = { ...report.review.routing, deep: true, secondPassSkipped: "candidate_cap" };
+    report.incremental.unanchoredFiles = ["logo.png"];
+    renderDetail(detailFor(report), null);
+    for (const text of [
+      "Fichiers reportés, faute de place en vérification : src/late.ts", "Alertes en attente de vérification : src/a.ts:3",
+      "Non relus, sans ligne ajoutée : logo.png", "Passe DeepSeek non lancée : plus de place en vérification",
+    ]) expect(main.innerHTML).toContain(text);
   });
 });
