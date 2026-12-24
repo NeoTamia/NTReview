@@ -40,8 +40,14 @@ function harmless(run: string): boolean {
 /** Long run of token characters that looks like a key rather than a word or a path. */
 function opaque(run: string): boolean {
   if (harmless(run) || !/[0-9]/.test(run) || !/[A-Za-z]/.test(run)) return false;
-  // A readable name: lower-case words joined by - or _ (feature-flag-rollout-v2-migration).
-  if (/^[a-z0-9]+(?:[-_][a-z0-9]+){2,}$/.test(run) && run.split(/[-_]/).every((w) => w.length <= 16)) return false;
+  // A readable name: lower-case words joined by - or _ (feature-flag-rollout-v2-migration),
+  // most of them letters only, unlike grouped hex (0a1b2c3d-4e5f6a7b-...).
+  if (/^[a-z0-9]+(?:[-_][a-z0-9]+){2,}$/.test(run)) {
+    const words = run.split(/[-_]/);
+    if (words.every((w) => w.length <= 16) && words.filter((w) => /^[a-z]+$/.test(w)).length * 2 > words.length) {
+      return false;
+    }
+  }
   if (!run.includes("/")) return true;
   // Paths have short segments and rarely mix cases with digits; base64 does both.
   const segments = run.split("/").filter(Boolean);
@@ -57,16 +63,24 @@ function escapeRegExp(text: string): string {
 const GITHUB_TOKEN_BODY: Record<string, number> = { github_pat_: 82 };
 
 /**
- * A bare, unquoted "token:" is a parser message ("Unexpected token: foo") unless
- * the value looks like a key; a quoted "token" is a field and always redacted.
+ * Kept as they are: a counter (max_tokens: 4096, totalTokens=123), and a parser
+ * message ("Unexpected token: foo"): after "unexpected" or the like, a bare
+ * key, an unquoted ": " and a value that does not look like a key. Everything
+ * else is redacted, "token: hunter2" included.
  */
-function keyValue(match: string, key: string, sep: string, value: string): string {
-  if (/^token$/i.test(key) && !/["']/.test(sep) && !(value.length >= 8 && /\d/.test(value))) return match;
+function keyValue(match: string, key: string, sep: string, value: string, offset: number, text: string): string {
+  if (/token/i.test(key) && /^\d+$/.test(value)) return match;
+  const parser = /\b(unexpected|invalid|unknown|expected|unterminated)\s+$/i.test(text.slice(Math.max(0, offset - 20), offset));
+  if (parser && /^token$/i.test(key) && /^:\s+$/.test(sep) && !(value.length >= 8 && /\d/.test(value))) return match;
   return `${key}${sep}${REDACTED}`;
 }
 
-/** Characters that print nothing: removed before matching, so they cannot split a token. */
-const INVISIBLE = /[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+/**
+ * Characters that print nothing (every default ignorable code point, such as
+ * U+200B, U+034F, U+FE0F, U+3164 and tag characters) and line separators:
+ * removed before matching, so they cannot split a token.
+ */
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\u2028\u2029\ufff9-\ufffb]/gu;
 /** Start of an absolute path: start of text, a space, a quote, a bracket, = or :. */
 const PATH_START = "(^|[\\s'\"`(=:])";
 
@@ -76,17 +90,22 @@ const PATH_START = "(^|[\\s'\"`(=:])";
  * again on its own output changes nothing.
  */
 export function redactSecrets(input: string): string {
-  let text = input.replace(INVISIBLE, "");
+  // Bounded first: an invisible flood still leaves the text behind it in reach.
+  let text = input.slice(0, 4 * MAX_INPUT).replace(INVISIBLE, "");
   if (text.length > MAX_INPUT) {
-    // A token cut in two is no longer recognizable: drop the whole last word.
-    text = text.slice(0, MAX_INPUT).replace(/\S+$/, "");
+    // A token cut in two is no longer recognizable: drop the whole word the cut
+    // falls in. A scan, since /\S+$/ is quadratic on a long word.
+    let end = MAX_INPUT;
+    if (!/\s/.test(text[MAX_INPUT]!)) while (end > 0 && !/\s/.test(text[end - 1]!)) end--;
+    text = text.slice(0, end);
     if (!text.trim()) text = "[truncated]";
   }
   text = text
     // Private keys and certificates, even without their END line.
     .replace(/-----BEGIN [A-Z0-9 ]{1,40}-----[\s\S]*?(?:-----END [A-Z0-9 ]{1,40}-----|$)/g, "[redacted key]")
     // Credentials in URLs: https://x-access-token:TOKEN@github.com/..., a password may hold a /.
-    .replace(/\b([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@:]{1,256}:[^\s@]{0,256}@/gi, `$1${REDACTED}@`)
+    // A port with a path (host:8080/a/b@c) is not a password.
+    .replace(/\b([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@:]{1,256}:(?!\d{1,5}(?:[/?#]|$))[^\s@?#]{0,256}@/gi, `$1${REDACTED}@`)
     .replace(/\b([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@]+@/gi, `$1${REDACTED}@`)
     // Authorization headers, whatever the scheme.
     .replace(
@@ -106,16 +125,17 @@ export function redactSecrets(input: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?/g, REDACTED)
     // key=value and "key": "value" forms (MISTRAL_API_KEY=..., password: ...).
     .replace(
-      // The key ends with the word: max_tokens or totalTokens are counters, not secrets.
-      /\b([A-Za-z0-9_-]{0,40}(?:(?:api|secret|access|private)[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|credentials?))(["']?\s*[:=]\s*["']?)(?!\[redacted)([^\s"',;&]+)/gi,
+      // Any key holding the word (GITHUB_TOKEN_FILE, api_key_v2, secrets): keyValue keeps counters.
+      /\b([A-Za-z0-9_-]{0,40}(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|credentials?|private[_-]?key)[A-Za-z0-9_-]{0,40})(["']?\s*[:=]\s*["']?)(?!\[redacted)([^\s"',;&]+)/gi,
       keyValue,
     )
     // Long opaque strings: hex or base64 keys of an unknown format.
     .replace(/[A-Za-z0-9+/_=-]{32,}/g, (run) => (opaque(run) ? REDACTED : run));
   // Home directories, so that a message never names the account or its layout.
   const home = homedir();
-  // Only at the start of a path: app/home/page.tsx or src/api/Users/x.cs stay as they are.
-  if (home && home.length > 1) text = text.replace(new RegExp(PATH_START + escapeRegExp(home) + "(?=/|\\b|$)", "g"), "$1~");
+  // The exact home directory anywhere (file:///home/bob/x); other home-like
+  // directories only at the start of a path: app/home/page.tsx stays as it is.
+  if (home && home.length > 1) text = text.replace(new RegExp(escapeRegExp(home) + "(?=/|\\b|$)", "g"), "~");
   text = text
     .replace(new RegExp(PATH_START + "(?:/home|/Users)/[^\\s/'\"`:)]+", "g"), "$1~")
     .replace(new RegExp(PATH_START + "/root(?=/|\\s|$)", "g"), "$1~");
