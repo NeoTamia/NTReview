@@ -149,11 +149,18 @@ describe("WebhookQueue", () => {
     expect(view.jobs[0]).toMatchObject({
       status: "dead", error: "publication_refused:http_4xx:422", publicationUncertain: false, canRetry: true,
     });
-    // Nothing was posted: the revision is free for this job or another one.
-    expect(queue.retry(job.id)).toEqual({ ok: true, previous: "dead" });
+    // Nothing was posted: another delivery may publish the same revision...
     queue.enqueue("d2", event, true);
     const other = queue.claimNext()!;
+    expect(other).toMatchObject({ deliveryId: "d2" });
+    expect(other.id).not.toBe(job.id);
     queue.markPublishing(other.id, "octo/demo#1@head:base");
+    expect(queue.complete(other.id, "published")).toBe(true);
+    // ...and so may the refused job itself, retried by an administrator.
+    expect(queue.retry(job.id)).toEqual({ ok: true, previous: "dead" });
+    const again = queue.claimNext()!;
+    expect(again).toMatchObject({ id: job.id, deliveryId: "d1", attempts: 1 });
+    queue.markPublishing(again.id, "octo/demo#1@head:base");
   });
 
   test("a refused publication for permissions or a missing PR is not retried by itself", () => {
