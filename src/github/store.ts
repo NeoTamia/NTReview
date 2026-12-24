@@ -12,12 +12,18 @@ interface Entry {
   publishedLines?: string[];
 }
 
+/** Lines sent to GitHub whose publication was not confirmed yet. */
+export interface PendingPublication {
+  headSha: string;
+  lines: string[];
+}
+
 export class ReviewStore {
   constructor(private readonly path: string) {}
 
-  private async read(): Promise<Record<string, Entry>> {
+  private async read(): Promise<Record<string, Entry | PendingPublication>> {
     try {
-      return JSON.parse(await readFile(this.path, "utf8")) as Record<string, Entry>;
+      return JSON.parse(await readFile(this.path, "utf8")) as Record<string, Entry | PendingPublication>;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
       throw error;
@@ -25,8 +31,25 @@ export class ReviewStore {
   }
 
   async get(repoFullName: string, pr: number): Promise<Entry | undefined> {
-    return (await this.read())[`${repoFullName}#${pr}`];
+    return (await this.read())[`${repoFullName}#${pr}`] as Entry | undefined;
   }
+
+  /**
+   * Publication started but never recorded as finished. It lives beside the
+   * review entry, so that an unfinished job does not count as a review.
+   */
+  async pendingPublication(repoFullName: string, pr: number): Promise<PendingPublication | undefined> {
+    return (await this.read())[`${repoFullName}#${pr}:publishing`] as PendingPublication | undefined;
+  }
+
+  async setPendingPublication(repoFullName: string, pr: number, value: PendingPublication | undefined): Promise<void> {
+    const data = await this.read();
+    if (value) data[`${repoFullName}#${pr}:publishing`] = value;
+    else delete data[`${repoFullName}#${pr}:publishing`];
+    await this.write(data);
+  }
+
+  /** Record a finished review. Its published lines replace any pending ones. */
 
   async set(
     repoFullName: string,
@@ -46,6 +69,11 @@ export class ReviewStore {
       publishedLines,
       reviewedAt: new Date().toISOString(),
     };
+    delete data[`${repoFullName}#${pr}:publishing`];
+    await this.write(data);
+  }
+
+  private async write(data: Record<string, Entry | PendingPublication>): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.tmp`;
     await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });

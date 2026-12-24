@@ -498,6 +498,51 @@ describe("successive pushes", () => {
     expect(comments).toHaveLength(0);
   });
 
+  test("a crash right after the comments were posted never repeats them on a later push", async () => {
+    const { dir, head, review, deps, comments, store } = await pushes(true);
+    const marked: string[] = [];
+    deps.beforePublish = () => {
+      // The queue state is written first: a refused publication leaves no trace.
+      marked.push("queue");
+    };
+    const set = store.set.bind(store);
+    store.set = async () => {
+      throw new Error("process killed");
+    };
+    await expect(review(head, [at("a.ts", 2), at("b.ts", 3)])).rejects.toThrow("process killed");
+    expect(comments).toHaveLength(1);
+    expect(marked).toEqual(["queue"]);
+    expect(await store.get("octo/demo", 42)).toBeUndefined(); // not reviewed as far as we know
+    store.set = set;
+
+    const second = await commit(dir, { "b.ts": "b0\n" + file("b") });
+    const result = await review(second, [at("a.ts", 2), at("b.ts", 4), at("b.ts", 1)]);
+    expect(result.comments).toEqual(["b.ts:1"]);
+    expect((await store.get("octo/demo", 42))?.publishedLines).toEqual(["a.ts:2", "b.ts:4", "b.ts:1"]);
+    expect(await store.pendingPublication("octo/demo", 42)).toBeUndefined();
+  });
+
+  test("only a refusal by GitHub frees the lines of a failed publication", async () => {
+    for (const [error, repeated] of [
+      [Object.assign(new Error("unprocessable"), { status: 422 }), true],
+      [Object.assign(new Error("bad gateway"), { status: 502 }), false],
+      [new Error("socket hang up"), false],
+    ] as const) {
+      const { head, review, deps, comments, store } = await pushes(true);
+      await store.setPendingPublication("octo/demo", 42, { headSha: head, lines: ["b.ts:1"] });
+      const { createReview } = deps.octokit.pulls;
+      deps.octokit.pulls.createReview = (async () => {
+        throw error;
+      }) as never;
+      expect((await review(head, [at("a.ts", 2)])).status).toBe("error");
+      // The earlier uncertain publication is kept in every case.
+      expect((await store.pendingPublication("octo/demo", 42))?.lines).toEqual(repeated ? ["b.ts:1"] : ["b.ts:1", "a.ts:2"]);
+      deps.octokit.pulls.createReview = createReview;
+      expect((await review(head, [at("a.ts", 2), at("b.ts", 1)])).status).toBe(repeated ? "published" : "ok");
+      expect(comments).toHaveLength(repeated ? 1 : 0);
+    }
+  });
+
   test("the saved report of the last reviewed head is offered, except to a deep review", async () => {
     const { dir, head, review, deps, reviewCalls, comments } = await pushes(false);
     const asked: string[] = [];

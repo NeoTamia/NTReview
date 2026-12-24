@@ -223,10 +223,13 @@ export async function reviewPullRequest(
     return { status: "stale", reason: "pull request changed during review" };
   }
   deps.assertActive?.();
-  // Neither a deep upgrade nor a new push may repost an inline comment.
-  const posted = new Set(
-    previous ? await publishedOn(mirror, previous.headSha, headSha, previous.publishedLines) : [],
-  );
+  // Neither a deep upgrade nor a new push may repost an inline comment. Lines
+  // of a publication with an unknown outcome count as posted.
+  const uncertain = await deps.store.pendingPublication(fullName, ref.number);
+  const posted = new Set([
+    ...(previous ? await publishedOn(mirror, previous.headSha, headSha, previous.publishedLines) : []),
+    ...(uncertain ? await publishedOn(mirror, uncertain.headSha, headSha, uncertain.lines) : []),
+  ]);
   const anchor = (f: ReviewReport["findings"][number]) => `${f.file}:${f.line}`;
   const fresh = report.findings.filter((f) => !posted.has(anchor(f)));
   if (deps.publish && fresh.length > 0) {
@@ -234,6 +237,11 @@ export async function reviewPullRequest(
       // Persist the intent to publish BEFORE the API call. If the process
       // crashes here, recovery will not blindly repost.
       deps.beforePublish?.(headSha, baseSha);
+      // A later push reads these lines if this process never gets to store.set.
+      await deps.store.setPendingPublication(fullName, ref.number, {
+        headSha,
+        lines: [...posted, ...fresh.map(anchor)],
+      });
       await deps.octokit.pulls.createReview({
         ...target,
         commit_id: headSha,
@@ -247,6 +255,12 @@ export async function reviewPullRequest(
         })),
       });
     } catch (error) {
+      // GitHub refused the request, so nothing was posted. Any other failure
+      // (network, 5xx, unknown) may have happened after the comments were.
+      const status = (error as { status?: unknown } | null)?.status;
+      if (typeof status === "number" && status >= 400 && status < 500) {
+        await deps.store.setPendingPublication(fullName, ref.number, uncertain);
+      }
       return {
         status: "error",
         reason: "GitHub review failed: " + (error instanceof Error ? error.message : String(error)),
