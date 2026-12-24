@@ -143,19 +143,23 @@ describe("review-mcp stdio server", () => {
   });
 });
 
-test("the verification MCP tool advertises and records compatibility decisions", async () => {
+test("the verification MCP tool advertises and records evidence-backed decisions", async () => {
   const dir = await makeWorkDir();
   const client = await connect(dir, "verify");
   const decision = {
     file: "a.ts",
     line: 2,
     verdict: "compatibility",
+    evidence: "direct",
     reason: "Legacy client depends on the default",
   };
   try {
     const tool = (await client.listTools()).tools.find((t) => t.name === TOOL_SUBMIT_VERDICT);
     expect(tool?.inputSchema.properties?.verdict).toMatchObject({
-      enum: ["confirm", "compatibility", "reject"],
+      enum: ["confirm", "compatibility", "reject", "unverified"],
+    });
+    expect(tool?.inputSchema.properties?.evidence).toMatchObject({
+      enum: ["direct", "unverified"],
     });
     const result = await client.callTool({ name: TOOL_SUBMIT_VERDICT, arguments: decision });
     expect(result.isError).toBeFalsy();

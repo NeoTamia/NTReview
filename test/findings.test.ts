@@ -33,9 +33,12 @@ describe("parseFinding", () => {
 });
 
 describe("parseVerdict", () => {
-  test("accepts confirm and reject, rejects the rest", () => {
+  test("accepts verdict evidence and rejects invalid values", () => {
     expect(
-      parseVerdict({ file: "a.ts", line: 2, verdict: "confirm", reason: "reproduced" }).ok,
+      parseVerdict({ file: "a.ts", line: 2, verdict: "confirm", evidence: "direct", reason: "reproduced" }).ok,
+    ).toBe(true);
+    expect(
+      parseVerdict({ file: "a.ts", line: 2, verdict: "unverified", evidence: "unverified", reason: "manifest unavailable" }).ok,
     ).toBe(true);
     expect(
       parseVerdict({ file: "a.ts", line: 2, verdict: "reject", reason: "not reachable" }).ok,
@@ -45,10 +48,17 @@ describe("parseVerdict", () => {
       { file: "a.ts", line: 2, verdict: "confirm" },
       { file: "a.ts", line: 0, verdict: "confirm", reason: "r" },
       { file: "a.ts", line: 2, verdict: "confirm", reason: "" },
+      { file: "a.ts", line: 2, verdict: "confirm", evidence: "maybe", reason: "r" },
       null,
     ]) {
       expect(parseVerdict(raw).ok).toBe(false);
     }
+  });
+
+  test("accepts historical verdicts without evidence", () => {
+    const result = parseVerdict({ file: "a.ts", line: 2, verdict: "confirm", reason: "reproduced" });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.evidence).toBeUndefined();
   });
 });
 

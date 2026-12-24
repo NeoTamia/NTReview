@@ -34,6 +34,7 @@ describe("runReview pipeline", () => {
           file: req.finding!.file,
           line: req.finding!.line,
           verdict: "confirm",
+          evidence: "direct",
           reason: "reproduced on the base revision",
         },
       ],
@@ -91,6 +92,8 @@ describe("runReview pipeline", () => {
     expect(verifyReq.finding).toEqual(VALID_FINDING);
     expect(verifyReq.prompt).toContain("independent verifier");
     expect(verifyReq.prompt).toContain("mcp_ntreview_1.ntreview__submit_verdict");
+    expect(verifyReq.prompt).toContain('evidence: "direct" | "unverified"');
+    expect(verifyReq.prompt).toContain("automatically downgraded");
     expect(verifyReq.prompt).toContain("src/limits.ts lines");
   });
 
@@ -134,7 +137,7 @@ describe("runReview pipeline", () => {
   test("an invalid or mismatched verdict retains no finding", async () => {
     const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
     for (const submissions of [
-      [{ file: "src/other.ts", line: 2, verdict: "confirm", reason: "wrong target" }],
+      [{ file: "src/other.ts", line: 2, verdict: "confirm", evidence: "direct", reason: "wrong target" }],
       [{ file: "src/limits.ts", line: 2, verdict: "maybe", reason: "bad enum" }],
       [],
     ]) {
@@ -183,6 +186,38 @@ describe("runReview pipeline", () => {
     });
   });
 
+  test("an unverified central premise cannot produce a confirmed finding", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    for (const evidence of [undefined, "unverified"] as const) {
+      const review = new FakeProvider({ review: () => [VALID_FINDING] });
+      const verify = new FakeProvider({
+        verify: (req) => [
+          {
+            file: req.finding!.file,
+            line: req.finding!.line,
+            verdict: "confirm",
+            reason: "crates.io manifests could not be fetched offline",
+            ...(evidence ? { evidence } : {}),
+          },
+        ],
+      });
+      const report = await runReview({
+        repo: dir,
+        base,
+        head,
+        skill: SKILL,
+        providerFactory: factory(review, verify),
+      });
+      expect(report.status).toBe("ok");
+      expect(report.findings).toEqual([]);
+      expect(report.compatibilityRisks).toEqual([]);
+      expect(report.verification.confirmed).toBe(0);
+      expect(report.verification.rejected).toBe(0);
+      expect(report.verification.verdicts).toHaveLength(1);
+      expect(report.verification.verdicts[0]).toMatchObject({ verdict: "unverified" });
+    }
+  });
+
   test("no candidate means no verification session", async () => {
     const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
     const review = new FakeProvider({ review: () => [] });
@@ -221,7 +256,7 @@ describe("runReview pipeline", () => {
     const review = new FakeProvider({ review: () => findings });
     const verify = new FakeProvider({
       verify: (req) => [
-        { file: req.finding!.file, line: req.finding!.line, verdict: "confirm", reason: "ok" },
+        { file: req.finding!.file, line: req.finding!.line, verdict: "confirm", evidence: "direct", reason: "ok" },
       ],
     });
     const report = await runReview({
@@ -299,7 +334,7 @@ describe("independent review and verification records", () => {
     const provider = new FakeProvider({
       review: ({ model }) => (model === deepseek ? [VALID_FINDING] : []),
       verify: () => [
-        { file: VALID_FINDING.file, line: 2, verdict: "confirm", reason: "fails on the last seat" },
+        { file: VALID_FINDING.file, line: 2, verdict: "confirm", evidence: "direct", reason: "fails on the last seat" },
       ],
     });
     const report = await runReview({
@@ -400,6 +435,7 @@ test("late verification failure preserves prior decisions for audit but exposes 
               file: "lib.ts",
               line: finding!.line,
               verdict: ["reject", "compatibility", "confirm"][finding!.line - 1],
+              evidence: "direct",
               reason: "decision " + finding!.line,
             },
           ],
@@ -470,7 +506,7 @@ describe("selective second pass", () => {
             ? [VALID_FINDING, { ...VALID_FINDING, file: "other.ts" }]
             : [VALID_FINDING],
         verify: ({ finding }) => [
-          { file: finding!.file, line: 2, verdict: "confirm", reason: "reproduced" },
+          { file: finding!.file, line: 2, verdict: "confirm", evidence: "direct", reason: "reproduced" },
         ],
       });
       const result = await runReview({

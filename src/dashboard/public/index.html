@@ -1641,6 +1641,16 @@ function renderDetail(detail, quotas) {
   html += statCard("Lignes changées", fmtNum(entry.diff.changedLines), "dim", entry.diff.files + " fichier(s), +" + entry.diff.addedLines);
   html += "</div>";
 
+  const noAlerts = entry.status === "ok" && report &&
+    entry.summary.candidates === 0 &&
+    entry.summary.confirmed === 0 &&
+    entry.summary.risks === 0 &&
+    entry.summary.rejected === 0 &&
+    entry.summary.errors === 0;
+  if (noAlerts) {
+    html += '<div class="detail-section"><h3>Résultat</h3><div class="text-dim">Aucune alerte détectée lors de cette review.</div></div>';
+  }
+
   html += renderQuotas(quotas, entry.repo + (entry.prNumber ? "#" + entry.prNumber : ""));
 
   if (entry.error) {
@@ -1713,7 +1723,7 @@ function renderDetail(detail, quotas) {
 
     html += '<div class="detail-section"><h3>Tous les verdicts de vérification</h3>';
     for (const v of report.verification.verdicts) {
-      const badgeClass = v.verdict === "confirm" ? "badge-green" : v.verdict === "compatibility" ? "badge-yellow" : "badge-red";
+      const badgeClass = v.verdict === "confirm" ? "badge-green" : v.verdict === "compatibility" ? "badge-yellow" : v.verdict === "unverified" ? "badge-gray" : "badge-red";
       html += '<div class="verdict-row">' +
         '<span class="verdict-anchor">' + esc(v.file) + ":" + esc(v.line) + "</span>" +
         '<span class="badge ' + badgeClass + '">' + esc(v.verdict) + "</span>" +

@@ -145,7 +145,7 @@ describe("pipeline and CLI", () => {
     const { dir: repo, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
     const provider = new FakeProvider({
       review: () => [VALID_FINDING],
-      verify: () => [{ file: VALID_FINDING.file, line: VALID_FINDING.line, verdict: "confirm", reason: "ok" }],
+      verify: () => [{ file: VALID_FINDING.file, line: VALID_FINDING.line, verdict: "confirm", evidence: "direct", reason: "ok" }],
     });
     const report = await runReview({
       repo, base, head, deep: true, providerFactory: () => provider,

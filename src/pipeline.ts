@@ -478,14 +478,21 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           `Verification returned an invalid verdict for ${finding.file}:${finding.line}. No finding retained.`,
         );
       }
-      report.verification.verdicts.push(verdict.value);
+      const value: Verdict = verdict.value.verdict === "confirm" && verdict.value.evidence !== "direct"
+        ? {
+            ...verdict.value,
+            verdict: "unverified",
+            reason: `Confirmation withheld: central premise not directly verified. ${verdict.value.reason}`,
+          }
+        : verdict.value;
+      report.verification.verdicts.push(value);
       report.verification.attempted++;
-      if (verdict.value.verdict === "confirm") {
+      if (value.verdict === "confirm") {
         report.verification.confirmed++;
-        findings.push({ ...finding, verification: verdict.value.reason });
-      } else if (verdict.value.verdict === "compatibility") {
-        risks.push({ ...finding, verification: verdict.value.reason });
-      } else {
+        findings.push({ ...finding, verification: value.reason });
+      } else if (value.verdict === "compatibility") {
+        risks.push({ ...finding, verification: value.reason });
+      } else if (value.verdict === "reject") {
         report.verification.rejected++;
       }
     }

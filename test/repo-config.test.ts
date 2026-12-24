@@ -224,7 +224,7 @@ describe("loading from the trusted base", () => {
         snapshots.push(await readFile(join(req.workDir, "snapshot.json"), "utf8"));
       },
       review: () => [VALID_FINDING],
-      verify: () => [{ file: VALID_FINDING.file, line: VALID_FINDING.line, verdict: "confirm", reason: "ok" }],
+      verify: () => [{ file: VALID_FINDING.file, line: VALID_FINDING.line, verdict: "confirm", evidence: "direct", reason: "ok" }],
     });
     const report = await runReview({ repo: dir, base, head, providerFactory: () => provider });
     expect(report.status).toBe("ok");

@@ -126,6 +126,7 @@ function short(sha: string): string {
 }
 
 function summarize(report: ReviewReport): string {
+  const unverified = report.verification.verdicts.filter((v) => v.verdict === "unverified").length;
   const lines = [
     `status: ${report.status}`,
     `revisions: ${short(report.base)}..${short(report.head)}`,
@@ -135,7 +136,7 @@ function summarize(report: ReviewReport): string {
     `repository config: ${report.repoConfig?.status ?? "n/a"}`,
     `snapshot: ${report.snapshot.files} file(s), ${report.snapshot.skipped.length} skipped`,
     `review (${report.review.passes.map((p) => p.model).join(" → ") || report.model}): ${report.review.candidates.length} candidate(s), ${report.review.invalid.length} invalid submission(s), ${report.review.inspections.length} inspection(s)`,
-    `verification (${report.verifyModel}): ${report.verification.confirmed} confirmed, ${report.compatibilityRisks.length} compatibility risk(s), ${report.verification.rejected} rejected, ${report.verification.errors.length} error(s)`,
+    `verification (${report.verifyModel}): ${report.verification.confirmed} confirmed, ${report.compatibilityRisks.length} compatibility risk(s), ${report.verification.rejected} rejected, ${unverified} unverified, ${report.verification.errors.length} error(s)`,
   ];
   for (const finding of report.findings) {
     lines.push(`finding: ${finding.file}:${finding.line} — ${finding.problem}`);

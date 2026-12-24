@@ -9,11 +9,15 @@ export interface Finding {
   suggestion: string;
 }
 
+export type VerdictEvidence = "direct" | "unverified";
+
 export interface Verdict {
   file: string;
   line: number;
-  verdict: "confirm" | "compatibility" | "reject";
+  verdict: "confirm" | "compatibility" | "reject" | "unverified";
   reason: string;
+  /** Optional for historical reports; confirmation without direct evidence is downgraded. */
+  evidence?: VerdictEvidence;
 }
 
 export const findingInputSchema = {
@@ -37,8 +41,13 @@ export const verdictInputSchema = {
   properties: {
     file: { type: "string" },
     line: { type: "integer" },
-    verdict: { type: "string", enum: ["confirm", "compatibility", "reject"] },
+    verdict: { type: "string", enum: ["confirm", "compatibility", "reject", "unverified"] },
     reason: { type: "string", description: "Evidence for the decision" },
+    evidence: {
+      type: "string",
+      enum: ["direct", "unverified"],
+      description: "Whether the central premise was directly checked",
+    },
   },
   required: ["file", "line", "verdict", "reason"],
   additionalProperties: false,
@@ -75,9 +84,10 @@ function checkLine(value: unknown): string | null {
   return null;
 }
 
-function exactKeys(raw: Record<string, unknown>, keys: string[]): string | null {
+function exactKeys(raw: Record<string, unknown>, keys: string[], optionalKeys: string[] = []): string | null {
+  const allowed = [...keys, ...optionalKeys];
   for (const key of Object.keys(raw)) {
-    if (!keys.includes(key)) return `unexpected key ${JSON.stringify(key)}`;
+    if (!allowed.includes(key)) return `unexpected key ${JSON.stringify(key)}`;
   }
   for (const key of keys) {
     if (!(key in raw)) return `missing key ${JSON.stringify(key)}`;
@@ -120,7 +130,7 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
     return { ok: false, error: "verdict must be an object" };
   }
   const record = raw as Record<string, unknown>;
-  const keysError = exactKeys(record, ["file", "line", "verdict", "reason"]);
+  const keysError = exactKeys(record, ["file", "line", "verdict", "reason"], ["evidence"]);
   if (keysError) return { ok: false, error: keysError };
   const fileError = checkString(record.file, "file", MAX_FILE);
   if (fileError) return { ok: false, error: fileError };
@@ -129,12 +139,17 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
   if (
     record.verdict !== "confirm" &&
     record.verdict !== "compatibility" &&
-    record.verdict !== "reject"
+    record.verdict !== "reject" &&
+    record.verdict !== "unverified"
   ) {
-    return { ok: false, error: 'verdict must be "confirm", "compatibility" or "reject"' };
+    return { ok: false, error: 'verdict must be "confirm", "compatibility", "reject" or "unverified"' };
   }
   const reasonError = checkString(record.reason, "reason", MAX_TEXT);
   if (reasonError) return { ok: false, error: reasonError };
+  const evidence = record.evidence;
+  if (evidence !== undefined && evidence !== "direct" && evidence !== "unverified") {
+    return { ok: false, error: 'evidence must be "direct" or "unverified"' };
+  }
   return {
     ok: true,
     value: {
@@ -142,6 +157,7 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
       line: record.line as number,
       verdict: record.verdict,
       reason: (record.reason as string).trim(),
+      ...(evidence ? { evidence } : {}),
     },
   };
 }

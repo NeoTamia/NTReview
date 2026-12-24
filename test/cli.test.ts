@@ -36,6 +36,7 @@ describe("CLI review", () => {
                     file: req.finding!.file,
                     line: req.finding!.line,
                     verdict: "confirm",
+                    evidence: "direct",
                     reason: "reproduced",
                   },
                 ],
