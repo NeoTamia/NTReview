@@ -34,7 +34,7 @@ export const MAX_CARRIED = 20;
  * Part of the report fingerprint. Increase it when batching, coverage or reuse
  * rules change, so that reports written under the old rules are not reused.
  */
-export const SCOPE_VERSION = 2;
+export const SCOPE_VERSION = 3;
 
 /** Fingerprint of everything that must match before a report is reused. */
 export function contractOf(settings: unknown[], version = SCOPE_VERSION): string {
@@ -102,6 +102,8 @@ export type IncrementalPlan =
       reused: string[];
       /** Changed files left unread because none of the pending lines is an added one. */
       unanchored: string[];
+      /** Files that only the base branch changed since the earlier review. */
+      baseOnly: string[];
       /** Earlier candidates at their new line, the ones to keep first. */
       carried: Finding[];
       /** How many of them were confirmed findings or compatibility risks. */
@@ -204,6 +206,7 @@ async function compare(input: IncrementalInput): Promise<IncrementalPlan> {
     pending,
     reused: sections.filter(reusable).map((s) => s.path),
     unanchored,
+    baseOnly: [...changed].filter((path) => !touched.has(path)),
     carried: kept.map((k) => k.finding),
     retained: kept.filter((k) => k.retained).length,
   };

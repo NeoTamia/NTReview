@@ -125,7 +125,8 @@ function short(sha: string): string {
   return sha.slice(0, 12);
 }
 
-function summarize(report: ReviewReport): string {
+/** Text summary of a report. Exported for tests. */
+export function summarize(report: ReviewReport): string {
   const unverified = report.verification.verdicts.filter((v) => v.verdict === "unverified").length;
   const lines = [
     `status: ${report.status}`,
@@ -134,6 +135,10 @@ function summarize(report: ReviewReport): string {
     ...(report.diff.batches ? [`batches: ${report.diff.batches} session(s) per pass`] : []),
     ...(report.diff.omitted ? [`not reviewed (oversized diff): ${report.diff.omitted.join(", ")}`] : []),
     ...(report.diff.deferred ? [`not reviewed (no verification slot left): ${report.diff.deferred.join(", ")}`] : []),
+    ...(report.incremental?.baseChanges
+      ? [`base branch: ${report.incremental.baseChanges.count} other file(s) changed since ${short(report.incremental.previousHead)}` +
+          (report.incremental.mode === "incremental" ? ", reused files not read again against them" : ", full review")]
+      : []),
     `routing: ${report.review.routing.changedLines} changed line(s), second pass: ${report.review.routing.secondPass ?? "none"}` +
       (report.review.routing.secondPassSkipped ? ` (skipped: ${report.review.routing.secondPassSkipped})` : ""),
     `repository config: ${report.repoConfig?.status ?? "n/a"}`,

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { main } from "../src/cli.ts";
+import { main, summarize } from "../src/cli.ts";
+import { runReview } from "../src/pipeline.ts";
 import { FakeProvider, LIMITS_BASE, LIMITS_HEAD, makeRepo, VALID_FINDING } from "./helpers.ts";
 
 function io() {
@@ -124,4 +125,17 @@ test("--deep requests both reviewers and accepts no value", async () => {
     "deepseek-v4-1-flash-1017",
   ]);
   expect(JSON.parse(streams.out()).review.routing.secondPass).toBe("manual");
+});
+
+test("the summary says that the base branch moved, and whether that was reviewed", async () => {
+  const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+  const report = await runReview({ repo: dir, base, head, providerFactory: () => new FakeProvider() });
+  expect(summarize(report)).not.toContain("base branch");
+  const incremental = {
+    previousHead: "a".repeat(40), reusedFiles: [], carriedFindings: 0, baseChanges: { count: 3, files: ["x"] },
+  };
+  expect(summarize({ ...report, incremental: { ...incremental, mode: "incremental" } }))
+    .toContain("base branch: 3 other file(s) changed since aaaaaaaaaaaa, reused files not read again against them");
+  expect(summarize({ ...report, incremental: { ...incremental, mode: "full", reason: "base_moved" } }))
+    .toContain("base branch: 3 other file(s) changed since aaaaaaaaaaaa, full review");
 });

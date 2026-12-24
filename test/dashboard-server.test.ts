@@ -7,8 +7,9 @@ import { createDashboardServer } from "../src/dashboard/server.ts";
 import { DashboardStore } from "../src/dashboard/store.ts";
 import { entryFromReport } from "../src/dashboard/types.ts";
 import { UsageMonitor, usageFromAcp } from "../src/usage.ts";
-import type { ReviewReport } from "../src/pipeline.ts";
+import { runReview, type ReviewReport } from "../src/pipeline.ts";
 import type { Annotation, ReviewEntry } from "../src/dashboard/types.ts";
+import { commit, FakeProvider, makeRepo } from "./helpers.ts";
 
 let dir: string;
 let server: Server;
@@ -122,6 +123,33 @@ describe("dashboard server", () => {
     expect(res.headers.get("content-type")).toContain("text/html");
     const text = await res.text();
     expect(text).toContain("NTReview");
+  });
+
+  test("a case rejected at one head and confirmed at the next is counted once", async () => {
+    const { dir: repo, base, head: first } = await makeRepo({}, { "a.ts": "a\n" });
+    const runAt = async (head: string, verdict: string, previousReport?: ReviewReport) => {
+      const provider = new FakeProvider({
+        review: () => (previousReport ? [] : [{ ...makeReport().review.candidates[0]!, file: "a.ts", line: 1 }]),
+        verify: () => [{ file: "a.ts", line: 1, verdict, evidence: "direct", reason: "checked" }],
+      });
+      const report = await runReview({ repo, base, head, skill: "S", previousReport, providerFactory: () => provider });
+      await store.upsertReview(entryFromReport(report, {
+        source: "import", repo: "test-repo", prNumber: 1, reviewedAt: "2026-01-01T00:00:00Z",
+      }));
+      const stats = (await (await fetch(`${baseUrl}/api/stats`)).json()) as StatsResponse;
+      return { report, confirmed: stats.totalConfirmed };
+    };
+    const rejected = await runAt(first, "reject");
+    expect(rejected.confirmed).toBe(0);
+    const second = await commit(repo, { "b.ts": "b\n" });
+    const confirmed = await runAt(second, "confirm", rejected.report);
+    expect(confirmed.report.findings).toHaveLength(1);
+    expect(confirmed.report.findings[0]!.carriedFrom).toBeUndefined();
+    expect(confirmed.confirmed).toBe(1);
+    // From now on it is a known finding.
+    const kept = await runAt(await commit(repo, { "c.ts": "c\n" }), "confirm", confirmed.report);
+    expect(kept.report.findings[0]!.carriedFrom).toBe(second);
+    expect(kept.confirmed).toBe(1);
   });
 
   test("a finding kept across pushes is counted once", async () => {

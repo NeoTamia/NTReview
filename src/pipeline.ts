@@ -113,7 +113,7 @@ export interface PlannedSession {
 
 export interface ReviewedFinding extends Finding {
   verification: string;
-  /** Earlier head that already reported this finding (incremental review). */
+  /** Earlier head whose report already listed it as a finding or a risk. */
   carriedFrom?: string;
 }
 
@@ -155,7 +155,6 @@ export interface ReviewReport {
       /**
        * Reason code when a second pass was requested or due but skipped. With
        * secondPass also set, the pass stopped between two file batches.
-       * "candidate_cap" means no verification slot was left for its findings.
        */
       secondPassSkipped?: string;
     };
@@ -203,6 +202,11 @@ export interface ReviewReport {
     carriedFindings: number;
     /** Changed files not sent because they only delete lines or hold binary data. */
     unanchoredFiles?: string[];
+    /**
+     * Files that only the base branch changed since the earlier review. Reused
+     * files were not read again against them. At most 20 names are kept.
+     */
+    baseChanges?: { count: number; files: string[] };
   };
   /**
    * Measured token usage aggregated from all ACP sessions in this review.
@@ -495,6 +499,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     let pending = sections;
     let carried: Finding[] = [];
     let retained = 0;
+    let baseOnly = 0;
     const uncovered = new Set<string>();
     if (options.previousReport && !routing.deep) {
       const plan = await planIncremental({
@@ -516,12 +521,27 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       };
       if (plan.mode === "incremental") {
         ({ pending, carried, retained } = plan);
+        baseOnly = plan.baseOnly.length;
+        if (baseOnly) report.incremental.baseChanges = { count: baseOnly, files: plan.baseOnly.slice(0, 20) };
         if (plan.unanchored.length) report.incremental.unanchoredFiles = plan.unanchored;
         for (const path of plan.unanchored) uncovered.add(path);
       }
     }
-    const incremental = report.incremental?.mode === "incremental";
-    const { batches, omitted } = planBatches(pending, incremental);
+    let incremental = report.incremental?.mode === "incremental";
+    let { batches, omitted } = planBatches(pending, incremental);
+    if (incremental && batches.length === 0 && baseOnly > 0) {
+      // Without any session nobody would check the pull request against the new
+      // base, for example a changed signature: read it again in full.
+      const { previousHead, baseChanges } = report.incremental!;
+      report.incremental = {
+        previousHead, mode: "full", reason: "base_moved", reusedFiles: [], carriedFindings: 0, baseChanges,
+      };
+      incremental = false;
+      carried = [];
+      retained = 0;
+      uncovered.clear();
+      ({ batches, omitted } = planBatches(sections));
+    }
     if (batches.length > 1) report.diff.batches = batches.length;
     if (omitted.length) report.diff.omitted = omitted;
     const unread = new Set(omitted);
@@ -602,14 +622,13 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       // One entry per model, whatever the number of batches.
       let pass: ReviewReport["review"]["passes"][number] | undefined;
       for (const [batch, { paths, ...part }] of parts.entries()) {
-        if (fresh.length >= freshSlots) {
+        if (!routing.deep && fresh.length >= freshSlots) {
           // A further session could only submit candidates that nobody verifies.
-          if (index === 0) {
-            const deferred = parts.slice(batch).flatMap((p) => [...p.paths]).filter(Boolean);
-            report.diff.deferred = deferred;
-            for (const path of deferred) uncovered.add(path);
-          }
-          if (routing.deep || index === 1) routing.secondPassSkipped = "candidate_cap";
+          // Only the first pass gets here: the second one needs an empty first
+          // pass, and an explicit deep review always reads everything twice.
+          const deferred = parts.slice(batch).flatMap((p) => [...p.paths]).filter(Boolean);
+          report.diff.deferred = deferred;
+          for (const path of deferred) uncovered.add(path);
           break review;
         }
         if (reviewer === SECOND_REVIEW_MODEL) {
@@ -631,7 +650,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
               prompt: buildReviewPrompt({
                 ...guidance,
                 ...part,
-                maxFindings: freshSlots - fresh.length,
+                maxFindings: routing.deep ? maxFindings : freshSlots - fresh.length,
                 diffTruncated: diff.truncated,
                 known: carried.filter((f) => paths.has(f.file)),
                 base: baseSha,
@@ -690,6 +709,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     };
 
     // --- Independent verification, one separate session per candidate --------
+    // Only earlier findings were already counted: a candidate rejected before
+    // and confirmed now is new.
+    const known = new Set(carried.slice(0, retained));
     const findings: ReviewedFinding[] = [];
     const risks: ReviewedFinding[] = [];
     for (const finding of capped) {
@@ -749,7 +771,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       const reviewed: ReviewedFinding = {
         ...finding,
         verification: value.reason,
-        ...(carried.includes(finding) ? { carriedFrom: report.incremental!.previousHead } : {}),
+        ...(known.has(finding) ? { carriedFrom: report.incremental!.previousHead } : {}),
       };
       if (value.verdict === "confirm") {
         report.verification.confirmed++;

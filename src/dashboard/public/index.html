@@ -1670,7 +1670,6 @@ function renderDetail(detail, quotas) {
     if (routing && routing.secondPassSkipped) {
       html += '<p class="text-yellow">Passe DeepSeek ' + (routing.secondPass ? "interrompue" : "non lancée") + " : " + esc(routing.secondPassSkipped.indexOf("plan:") === 0
         ? "garde-fou du forfait (" + (PLAN_REASONS[routing.secondPassSkipped.slice(5)] || routing.secondPassSkipped) + ")"
-        : routing.secondPassSkipped === "candidate_cap" ? "plus de place en vérification"
         : routing.secondPassSkipped) + ". La vérification GLM a été conservée.</p>";
     }
     html += "</div>";
@@ -1688,6 +1687,11 @@ function renderDetail(detail, quotas) {
         " fichier(s) inchangé(s) non renvoyé(s), " + inc.carriedFindings + " alerte(s) revérifiée(s)"
         + (inc.unanchoredFiles ? ". Non relus, sans ligne ajoutée : " + inc.unanchoredFiles.join(", ") : "")
       : "Review complète, rapport de " + shortSha(inc.previousHead) + " non réutilisable (" + inc.reason + ")");
+    if (inc.baseChanges) {
+      scope.push("Branche cible : " + inc.baseChanges.count + " autre(s) fichier(s) modifié(s) depuis cette révision (" +
+        inc.baseChanges.files.slice(0, 5).join(", ") + (inc.baseChanges.count > 5 ? ", ..." : "") + ")" +
+        (inc.mode === "incremental" ? ". Les fichiers inchangés de la PR n'ont pas été relus avec ces changements" : ""));
+    }
   }
   if (scope.length > 0) {
     html += '<div class="detail-section"><h3>Portée</h3><p>' + scope.map(esc).join("<br>") + "</p></div>";

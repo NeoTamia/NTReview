@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,17 +113,17 @@ describe("oversized diffs", () => {
       review: (req) => parseDiff(promptDiff(req)).files.flatMap((f) => [finding(f, 1), finding(f, 2)]),
       verify: CONFIRM,
     };
-    const { report, reviews, verifications } = await review({ repo: dir, base, head, maxFindings: 2, deep: true }, behavior);
+    const { report, reviews, verifications } = await review({ repo: dir, base, head, maxFindings: 2 }, behavior);
     expect(reviews).toHaveLength(1);
     expect(verifications).toHaveLength(2);
     expect(report.findings).toHaveLength(2);
     expect(report.review).toMatchObject({ droppedByCap: 2, dropped: ["src/c.ts:1", "src/c.ts:2"] });
-    expect(report.review.routing).toMatchObject({ secondPass: null, secondPassSkipped: "candidate_cap" });
+    expect(report.review.routing.secondPassSkipped).toBeUndefined();
     expect(report.diff.deferred).toEqual(["src/b.ts"]);
     expect(report.coverage!.files).toEqual(["src/a.ts", "src/c.ts"]);
 
     // The next push reads the deferred file, and still verifies the waiting candidates.
-    const { report: previousReport } = await review({ repo: dir, base, head, maxFindings: 2 }, behavior);
+    const previousReport = report;
     const next = await commit(dir, { "src/d.ts": "d\n" });
     const second = await review({ repo: dir, base, head: next, previousReport, maxFindings: 2 }, { verify: CONFIRM });
     expect(second.report.incremental).toMatchObject({ mode: "incremental", reusedFiles: ["src/a.ts", "src/c.ts"], carriedFindings: 4 });
@@ -130,6 +131,23 @@ describe("oversized diffs", () => {
     expect(second.reviews.map((r) => parseDiff(promptDiff(r)).files)).toEqual([["src/b.ts", "src/d.ts"], ["src/b.ts", "src/d.ts"]]);
     expect(second.verifications).toHaveLength(2);
     expect(second.report.coverage!.files).toEqual(["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"]);
+  });
+
+  test("an explicit deep review runs both models on every batch even with full slots", async () => {
+    const { dir, base, head } = await makeRepo({}, files);
+    const { report, reviews, verifications } = await review({ repo: dir, base, head, maxFindings: 2, deep: true }, {
+      review: (req) => parseDiff(promptDiff(req)).files.map((f) => finding(f, req.model === DEEPSEEK ? 9 : 1)),
+      verify: CONFIRM,
+    });
+    expect(reviews.map((r) => r.model)).toEqual(["mistral-5-0-flash", "mistral-5-0-flash", DEEPSEEK, DEEPSEEK]);
+    for (const r of reviews) expect(r.prompt).toContain("at most 2.");
+    expect(report.review.routing).toMatchObject({ deep: true, secondPass: "manual" });
+    expect(report.review.routing.secondPassSkipped).toBeUndefined();
+    expect(report.diff.deferred).toBeUndefined();
+    // The global cap still bounds the verifications, and names what is left.
+    expect(verifications).toHaveLength(2);
+    expect(report.review.candidates).toHaveLength(6);
+    expect(report.review.dropped).toHaveLength(4);
   });
 
   test("the packing uses the room left, in the order of the diff", async () => {
@@ -442,7 +460,8 @@ describe("incremental reviews", () => {
     const { report, verifications } = await review({ repo: dir, base, head, previousReport }, { verify: CONFIRM });
     expect(verifications.map((r) => `${r.finding!.file}:${r.finding!.line}`)).toEqual([`${B}:3`, `${A}:2`, `${A}:1`]);
     expect(report.findings).toHaveLength(3);
-    expect(report.findings.every((f) => f.carriedFrom === first)).toBe(true);
+    // Only the earlier finding was already reported: the other two are new.
+    expect(report.findings.map((f) => f.carriedFrom)).toEqual([first, undefined, undefined]);
   });
 
   test("kept findings leave verification slots to new ones", async () => {
@@ -494,15 +513,64 @@ describe("incremental reviews", () => {
       expect(report.incremental).toMatchObject({ mode: "incremental", reusedFiles: ["old.ts", A, B], carriedFindings: 2 });
       expect(parseDiff(promptDiff(reviews[0]!)).files).toEqual(["src/c.ts"]);
       expect(report.findings).toHaveLength(2);
+      // The report says what the reused files were not checked against.
+      expect(report.incremental!.baseChanges).toEqual({ count: 2, files: ["base.ts", "main.ts"] });
     });
 
-    test("a pure rebase costs no review session but verifies the findings again", async () => {
-      const { dir, base, head, previousReport } = await rebased({ "base.ts": "moved\n" });
+    test("no session at all with a moved base becomes a full review", async () => {
+      // Nothing new, a deletion only, then an oversized lock file only.
+      const pushes: Record<string, string | null>[] = [
+        {}, { "k.ts": null }, { "bun.lock": bulk("lock", MAX_SESSION_DIFF_CHARS + 1000) },
+      ];
+      for (const own of pushes) {
+        const { dir, base, head, first, previousReport } = await rebased({ "base.ts": "moved\n", "k.ts": "k\n" }, own);
+        const { report, reviews } = await review({ repo: dir, base, head, previousReport }, {});
+        expect(report.status).toBe("ok");
+        expect(reviews).toHaveLength(1);
+        expect(parseDiff(promptDiff(reviews[0]!)).files).toEqual([A, B]);
+        expect(report.incremental).toMatchObject({
+          previousHead: first, mode: "full", reason: "base_moved", reusedFiles: [], carriedFindings: 0,
+        });
+        expect(report.incremental!.baseChanges!.files).toContain("base.ts");
+        expect(report.coverage!.files).toEqual(expect.arrayContaining(["old.ts", A, B]));
+        // The deletion was shown this time, so it is covered.
+        expect(report.coverage!.files.includes("k.ts")).toBe(own["k.ts"] === null);
+      }
+    });
+
+    test("a commit on the base without any content change still costs no session", async () => {
+      const { dir, base, head, previousReport } = await rebased({});
       const { report, reviews, verifications } = await review({ repo: dir, base, head, previousReport }, { verify: CONFIRM });
-      expect(report.status).toBe("ok");
+      expect(previousReport.base).not.toBe(base);
       expect(reviews).toHaveLength(0);
       expect(verifications).toHaveLength(2);
-      expect(report.incremental?.unanchoredFiles).toBeUndefined();
+      expect(report.incremental).toMatchObject({ mode: "incremental" });
+      expect(report.incremental!.baseChanges).toBeUndefined();
+    });
+
+    test("a caller broken by a signature changed on the base branch is read again", async () => {
+      const foo = (type: string) => `export function foo(id: ${type}) {\n  return id;\n}\n`;
+      const caller = 'import { foo } from "./foo";\nexport const value = foo(1);\n';
+      const { dir, base: oldBase, head: first } = await makeRepo({ "foo.ts": foo("number") }, { "foo.ts": foo("number"), "caller.ts": caller });
+      const { report: previousReport } = await review({ repo: dir, base: oldBase, head: first }, {});
+      expect(previousReport.findings).toEqual([]);
+
+      git(dir, "switch", "-q", "-C", "main", oldBase);
+      const base = await commit(dir, { "foo.ts": foo("string") });
+      const head = await commit(dir, { "caller.ts": caller });
+      const { report } = await review({ repo: dir, base, head, previousReport }, {
+        // The reviewer sees the unchanged caller, and the new signature in the snapshot.
+        review: (req) => {
+          const snapshot = JSON.parse(readFileSync(join(req.workDir, "snapshot.json"), "utf8"));
+          return promptDiff(req).includes("+export const value = foo(1);") && snapshot.files["foo.ts"].includes("id: string")
+            ? [finding("caller.ts", 2)] : [];
+        },
+        verify: CONFIRM,
+      });
+      expect(report.incremental).toMatchObject({
+        mode: "full", reason: "base_moved", baseChanges: { count: 1, files: ["foo.ts"] },
+      });
+      expect(report.findings.map((f) => `${f.file}:${f.line}`)).toEqual(["caller.ts:2"]);
     });
 
     test("a file whose base content changed is read again even with the same head content", async () => {
