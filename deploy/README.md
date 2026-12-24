@@ -136,6 +136,10 @@ désactive toutes les actions.
 Le garde-fou du forfait se règle dans `.env` avec `NTREVIEW_PLAN_*` (voir
 [env.example](env.example)) puis `systemctl --user restart ntreview-webhook`.
 `NTREVIEW_JOB_TIMEOUT_MINUTES` borne la durée d’un job, 90 minutes par défaut.
+Laisser les plafonds `NTREVIEW_QUOTA_*` désactivés : seul le garde-fou du forfait
+est prêt pour l’exploitation. Garder `NTREVIEW_PUBLISH=0` tant que les
+[réserves sur la publication](../README.md#avant-dactiver-la-publication) ne sont
+pas levées.
 Un job arrêté pour cette raison ou par la limite d’une session n’est pas relancé
 automatiquement : utiliser « Relancer » dans la vue « File » du dashboard.
 Le modèle active les valeurs conseillées : 30 % du forfait en réserve, plus de
