@@ -1,13 +1,16 @@
 // Read-only, sanitized view of the webhook queue for the dashboard. Opens the
 // SQLite file read-only (never creates it), returns a bounded list and only
 // whitelisted fields: repository, PR number, action, short SHA, status,
-// attempts, dates and the compact error category. The stored event payload is
-// parsed only to extract those fields; it is never returned as is. Unknown or
-// unexpected values are replaced by neutral placeholders.
+// attempts, dates, the compact error category and the redacted detail of the
+// last failed attempt. The stored event payload is parsed only to extract those
+// fields; it is never returned as is. The detail is validated, redacted and
+// bounded again on read (error-detail.ts) and stays untrusted text for the
+// page. Unknown or unexpected values are replaced by neutral placeholders.
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import type { JobStatus } from "./queue.ts";
 import { MAX_ADMIN_RETRIES } from "./queue.ts";
+import { parseErrorDetail, type ErrorDetail } from "./error-detail.ts";
 
 export interface JobView {
   id: number;
@@ -25,6 +28,8 @@ export interface JobView {
   finishedAt: number | null;
   nextAttemptAt: number | null;
   error: string | null;
+  /** Name, redacted message, code and HTTP status of the last failed attempt. */
+  errorDetail: ErrorDetail | null;
   result: string | null;
   /** Allowed administrative actions, computed from the stored state. */
   canCancel: boolean;
@@ -103,8 +108,11 @@ export function readQueueView(
       if (isJobStatus(row.status)) counts[row.status] = row.n;
     }
     const retries = columns.has("admin_retries") ? "admin_retries" : "0 AS admin_retries";
+    // Absent until the webhook has migrated the file.
+    const detail = columns.has("last_error_detail") ? "last_error_detail" : "NULL AS last_error_detail";
     const sql = `SELECT id, event_json, publish, status, attempts, max_attempts, ${retries},
-                 next_attempt_at, created_at, started_at, finished_at, last_error, publication_key, result
+                 next_attempt_at, created_at, started_at, finished_at, last_error, ${detail},
+                 publication_key, result
                  FROM jobs ${options.status ? "WHERE status = ?" : ""} ORDER BY id DESC LIMIT ?`;
     const rows = (options.status
       ? db.query(sql).all(options.status, limit)
@@ -129,6 +137,7 @@ export function readQueueView(
         finishedAt: row.finished_at === null ? null : Number(row.finished_at),
         nextAttemptAt: (status === "pending" || status === "quota_wait") && nextAttemptAt > 0 ? nextAttemptAt : null,
         error: label(row.last_error),
+        errorDetail: parseErrorDetail(row.last_error_detail),
         result: label(row.result),
         canCancel: !published && (status === "pending" || status === "running" || status === "quota_wait"),
         canRetry: !published && (status === "dead" || status === "cancelled") && adminRetries < MAX_ADMIN_RETRIES,

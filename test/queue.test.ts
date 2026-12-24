@@ -1,4 +1,5 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -144,7 +145,7 @@ describe("WebhookQueue", () => {
     const job = queue.claimNext()!;
     queue.markPublishing(job.id, "octo/demo#1@head:base");
     const result = queue.fail(job.id, new PublicationRefusedError(422, "GitHub review failed: Unprocessable Entity"));
-    expect(result).toEqual({ retry: false, dead: true, category: "http_4xx", refused: true });
+    expect(result).toEqual({ retry: false, dead: true, category: "http_4xx", refused: true, detail: expect.any(Object) });
     expect(queue.counts()).toMatchObject({ publishing: 0, dead: 1 });
     expect(queue.recover().publishing).toBe(0);
     const view = readQueueView(join(dir, "queue.db"));
@@ -181,7 +182,7 @@ describe("WebhookQueue", () => {
     queue.markPublishing(job.id, "octo/demo#1@head:base");
     const before = Date.now();
     const error = new PublicationRefusedError(403, "GitHub review failed: secondary rate limit", { "retry-after": "60" });
-    expect(queue.fail(job.id, error)).toEqual({ retry: true, dead: false, category: "rate_limit", refused: true });
+    expect(queue.fail(job.id, error)).toEqual({ retry: true, dead: false, category: "rate_limit", refused: true, detail: expect.any(Object) });
     const [view] = readQueueView(join(dir, "queue.db")).jobs;
     expect(view).toMatchObject({ status: "pending", error: "publication_refused:rate_limit:403", canCancel: true });
     expect(view!.nextAttemptAt!).toBeGreaterThanOrEqual(before + 60_000);
@@ -193,7 +194,7 @@ describe("WebhookQueue", () => {
     const job = queue.claimNext()!;
     queue.markPublishing(job.id, "octo/demo#1@head:base");
     const result = queue.fail(job.id, Object.assign(new Error("GitHub review failed: Bad Gateway"), { status: 502 }));
-    expect(result).toEqual({ retry: false, dead: false, category: "http_5xx" });
+    expect(result).toEqual({ retry: false, dead: false, category: "http_5xx", detail: expect.any(Object) });
     expect(readQueueView(join(dir, "queue.db")).jobs[0]).toMatchObject({
       status: "publishing", error: "publishing_uncertain:http_5xx:502", canRetry: false,
     });
@@ -281,7 +282,7 @@ describe("WebhookQueue", () => {
     expect(categorizeError({ status: 403, response: { headers: { "x-ratelimit-remaining": "0" } } }).category).toBe("rate_limit");
   });
 
-  test("only stores error category, never raw message", () => {
+  test("stores the category in last_error and only a redacted detail beside it", () => {
     queue.enqueue("d1", event, false);
     const job = queue.claimNext()!;
     const secretMessage = "failed with token sk-abcdef123456789 at /home/user/secret/path";
@@ -292,8 +293,50 @@ describe("WebhookQueue", () => {
     // Re-claim and check lastError.
     const reclaimed = queue.claimNext();
     expect(reclaimed?.lastError).toBe("http_5xx:500");
-    expect(reclaimed?.lastError).not.toContain("sk-");
-    expect(reclaimed?.lastError).not.toContain("/home");
+    expect(reclaimed?.lastErrorDetail).toEqual({ name: "Error", message: "failed with token [redacted] at ~/secret/path", status: 500 });
+    const raw = new Database(join(dir, "queue.db"), { readonly: true });
+    const text = JSON.stringify(raw.query("SELECT * FROM jobs").all());
+    raw.close();
+    expect(text).not.toContain("abcdef123456789");
+    expect(text).not.toContain("/home");
+  });
+
+  test("keeps the detail of every failed attempt until an administrator retries the job", () => {
+    queue.enqueue("d1", event, false);
+    const first = queue.claimNext()!;
+    const transient = queue.fail(first.id, new Error("socket hang up ghs_AbCdEf0123456789"));
+    expect(transient).toMatchObject({ retry: true, category: "network", detail: { message: "socket hang up ghs_[redacted]" } });
+    const second = queue.claimNext()!;
+    expect(second.lastErrorDetail?.message).toBe("socket hang up ghs_[redacted]");
+    const failure = reviewFailure({
+      status: "error",
+      reason: "No valid finding submitted",
+      report: { errorCode: "invalid_submission" } as ReviewReport,
+    });
+    expect(queue.fail(second.id, failure)).toMatchObject({ dead: true, category: "invalid_submission" });
+    // Reopened from disk, as after a restart.
+    queue.close();
+    queue = new WebhookQueue(join(dir, "queue.db"));
+    const view = readQueueView(join(dir, "queue.db")).jobs[0]!;
+    expect(view).toMatchObject({
+      status: "dead",
+      error: "invalid_submission",
+      errorDetail: { name: "ReviewFailedError", message: "No valid finding submitted", code: "invalid_submission" },
+    });
+    expect(queue.retry(second.id).ok).toBe(true);
+    expect(readQueueView(join(dir, "queue.db")).jobs[0]).toMatchObject({ error: null, errorDetail: null });
+  });
+
+  test("an uncertain publication keeps its detail too", () => {
+    queue.enqueue("d1", event, true);
+    const job = queue.claimNext()!;
+    queue.markPublishing(job.id, "octo/demo#1@a:b");
+    queue.fail(job.id, Object.assign(new Error("Bad Gateway"), { status: 502, name: "HttpError" }));
+    expect(readQueueView(join(dir, "queue.db")).jobs[0]).toMatchObject({
+      status: "publishing",
+      error: "publishing_uncertain:http_5xx:502",
+      errorDetail: { name: "HttpError", message: "Bad Gateway", status: 502 },
+    });
   });
 });
 
@@ -317,6 +360,72 @@ describe("nextAttemptAt", () => {
     // Second attempt has higher cap than first.
     expect(second - now).toBeLessThanOrEqual(2000);
     expect(first - now).toBeLessThanOrEqual(1000);
+  });
+});
+
+describe("schema migration", () => {
+  /** jobs table as created before admin retries and error details existed. */
+  function oldQueue(path: string) {
+    const db = new Database(path);
+    db.exec(`
+      CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, event_type TEXT NOT NULL);
+      CREATE TABLE jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        delivery_id TEXT NOT NULL UNIQUE REFERENCES deliveries(delivery_id),
+        event_json TEXT NOT NULL, publish INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, last_error TEXT,
+        publication_key TEXT, result TEXT
+      );
+      INSERT INTO deliveries VALUES ('old', 1, 'synchronize');
+    `);
+    db.query(`INSERT INTO jobs (delivery_id, event_json, status, attempts, max_attempts, created_at, finished_at, last_error)
+              VALUES ('old', ?, 'dead', 1, 5, 1, 2, 'unknown')`).run(JSON.stringify(event));
+    db.close();
+  }
+
+  test("the dashboard reads an old file, and the webhook adds the columns without losing jobs", () => {
+    const path = join(dir, "old.db");
+    oldQueue(path);
+    // Before the webhook restarts, the read-only view works without the column.
+    expect(readQueueView(path).jobs[0]).toMatchObject({ status: "dead", error: "unknown", errorDetail: null, adminRetries: 0 });
+
+    const migrated = new WebhookQueue(path);
+    const raw = new Database(path, { readonly: true });
+    const columns = (raw.query("PRAGMA table_info(jobs)").all() as { name: string }[]).map((c) => c.name);
+    raw.close();
+    expect(columns).toContain("admin_retries");
+    expect(columns).toContain("last_error_detail");
+    expect(readQueueView(path).jobs[0]).toMatchObject({ status: "dead", error: "unknown", errorDetail: null });
+
+    // Opening it again is a no-op, and the old job behaves like any other.
+    migrated.close();
+    const again = new WebhookQueue(path);
+    expect(again.retry(1).ok).toBe(true);
+    const job = again.claimNext()!;
+    expect(job.lastErrorDetail).toBeNull();
+    again.fail(job.id, new Error("Command failed: git -C /home/x/m.git merge-base a b"));
+    expect(readQueueView(path).jobs[0]).toMatchObject({
+      error: "git",
+      errorDetail: { name: "Error", message: "Command failed: git -C ~/m.git merge-base a b" },
+    });
+    again.close();
+  });
+
+  test("a damaged or hand-written detail is never shown as is", () => {
+    queue.enqueue("d1", event, false);
+    const job = queue.claimNext()!;
+    queue.fail(job.id, new Error("x"));
+    const raw = new Database(join(dir, "queue.db"));
+    raw.query("UPDATE jobs SET last_error_detail = ? WHERE id = ?")
+      .run(JSON.stringify({ name: "<b>", message: "token ghp_AbCdEf0123456789 <script>" }), job.id);
+    raw.close();
+    const view = readQueueView(join(dir, "queue.db")).jobs[0]!;
+    expect(view.errorDetail).toEqual({ name: "Error", message: "token ghp_[redacted] <script>" });
+    const broken = new Database(join(dir, "queue.db"));
+    broken.query("UPDATE jobs SET last_error_detail = '{oops' WHERE id = ?").run(job.id);
+    broken.close();
+    expect(readQueueView(join(dir, "queue.db")).jobs[0]!.errorDetail).toBeNull();
   });
 });
 

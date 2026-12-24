@@ -5,7 +5,10 @@
 // with bounded exponential backoff; terminal failures are recorded and not
 // retried. A 'publishing' status is persisted immediately before the GitHub
 // createReview call so a crash mid-publication is never blindly reposted.
-// No prompt text, secrets, or raw exception messages are stored.
+// Each failed attempt stores a compact category (last_error, read by the
+// dashboard) and a separate bounded, redacted detail (last_error_detail: error
+// name, message of at most 500 characters, code, HTTP status, cause; see
+// error-detail.ts). No prompt text, secret or stack trace is stored.
 // Administrative cancel/retry (from the dashboard, through queue-admin.ts) is
 // applied here with guarded transitions: complete/fail/park only update a job
 // that is still active, so a cancellation can never be overwritten, and a
@@ -15,6 +18,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { isGitFailure } from "../git.ts";
 import type { ReviewErrorCode } from "../pipeline.ts";
+import { describeError, parseErrorDetail, serializeErrorDetail, type ErrorDetail } from "./error-detail.ts";
 import type { PullRequestEvent } from "./webhook.ts";
 
 export type JobStatus =
@@ -39,6 +43,8 @@ export interface QueuedJob {
   startedAt: number | null;
   finishedAt: number | null;
   lastError: string | null;
+  /** Redacted detail of the last failed attempt, null when none was recorded. */
+  lastErrorDetail: ErrorDetail | null;
   result: string | null;
   adminRetries: number;
 }
@@ -324,6 +330,10 @@ export class WebhookQueue {
     if (!columns.some((c) => c.name === "admin_retries")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN admin_retries INTEGER NOT NULL DEFAULT 0");
     }
+    // Added later: older files get the column, their earlier failures stay without detail.
+    if (!columns.some((c) => c.name === "last_error_detail")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN last_error_detail TEXT");
+    }
   }
 
   /**
@@ -449,8 +459,8 @@ export class WebhookQueue {
       if (row.admin_retries >= MAX_ADMIN_RETRIES) return { ok: false, reason: "retry_limit" };
       const changed = this.db
         .query(`UPDATE jobs SET status = 'pending', attempts = 0, next_attempt_at = ?,
-                started_at = NULL, finished_at = NULL, last_error = NULL, result = NULL,
-                admin_retries = admin_retries + 1
+                started_at = NULL, finished_at = NULL, last_error = NULL, last_error_detail = NULL,
+                result = NULL, admin_retries = admin_retries + 1
                 WHERE id = ? AND status IN ('dead', 'cancelled') AND publication_key IS NULL`)
         .run(Date.now(), jobId).changes;
       return changed ? { ok: true, previous: row.status } : { ok: false, reason: "not_retryable" };
@@ -459,8 +469,9 @@ export class WebhookQueue {
 
   /**
    * Record a job failure. Transient errors schedule a retry with backoff;
-   * terminal errors or exhausted attempts mark the job dead. Only the error
-   * category (and optional HTTP status) is persisted, never the raw message.
+   * terminal errors or exhausted attempts mark the job dead. The category (and
+   * optional HTTP status) goes to last_error, the redacted detail returned
+   * here to last_error_detail. It describes the last failed attempt only.
    * Jobs in 'publishing' status are NEVER retried: the GitHub createReview
    * outcome is uncertain and a blind repost could duplicate comments. The
    * exception is a PublicationRefusedError (nothing posted): the job then
@@ -469,28 +480,37 @@ export class WebhookQueue {
   fail(
     jobId: number,
     error: unknown,
-  ): { retry: boolean; dead: boolean; category: ErrorCategory; inactive?: boolean; refused?: boolean } {
+  ): {
+    retry: boolean;
+    dead: boolean;
+    category: ErrorCategory;
+    detail: ErrorDetail;
+    inactive?: boolean;
+    refused?: boolean;
+  } {
+    const detail = describeError(error);
     const job = this.db.query("SELECT * FROM jobs WHERE id = ?").get(jobId) as Record<string, unknown> | null;
-    if (!job) return { retry: false, dead: false, category: "unknown" };
+    if (!job) return { retry: false, dead: false, category: "unknown", detail };
     const currentStatus = job.status as JobStatus;
     // Cancelled or re-queued by an administrator while the worker was busy:
     // never overwrite that decision.
     if (currentStatus !== "running" && currentStatus !== "publishing") {
-      return { retry: false, dead: false, category: categorizeError(error).category, inactive: true };
+      return { retry: false, dead: false, category: categorizeError(error).category, detail, inactive: true };
     }
     const attempts = (job.attempts as number) ?? 0;
     const maxAttempts = (job.max_attempts as number) ?? this.maxAttempts;
     const { category, status } = categorizeError(error);
     const label = errorLabel(category, status);
+    const storedDetail = serializeErrorDetail(detail);
     const now = Date.now();
 
     // A publication with an unknown outcome is never retried: the comments may
     // be on GitHub already. Only a refusal proves that nothing was posted.
     if (currentStatus === "publishing" && !(error instanceof PublicationRefusedError)) {
       this.db
-        .query("UPDATE jobs SET finished_at = ?, last_error = ? WHERE id = ?")
-        .run(now, `publishing_uncertain:${label}`, jobId);
-      return { retry: false, dead: false, category };
+        .query("UPDATE jobs SET finished_at = ?, last_error = ?, last_error_detail = ? WHERE id = ?")
+        .run(now, `publishing_uncertain:${label}`, storedDetail, jobId);
+      return { retry: false, dead: false, category, detail };
     }
     // A refused publication leaves 'publishing' and its key: the revision may
     // be published again, by this job or another one.
@@ -499,10 +519,10 @@ export class WebhookQueue {
 
     if (!isTransientCategory(category) || attempts >= maxAttempts) {
       this.db
-        .query(`UPDATE jobs SET status = 'dead', finished_at = ?, last_error = ?, publication_key = NULL
-                WHERE id = ? AND status = ?`)
-        .run(now, stored, jobId, currentStatus);
-      return { retry: false, dead: true, category, ...(refused ? { refused } : {}) };
+        .query(`UPDATE jobs SET status = 'dead', finished_at = ?, last_error = ?, last_error_detail = ?,
+                publication_key = NULL WHERE id = ? AND status = ?`)
+        .run(now, stored, storedDetail, jobId, currentStatus);
+      return { retry: false, dead: true, category, detail, ...(refused ? { refused } : {}) };
     }
 
     let next = nextAttemptAt(attempts, this.baseBackoffMs, this.maxBackoffMs, now);
@@ -517,11 +537,11 @@ export class WebhookQueue {
     }
     this.db
       .query(
-        `UPDATE jobs SET status = 'pending', next_attempt_at = ?, last_error = ?, publication_key = NULL
-         WHERE id = ? AND status = ?`,
+        `UPDATE jobs SET status = 'pending', next_attempt_at = ?, last_error = ?, last_error_detail = ?,
+         publication_key = NULL WHERE id = ? AND status = ?`,
       )
-      .run(next, stored, jobId, currentStatus);
-    return { retry: true, dead: false, category, ...(refused ? { refused } : {}) };
+      .run(next, stored, storedDetail, jobId, currentStatus);
+    return { retry: true, dead: false, category, detail, ...(refused ? { refused } : {}) };
   }
 
   /** Refund the claim only if the daily limit blocked the first session. */
@@ -625,6 +645,7 @@ export class WebhookQueue {
       startedAt: row.started_at as number | null,
       finishedAt: row.finished_at as number | null,
       lastError: row.last_error as string | null,
+      lastErrorDetail: parseErrorDetail(row.last_error_detail),
       result: row.result as string | null,
       adminRetries: (row.admin_retries as number | undefined) ?? 0,
     };

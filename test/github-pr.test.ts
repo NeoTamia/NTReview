@@ -409,7 +409,7 @@ describe("reviewPullRequest", () => {
       const job = queue.claimNext()!;
       queue.markPublishing(job.id, "key");
       const before = Date.now();
-      expect(queue.fail(job.id, error)).toEqual({ retry: true, dead: false, category: "http_429", refused: true });
+      expect(queue.fail(job.id, error)).toEqual({ retry: true, dead: false, category: "http_429", refused: true, detail: expect.any(Object) });
       expect(queue.status(job.id)).toBe("pending");
       expect(queue.claimNext()).toBeNull(); // not before the delay
       const row = (queue as unknown as { db: { query: (q: string) => { get: () => unknown } } }).db
