@@ -14,6 +14,9 @@ import {
 } from "../src/github/queue.ts";
 import { readQueueView } from "../src/github/queue-view.ts";
 import { reviewFailure } from "../src/github/server.ts";
+import { gitEnv } from "../src/git.ts";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type { ReviewErrorCode, ReviewReport } from "../src/pipeline.ts";
 import type { PullRequestEvent } from "../src/github/webhook.ts";
 
@@ -530,6 +533,51 @@ describe("categories of identified failures", () => {
     // Without a stderr property, the lines after the command line are stderr.
     const merge = Object.assign(new Error("Command failed: git -C /srv/timeout/m.git merge-base 429 512\n"), { code: 1 });
     expect(categorizeError(merge)).toEqual({ category: "git" });
+  });
+
+  test("a lost link or a rate limit is retried, a refusal is not", () => {
+    const fetchError = (stderr: string) => {
+      const cmd = "git -C /srv/cache/octo/demo.git fetch --no-tags https://github.com/octo/demo.git +refs/pull/7/head:x";
+      return Object.assign(new Error(`Command failed: ${cmd}\n${stderr}`), { cmd, code: 128, killed: false, stderr });
+    };
+    const table: [string, string, boolean][] = [
+      ["error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429", "http_429", true],
+      ["fatal: unable to access 'u': The requested URL returned error: 429", "http_429", true],
+      ["remote: API rate limit exceeded\nfatal: unable to access 'u': The requested URL returned error: 403", "rate_limit", true],
+      ["ssh: connect to host github.com port 22: Network is unreachable", "network", true],
+      ["fatal: unable to access 'u': The requested URL returned error: 408", "network", true],
+      ["error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly", "network", true],
+      ["error: RPC failed; curl 18 transfer closed with outstanding read data remaining", "network", true],
+      ["fetch-pack: unexpected disconnect while reading sideband packet", "network", true],
+      ["fatal: unable to access 'u': The requested URL returned error: 502", "network", true],
+      ["fatal: unable to access 'u': The requested URL returned error: 403", "github_auth", false],
+      ["fatal: Authentication failed for 'https://github.com/octo/demo.git/'", "github_auth", false],
+      ["remote: Repository not found.", "github_not_found", false],
+      ["fatal: couldn't find remote ref refs/pull/7/head", "git", false],
+    ];
+    for (const [stderr, category, transient] of table) {
+      const actual = categorizeError(fetchError(stderr)).category;
+      expect([stderr, actual, isTransientCategory(actual)]).toEqual([stderr, category, transient]);
+    }
+  });
+
+  test("Git runs in the C locale, so its stderr can be read", async () => {
+    expect(gitEnv({ LC_ALL: "fr_FR.UTF-8", LANG: "fr_FR.UTF-8", GIT_TERMINAL_PROMPT: "0" }))
+      .toMatchObject({ LC_ALL: "C", LANG: "C", GIT_TERMINAL_PROMPT: "0" });
+    const saved = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG };
+    process.env.LC_ALL = "fr_FR.UTF-8";
+    process.env.LANG = "fr_FR.UTF-8";
+    try {
+      expect(gitEnv()).toMatchObject({ LC_ALL: "C", LANG: "C" });
+      const run = promisify(execFile);
+      const error = await run("git", ["-C", join(dir, "missing"), "status"], { env: gitEnv() }).catch((e: Error) => e);
+      expect(String((error as { stderr?: unknown }).stderr)).toMatch(/^fatal: cannot change to .*No such file or directory/);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
   test("the kind of the cause names protocol, JSON and file system errors", () => {

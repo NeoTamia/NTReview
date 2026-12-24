@@ -12,6 +12,7 @@
 // the global cap, and nothing here can enable publication or lift a quota.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { gitEnv } from "./git.ts";
 import { VIBE_MODEL_IDS } from "./provider.ts";
 
 const execFileAsync = promisify(execFile);
@@ -460,7 +461,7 @@ export async function loadRepoConfig(
   const { stdout: tree } = await execFileAsync(
     "git",
     ["-C", repo, "ls-tree", "-z", revision, "--", REPO_CONFIG_FILE],
-    { maxBuffer: 64 * 1024 },
+    { maxBuffer: 64 * 1024, env: gitEnv() },
   );
   const entry = tree.split("\0").find(Boolean);
   if (!entry) return { status: "absent", revision };
@@ -470,12 +471,13 @@ export async function loadRepoConfig(
     throw new RepoConfigError(["must be a regular file (symlinks and submodules are refused)"]);
   }
   const oid = match[3]!;
-  const { stdout: size } = await execFileAsync("git", ["-C", repo, "cat-file", "-s", oid]);
+  const { stdout: size } = await execFileAsync("git", ["-C", repo, "cat-file", "-s", oid], { env: gitEnv() });
   if (Number(size.trim()) > MAX_CONFIG_BYTES) {
     throw new RepoConfigError([`file larger than ${MAX_CONFIG_BYTES} bytes`]);
   }
   const { stdout: text } = await execFileAsync("git", ["-C", repo, "cat-file", "blob", oid], {
     maxBuffer: MAX_CONFIG_BYTES + 1024,
+    env: gitEnv(),
   });
   return { status: "loaded", revision, config: parseRepoConfig(text, limits) };
 }
