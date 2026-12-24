@@ -75,6 +75,9 @@ describe("references and links", () => {
     ["www.example.com/a_(b)", "`www.example.com/a_(b)`"],
     ["![x](https://t.example/p.png)", "`![x](https://t.example/p.png)`"],
     ["[click](https://evil.example)", "`[click](https://evil.example)`"],
+    // cmark-gfm links these, markdown-it does not.
+    ["see xmpp:@.evil.example/path", "see `xmpp:@.evil.example/path`"],
+    ["XMPP:a@b.co and mailto:foo@bar.com.", "`XMPP:a@b.co` and `mailto:foo@bar.com`."],
   ])("%j", (input, output) => {
     expect(inertMarkdown(input)).toBe(output);
     expectInert(inertMarkdown(input));

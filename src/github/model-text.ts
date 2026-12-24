@@ -68,7 +68,8 @@ const RENDERED = new Set(["suggestion", "math", "mermaid", "geojson", "topojson"
 const LABEL = /^[a-z0-9][\w+#.-]{0,31}$/i;
 /** Words, in prose: a URL never spans a space, `<`, `>` or `|`. */
 const WORD = /[^\s<>|]+/g;
-const LINK = /:\/\/|www\.|github\.com/i;
+/** A word GitHub may link: a URL, a www. or github.com address, a mailto: or xmpp: address. */
+const LINK = /:\/\/|www\.|github\.com|mailto:|xmpp:/i;
 /**
  * A mention (an at sign, also full width or small, and a user, team or
  * package name), an issue reference, or a GH- reference. A reference is taken
