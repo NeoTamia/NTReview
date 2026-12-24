@@ -555,6 +555,14 @@ describe("categories of identified failures", () => {
       ["remote: Repository not found.", "github_not_found", false],
       ["fatal: couldn't find remote ref refs/pull/7/head", "git", false],
     ];
+    // An empty stderr property: the lines after the command line are read instead.
+    const empty = Object.assign(fetchError(""), {
+      message: "Command failed: git fetch u\nfatal: unable to access 'u': Could not resolve host: github.com",
+    });
+    expect(categorizeError(empty)).toEqual({ category: "network" });
+    // An aborted Git command is a timeout, as before.
+    const aborted = Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR", cmd: "git -C m fetch" });
+    expect(categorizeError(aborted)).toEqual({ category: "timeout" });
     for (const [stderr, category, transient] of table) {
       const actual = categorizeError(fetchError(stderr)).category;
       expect([stderr, actual, isTransientCategory(actual)]).toEqual([stderr, category, transient]);
