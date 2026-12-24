@@ -183,3 +183,20 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   expect(reviews).toHaveLength(5); // never sent twice
   expect(await state.pendingPublication("octo/demo", 1)).toEqual({ headSha: next, lines: ["a.ts:1", "b.ts:1"] });
 });
+
+test("a dead job keeps its category, a redacted detail and logs the same line", async () => {
+  // Job 109: the only finding of the session lies outside the added lines.
+  const finding = { file: "a.ts", line: 5, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b" };
+  const { head, push } = await setup(false, finding);
+  const dead = await push("d1", head);
+  expect(dead.log).toBe(
+    "job 1: dead (invalid_submission) - ReviewFailedError [code=invalid_submission]: No valid finding submitted",
+  );
+  expect(dead.job).toMatchObject({
+    status: "dead",
+    error: "invalid_submission",
+    errorDetail: { name: "ReviewFailedError", message: "No valid finding submitted", code: "invalid_submission" },
+    canRetry: true,
+  });
+  expect(dead.report).toMatchObject({ status: "error", errorCode: "invalid_submission" });
+});

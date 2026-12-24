@@ -122,7 +122,7 @@ describe("session retry", () => {
       const queue = new WebhookQueue(":memory:");
       queue.enqueue("d", { action: "deep", requester: "a", number: 1, repoFullName: "o/r", installationId: 1 }, false);
       const job = queue.claimNext()!;
-      expect(queue.fail(job.id, error)).toEqual({ retry: false, dead: true, category: code });
+      expect(queue.fail(job.id, error)).toEqual({ retry: false, dead: true, category: code, detail: expect.any(Object) });
       expect(queue.claimNext()).toBeNull();
       // An administrator can still ask for it.
       expect(queue.retry(job.id).ok).toBe(true);

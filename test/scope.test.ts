@@ -249,7 +249,7 @@ describe("oversized diffs", () => {
       expect(isTransientCategory("diff_too_large")).toBe(false);
       const queue = new WebhookQueue(":memory:");
       queue.enqueue("d", { action: "deep", requester: "a", number: 1, repoFullName: "o/r", installationId: 1 }, false);
-      expect(queue.fail(queue.claimNext()!.id, error)).toEqual({ retry: false, dead: true, category: "diff_too_large" });
+      expect(queue.fail(queue.claimNext()!.id, error)).toEqual({ retry: false, dead: true, category: "diff_too_large", detail: expect.any(Object) });
       queue.close();
     }
     // A message quoting reviewed content never selects the category.

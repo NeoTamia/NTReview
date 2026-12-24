@@ -21,6 +21,7 @@ import { installationOctokit } from "./auth.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
 import type { ReviewReport } from "../pipeline.ts";
 import { PublicationRefusedError, WebhookQueue, type QueuedJob } from "./queue.ts";
+import { formatErrorDetail, type ErrorDetail } from "./error-detail.ts";
 import { COMMAND_EXPIRY_MS, QueueAdminChannel } from "./queue-admin.ts";
 import { ReviewStore } from "./store.ts";
 import { removeStaleTemporaries } from "../durable.ts";
@@ -173,6 +174,11 @@ export function reviewFailure(result: PullRequestResult): Error {
     code ? { code } : {},
     publication?.status !== undefined ? { status: publication.status } : {},
   );
+}
+
+/** " - <detail>" for a log line, already redacted by the queue. */
+function why(detail: ErrorDetail): string {
+  return ` - ${formatErrorDetail(detail)}`;
 }
 
 /**
@@ -422,15 +428,15 @@ export function createWebhookServer(
             } else {
               // The PR quota covers all revisions and never resets. A review
               // that needs more than a whole day would restart every day.
-              queue.fail(job.id, error);
-              log(`job ${job.id}: ${error.scope} quota too small for this review (${error.key}), terminal`);
+              const { detail } = queue.fail(job.id, error);
+              log(`job ${job.id}: ${error.scope} quota too small for this review (${error.key}), terminal${why(detail)}`);
             }
           } else {
-            const { retry, dead, category, refused } = queue.fail(job.id, error);
+            const { retry, dead, category, refused, detail } = queue.fail(job.id, error);
             const cause = refused ? `publication refused by GitHub, ${category}` : category;
-            if (dead) log(`job ${job.id}: dead (${cause})`);
-            else if (retry) log(`job ${job.id}: retry scheduled (${cause})`);
-            else log(`job ${job.id}: check publication manually (${category})`);
+            if (dead) log(`job ${job.id}: dead (${cause})${why(detail)}`);
+            else if (retry) log(`job ${job.id}: retry scheduled (${cause})${why(detail)}`);
+            else log(`job ${job.id}: check publication manually (${category})${why(detail)}`);
           }
         } finally {
           current = null;
