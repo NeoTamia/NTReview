@@ -3,8 +3,11 @@
 // the pull request and are untrusted: they are always shown as inline code,
 // with control, bidirectional and invisible characters replaced, so that a
 // name can neither format the review, nor mention someone, nor break out of
-// its line. Every text is cut on whole characters and kept well formed.
+// its line. Text written by models goes through model-text.ts, which leaves
+// no mention, reference, link, image or HTML. Every text is cut on whole
+// characters and kept well formed.
 import type { ReviewReport } from "../pipeline.ts";
+import { inertPieces, literalSpan, type Piece } from "./model-text.ts";
 
 type Finding = ReviewReport["findings"][number];
 
@@ -44,11 +47,25 @@ export function cutText(text: string, max: number): string {
 export function codeSpan(text: string): string {
   let safe = text.toWellFormed().replace(UNSAFE, "\ufffd");
   if (safe.length > MAX_NAME_LENGTH) safe = cutText(safe, MAX_NAME_LENGTH) + "...";
-  if (safe === "") safe = "\ufffd";
-  const longest = Math.max(0, ...(safe.match(/`+/g) ?? []).map((run) => run.length));
-  const fence = "`".repeat(longest + 1);
-  const pad = /^[` ]|[` ]$/.test(safe) ? " " : "";
-  return fence + pad + safe + pad + fence;
+  return literalSpan(safe === "" ? "\ufffd" : safe);
+}
+
+/**
+ * The longest prefix of `pieces` within `max` UTF-16 units, never cut inside
+ * an atomic piece: half a code span would leave its text outside code. The
+ * result must end the text, since a cut fence stays open.
+ */
+export function cutPieces(pieces: Piece[], max: number): string {
+  let out = "";
+  for (const piece of pieces) {
+    if (out.length + piece.text.length <= max) {
+      out += piece.text;
+      continue;
+    }
+    if (!piece.atomic) out += cutText(piece.text, max - out.length);
+    break;
+  }
+  return out;
 }
 
 export interface UnreviewedGroup {
@@ -89,29 +106,30 @@ export function formatComment(finding: Finding): string {
   return [
     "**NTReview** - finding confirmed by an independent verification session.",
     "",
-    findingText(finding),
+    findingPieces(finding).map((piece) => piece.text).join(""),
   ].join("\n").toWellFormed();
 }
 
-function findingText(finding: Finding): string {
+/** The model text of a finding, each field made inert on its own: an open fence ends with its field. */
+function findingPieces(finding: Finding): Piece[] {
+  const label = (text: string): Piece => ({ text, atomic: false });
   return [
-    finding.problem,
-    "",
-    `Example: ${finding.example}`,
-    "",
-    `Suggested fix: ${finding.suggestion}`,
-    "",
-    `Verification: ${finding.verification}`,
-  ].join("\n");
+    ...inertPieces(finding.problem),
+    label("\n\nExample: "),
+    ...inertPieces(finding.example),
+    label("\n\nSuggested fix: "),
+    ...inertPieces(finding.suggestion),
+    label("\n\nVerification: "),
+    ...inertPieces(finding.verification),
+  ];
 }
 
 /**
  * Body of the published review: the count, then the unreviewed files. With
  * `inline: false`, GitHub refused the inline comments and the findings are
  * written in the body instead. They come last, after the list of unreviewed
- * files, because their model text is not filtered: an HTML comment or an
- * unclosed code fence there can only hide what follows it. Only the findings
- * are cut to fit GitHub's limit.
+ * files, and only they are cut to fit GitHub's limit, never inside a code
+ * span.
  */
 export function reviewBody(report: ReviewReport, findings: Finding[], options = { inline: true }): string {
   const header = findings.length
@@ -120,13 +138,16 @@ export function reviewBody(report: ReviewReport, findings: Finding[], options = 
   const unreviewed = unreviewedSection(report);
   const head = [header, ...(unreviewed ? [unreviewed] : [])];
   if (options.inline || !findings.length) return head.join("\n\n").toWellFormed();
-  const texts = findings.map((f) => `#### ${codeSpan(`${f.file}:${f.line}`)}\n\n${findingText(f)}`);
+  const pieces = findings.flatMap((f, i): Piece[] => [
+    { text: `${i ? "\n\n" : ""}#### ${codeSpan(`${f.file}:${f.line}`)}\n\n`, atomic: true },
+    ...findingPieces(f),
+  ]);
   let notice = "GitHub refused the inline comments (HTTP 422), for example because a line is no longer " +
     "part of the diff. The findings follow.";
-  let rest = texts.join("\n\n").toWellFormed();
+  let rest = pieces.map((piece) => piece.text).join("");
   if ([...head, notice, rest].join("\n\n").length > MAX_BODY_LENGTH) {
     notice += " They are cut to fit GitHub's limit: the full text is in the NTReview report.";
-    rest = cutText(rest, MAX_BODY_LENGTH - [...head, notice, ""].join("\n\n").length);
+    rest = cutPieces(pieces, MAX_BODY_LENGTH - [...head, notice, ""].join("\n\n").length);
   }
   return [...head, notice, rest].join("\n\n");
 }

@@ -1,6 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { codeSpan, MAX_LISTED_FILES, reviewBody, unreviewedSection } from "../src/github/review-text.ts";
+import { inertMarkdown, inertPieces } from "../src/github/model-text.ts";
+import {
+  codeSpan,
+  cutPieces,
+  formatComment,
+  MAX_BODY_LENGTH,
+  MAX_LISTED_FILES,
+  reviewBody,
+  unreviewedSection,
+} from "../src/github/review-text.ts";
 import type { ReviewReport } from "../src/pipeline.ts";
+import { expectInert } from "./inert.ts";
 
 function report(diff: Partial<ReviewReport["diff"]>, unanchoredFiles?: string[]): ReviewReport {
   return {
@@ -89,5 +99,78 @@ describe("unreviewed files in the review body", () => {
       "- 1 file(s) deferred, every verification slot was already taken: " +
         "`x\ufffd\ufffd# @everyone see [here](https://evil.example)`",
     );
+  });
+});
+
+describe("model text sent to GitHub", () => {
+  const hostile = {
+    file: "src/a.ts",
+    line: 3,
+    problem: "@octocat look: #12 and https://github.com/o/r/issues/1 <!-- hidden -->",
+    example: "```ts\nunclosed @Override",
+    suggestion: "Ping @org/team ![x](https://t.example/p.png) [x](https://evil.example)",
+    verification: "owner/repo#4 GH-5 &#64;octocat <img src=x> $`@a`$",
+  };
+
+  test("an inline comment holds no mention, reference, link, image or HTML", () => {
+    const comment = formatComment(hostile);
+    expectInert(comment);
+    expect(comment).toStartWith("**NTReview** - finding confirmed by an independent verification session.\n\n");
+    expect(comment).toContain("`@octocat` look: `#12` and `https://github.com/o/r/issues/1` \\<!-- hidden -->");
+  });
+
+  test("a fence left open by one field is closed before the next label", () => {
+    expect(formatComment(hostile)).toContain("Example: \n```ts\nunclosed @Override\n```\n\nSuggested fix: ");
+  });
+
+  test("model text is made inert once, from the raw text", () => {
+    const finding = { ...hostile, problem: "a\\b", example: "c", suggestion: "d", verification: "e" };
+    expect(formatComment(finding)).toContain("\n\na\\\\b\n\nExample: c\n\n");
+    for (const field of ["problem", "example", "suggestion", "verification"] as const) {
+      expect(formatComment(hostile)).toContain(inertMarkdown(hostile[field]));
+    }
+  });
+
+  test("findings written in the body after a 422 are inert too", () => {
+    const body = reviewBody(report({ deferred: ["@x.ts"] }), [hostile, { ...hostile, line: 4 }], { inline: false });
+    expectInert(body);
+    expect(body).toContain("#### `src/a.ts:3`\n\n`@octocat` look");
+    expect(body).toContain("#### `src/a.ts:4`");
+  });
+
+  test("a cut at any length never leaves half a code span", () => {
+    const text = "see @a, `@b` and #1 ```\n@c\n``` then https://github.com/o/r/issues/1 and $`@d`$";
+    const pieces = inertPieces(text);
+    const full = pieces.map((piece) => piece.text).join("");
+    for (let max = 0; max <= full.length; max++) {
+      const cut = cutPieces(pieces, max);
+      expect(cut.length).toBeLessThanOrEqual(max);
+      expect(full.startsWith(cut)).toBe(true);
+      // A cut fence stays open to the end, which keeps its text code.
+      expectInert(cut, true);
+    }
+    expect(cutPieces(pieces, full.length)).toBe(full);
+  });
+
+  test("a body cut to fit GitHub's limit never ends inside a code span", () => {
+    // Every shift moves the cut by one character over spans of every kind.
+    const filler = "x".repeat(MAX_BODY_LENGTH - 600);
+    for (let shift = 0; shift < 400; shift += 3) {
+      const finding = {
+        ...hostile,
+        problem: "y".repeat(shift) + filler + " @octocat `@Override` #12".repeat(40),
+      };
+      const body = reviewBody(report({}), [finding], { inline: false });
+      expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+      expect(body).toContain("They are cut to fit GitHub's limit");
+      expectInert(body, true);
+    }
+  });
+
+  test("the local report keeps the raw model text", () => {
+    const finding = { ...hostile };
+    formatComment(finding);
+    reviewBody(report({}), [finding], { inline: false });
+    expect(finding).toEqual(hostile);
   });
 });
