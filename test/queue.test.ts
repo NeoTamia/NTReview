@@ -12,6 +12,8 @@ import {
   PublicationRefusedError,
 } from "../src/github/queue.ts";
 import { readQueueView } from "../src/github/queue-view.ts";
+import { reviewFailure } from "../src/github/server.ts";
+import type { ReviewErrorCode, ReviewReport } from "../src/pipeline.ts";
 import type { PullRequestEvent } from "../src/github/webhook.ts";
 
 let dir: string;
@@ -315,5 +317,70 @@ describe("nextAttemptAt", () => {
     // Second attempt has higher cap than first.
     expect(second - now).toBeLessThanOrEqual(2000);
     expect(first - now).toBeLessThanOrEqual(1000);
+  });
+});
+
+describe("categories of identified failures", () => {
+  const gitError = (stderr: string, extra: Record<string, unknown> = {}) =>
+    Object.assign(new Error(`Command failed: git -C /m.git fetch --no-tags https://github.com/o/r.git\n${stderr}`), {
+      cmd: "git -C /m.git fetch --no-tags https://github.com/o/r.git",
+      code: 128,
+      ...extra,
+    });
+
+  test("review error codes are terminal categories of their own", () => {
+    const codes: ReviewErrorCode[] = [
+      "invalid_submission", "missing_submission", "invalid_verdict", "model_stopped", "repo_config", "git",
+    ];
+    for (const code of codes) {
+      const error = reviewFailure({ status: "error", reason: "x", report: { errorCode: code } as ReviewReport });
+      expect(categorizeError(error)).toEqual({ category: code });
+      expect(isTransientCategory(code)).toBe(false);
+    }
+    // A Git object missing before the review, without any report.
+    expect(categorizeError(reviewFailure({ status: "error", reason: "head object unavailable", errorCode: "git" })))
+      .toEqual({ category: "git" });
+  });
+
+  test("a failed Git command is transient only when the link broke", () => {
+    expect(categorizeError(gitError("fatal: not a valid object name"))).toEqual({ category: "git" });
+    expect(categorizeError(gitError("fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host")))
+      .toEqual({ category: "network" });
+    expect(categorizeError(gitError("", { killed: true, signal: "SIGTERM", code: null }))).toEqual({ category: "timeout" });
+    expect(categorizeError(gitError("remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found")))
+      .toEqual({ category: "github_not_found" });
+    expect(categorizeError(gitError("fatal: could not read Username for 'https://github.com'")))
+      .toEqual({ category: "github_auth" });
+    expect(categorizeError(new Error("git cat-file exited with code 128"))).toEqual({ category: "git" });
+    expect(isTransientCategory("git")).toBe(false);
+  });
+
+  test("the kind of the cause names protocol, JSON and file system errors", () => {
+    const failed = (cause: unknown) => Object.assign(new Error("Review session failed (m): oops"), { name: "ReviewFailedError", cause });
+    expect(categorizeError(failed({ name: "RequestError", code: -32603 }))).toEqual({ category: "acp_protocol" });
+    expect(categorizeError(failed({ name: "SyntaxError" }))).toEqual({ category: "parse_error" });
+    expect(categorizeError(failed({ name: "Error", code: "ENOSPC" }))).toEqual({ category: "filesystem" });
+    expect(categorizeError(failed({ name: "Error" }))).toEqual({ category: "review_failed" });
+    expect(categorizeError(new SyntaxError("Unexpected token"))).toEqual({ category: "parse_error" });
+    expect(categorizeError(Object.assign(new Error("EACCES: permission denied, open '/x'"), { code: "EACCES" })))
+      .toEqual({ category: "filesystem" });
+    for (const category of ["acp_protocol", "parse_error", "filesystem", "review_failed"] as const) {
+      expect(isTransientCategory(category)).toBe(false);
+    }
+  });
+
+  test("existing categories keep winning over the new ones", () => {
+    const failed = (message: string, cause?: unknown) =>
+      Object.assign(new Error(message), { name: "ReviewFailedError", ...(cause ? { cause } : {}) });
+    expect(categorizeError(failed("Review session failed (m): ACP connection closed (vibe-acp exited with code 1)")))
+      .toEqual({ category: "vibe_acp" });
+    expect(categorizeError(failed("Review session failed (m): Session stopped: cancelled"))).toEqual({ category: "vibe_acp" });
+    expect(categorizeError(failed("Review session failed (m): rate limit reached", { name: "RequestError", code: -32000 })))
+      .toEqual({ category: "rate_limit" });
+    expect(categorizeError(failed("Unexpected ACP model: x"))).toEqual({ category: "terminal" });
+    expect(categorizeError(gitError("fatal: early eof", { status: 500 }))).toEqual({ category: "http_5xx", status: 500 });
+    // Nothing identifies these.
+    expect(categorizeError(new Error("Bad repository name: x"))).toEqual({ category: "unknown" });
+    expect(categorizeError("thrown string")).toEqual({ category: "unknown" });
   });
 });

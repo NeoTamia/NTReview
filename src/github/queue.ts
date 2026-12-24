@@ -13,6 +13,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { isGitFailure } from "../git.ts";
 import type { ReviewErrorCode } from "../pipeline.ts";
 import type { PullRequestEvent } from "./webhook.ts";
 
@@ -77,6 +78,10 @@ export type ErrorCategory =
   | "quota_exhausted"
   | ReviewErrorCode
   | "terminal"
+  | "acp_protocol"
+  | "parse_error"
+  | "filesystem"
+  | "review_failed"
   | "unknown";
 
 /**
@@ -88,12 +93,56 @@ const REVIEW_STOPS: Record<ReviewErrorCode, true> = {
   diff_too_large: true,
   session_timeout: true,
   review_deadline: true,
+  invalid_submission: true,
+  missing_submission: true,
+  invalid_verdict: true,
+  model_stopped: true,
+  repo_config: true,
+  git: true,
 };
+
+/** File system errno codes: the disk, a permission or a missing path. */
+const FS_CODES = new Set([
+  "ENOENT", "EACCES", "EPERM", "ENOSPC", "EROFS", "EEXIST", "EISDIR", "ENOTDIR", "ENOTEMPTY",
+  "EMFILE", "ENFILE", "EBUSY", "EDQUOT", "EIO",
+]);
+
+/**
+ * Failed Git command outside the review (fetch, merge-base): a lost link is
+ * transient, a refused access or a missing repository is not.
+ */
+function gitCategory(error: Error): ErrorCategory {
+  const msg = error.message.toLowerCase();
+  if (/returned error: 40[13]|authentication failed|could not read username/.test(msg)) {
+    return "github_auth";
+  }
+  if (/returned error: 404|repository '.*' not found|repository not found/.test(msg)) return "github_not_found";
+  if ((error as { killed?: unknown }).killed === true) return "timeout";
+  if (/could not resolve host|unable to access|failed to connect|connection (timed out|refused|reset)|operation timed out|early eof|remote end hung up|\b(tls|ssl|gnutls)\b|returned error: 5\d\d/.test(msg)) {
+    return "network";
+  }
+  return "git";
+}
+
+/**
+ * Category from the kind of error, for what the message heuristics do not
+ * recognize. A failed review carries the class name and code of its cause.
+ */
+function causeCategory(error: Error): ErrorCategory | undefined {
+  if (isGitFailure(error)) return gitCategory(error);
+  const review = error.name === "ReviewFailedError";
+  const cause = (review ? error.cause : error) as { name?: unknown; code?: unknown } | undefined;
+  if (cause?.name === "RequestError") return "acp_protocol";
+  if (cause?.name === "SyntaxError") return "parse_error";
+  if (typeof cause?.code === "string" && FS_CODES.has(cause.code)) return "filesystem";
+  return review ? "review_failed" : undefined;
+}
 
 /**
  * Classify an error into a compact category. Reads error.status (Octokit
- * errors carry it) before falling back to message heuristics. The raw message
- * is never persisted - only the category and optional HTTP status code.
+ * errors carry it) and the review errorCode before the message heuristics,
+ * then the kind of error (Git command, JSON-RPC, JSON, file system, failed
+ * review). "unknown" is left for a thrown value nothing identifies.
  */
 export function categorizeError(error: unknown): { category: ErrorCategory; status?: number } {
   // Octokit / RequestError carries a numeric status.
@@ -150,7 +199,7 @@ export function categorizeError(error: unknown): { category: ErrorCategory; stat
   }
   if (/\b429\b/.test(msg)) return { category: "http_429" };
   if (/\b5\d\d\b/.test(msg)) return { category: "http_5xx" };
-  return { category: "unknown" };
+  return { category: causeCategory(error) ?? "unknown" };
 }
 
 /**

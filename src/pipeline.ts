@@ -11,6 +11,7 @@ import { changedFlagContext, relatedTestExcerpts } from "./evidence.ts";
 import {
   DiffTooLargeError,
   diffRevisions,
+  isGitFailure,
   parseDiff,
   readSnapshot,
   resolveRevision,
@@ -222,11 +223,41 @@ export interface ReviewReport {
   error?: string;
   /** Stable machine-readable cause, used by the queue instead of the message. */
   errorCode?: ReviewErrorCode;
+  /** Class name and code of the error behind `error`, when one was thrown. Never its message. */
+  errorCause?: { name: string; code?: string | number };
 }
 
-/** Causes the queue must never retry by itself. */
-export const REVIEW_ERROR_CODES = ["diff_too_large", "session_timeout", "review_deadline"] as const;
+/**
+ * Causes the queue must never retry by itself: a new attempt would start again
+ * from the first session and most likely stop at the same point.
+ * - diff_too_large: the diff does not fit in the session caps.
+ * - session_timeout, review_deadline: a session or the whole job ran out of time.
+ * - invalid_submission: every finding of a review session was invalid (outside
+ *   the added lines, malformed) or its submissions contradicted each other.
+ * - missing_submission: a review session ended without any submission.
+ * - invalid_verdict: a verification returned no verdict or an invalid one.
+ * - model_stopped: the model stopped for another reason than the end of its
+ *   turn (refusal, token limit). A cancelled turn stays a transient vibe_acp.
+ * - repo_config: the .ntreview.yml of the base branch is invalid or ignored
+ *   paths reached the diff.
+ * - git: a local Git command failed or a revision cannot be resolved.
+ */
+export const REVIEW_ERROR_CODES = [
+  "diff_too_large",
+  "session_timeout",
+  "review_deadline",
+  "invalid_submission",
+  "missing_submission",
+  "invalid_verdict",
+  "model_stopped",
+  "repo_config",
+  "git",
+] as const;
 export type ReviewErrorCode = (typeof REVIEW_ERROR_CODES)[number];
+
+function isReviewErrorCode(value: unknown): value is ReviewErrorCode {
+  return REVIEW_ERROR_CODES.some((c) => c === value);
+}
 
 class ReviewStoppedError extends Error {
   constructor(readonly code: ReviewErrorCode, message: string) {
@@ -244,10 +275,22 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function fail(report: ReviewReport, error: string, cause?: unknown): ReviewReport {
-  const code = (cause as { code?: unknown } | undefined)?.code;
-  const known = REVIEW_ERROR_CODES.find((c) => c === code);
+/**
+ * Mark the report as failed. The code comes from `code`, else from the cause
+ * (its own known code, or "git" for a failed Git command). Only the class name
+ * and the code of the cause are recorded, never its message.
+ */
+function fail(report: ReviewReport, error: string, cause?: unknown, code?: ReviewErrorCode): ReviewReport {
+  const own = (cause as { code?: unknown } | undefined)?.code;
+  const known = code ?? (isReviewErrorCode(own) ? own : isGitFailure(cause) ? "git" : undefined);
   if (known) report.errorCode = known;
+  if (cause instanceof Error) {
+    const name = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(cause.name) ? cause.name : "Error";
+    const causeCode = typeof own === "number" && Number.isFinite(own)
+      ? own
+      : typeof own === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(own) ? own : undefined;
+    report.errorCause = { name, ...(causeCode !== undefined ? { code: causeCode } : {}) };
+  }
   report.status = "error";
   report.error = error;
   report.findings = [];
@@ -400,7 +443,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       baseSha = await resolveRevision(options.repo, options.base);
       headSha = await resolveRevision(options.repo, options.head);
     } catch (error) {
-      return fail(report, `Cannot resolve revisions: ${message(error)}`);
+      return fail(report, `Cannot resolve revisions: ${message(error)}`, error, "git");
     }
     report.base = baseSha;
     report.head = headSha;
@@ -416,7 +459,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           ? await resolveRevision(options.repo, options.repoConfig.revision)
           : baseSha;
       } catch (error) {
-        return fail(report, `Cannot resolve configuration revision: ${message(error)}`);
+        return fail(report, `Cannot resolve configuration revision: ${message(error)}`, error, "git");
       }
       try {
         const loaded = await loadRepoConfig(options.repo, revision, {
@@ -427,8 +470,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         report.repoConfig = { status: loaded.status, revision };
       } catch (error) {
         report.repoConfig = { status: "invalid", revision };
-        if (error instanceof RepoConfigError) return fail(report, error.message);
-        return fail(report, `Cannot read repository configuration: ${message(error)}`);
+        if (error instanceof RepoConfigError) return fail(report, error.message, error, "repo_config");
+        return fail(report, `Cannot read repository configuration: ${message(error)}`, error);
       }
     }
     if (repoConfig) {
@@ -457,7 +500,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     const parsed = parseDiff(diff.text);
     // Defense in depth: Git and the local matcher must agree on exclusions.
     if ([...parsed.files, ...parsed.changes.keys()].some(ignored)) {
-      return fail(report, "Ignored path present in the diff; review refused");
+      return fail(report, "Ignored path present in the diff; review refused", undefined, "repo_config");
     }
     report.diff = {
       files: parsed.files,
@@ -699,7 +742,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           fresh.push(finding);
         }
         report.review.candidates = [...carried, ...fresh];
-        if (!valid) return fail(report, "No valid finding submitted");
+        if (!valid) return fail(report, "No valid finding submitted", undefined, "invalid_submission");
       }
     }
     const kept = fresh.slice(0, freshSlots);
@@ -764,6 +807,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         return fail(
           report,
           `Verification returned an invalid verdict for ${finding.file}:${finding.line}. No finding retained.`,
+          undefined,
+          "invalid_verdict",
         );
       }
       const value: Verdict = verdict.value.verdict === "confirm" && verdict.value.evidence !== "direct"

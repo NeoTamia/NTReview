@@ -109,7 +109,7 @@ export interface AcpHandle {
   /**
    * Sends the prompt; this is the only call that invokes the model.
    * Returns the stop reason and, when the server reports it, the per-turn
-   * token usage (PromptResponse.usage — a delta, not a cumulative counter).
+   * token usage (PromptResponse.usage: a delta, not a cumulative counter).
    */
   prompt(text: string): Promise<{ stopReason: string | null; usage?: SessionUsage }>;
   readonly lastUsage?: SessionUsage;
@@ -240,7 +240,7 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
         const raw = result as { stopReason: string | null; usage?: unknown };
         let usage: SessionUsage | undefined;
         if (raw.usage && typeof raw.usage === "object") {
-          // usageFromAcp returns null for missing/malformed data — explicitly
+          // usageFromAcp returns null for missing/malformed data, explicitly
           // unknown, never invented zeros.
           usage = usageFromAcp(raw.usage as Parameters<typeof usageFromAcp>[0]) ?? undefined;
         }
@@ -324,6 +324,12 @@ export async function readBudgetWithoutPrompt(
   }
 }
 
+/** Session outcome error; the code becomes the report errorCode (see REVIEW_ERROR_CODES). */
+function sessionError(message: string, code?: string): Error {
+  const error = new Error(message);
+  return code ? Object.assign(error, { code }) : error;
+}
+
 export class VibeAcpProvider implements ReviewProvider {
   readonly id = "vibe-acp";
 
@@ -352,14 +358,17 @@ export class VibeAcpProvider implements ReviewProvider {
           if (budget) req.onBudget(budget);
         }
       }
-      if (result.stopReason !== "end_turn")
-        throw new Error(`Session stopped: ${result.stopReason}`);
+      if (result.stopReason !== "end_turn") {
+        // A cancelled turn or the turn limit may pass on a new attempt (vibe_acp).
+        const transient = result.stopReason === "cancelled" || result.stopReason === "max_turn_requests";
+        throw sessionError(`Session stopped: ${result.stopReason}`, transient ? undefined : "model_stopped");
+      }
       const submissions = await readJsonl(join(req.workDir, "submissions.jsonl"));
       const trace = (await readJsonl(join(req.workDir, "trace.jsonl"))) as TraceEntry[];
       if (req.mode === "review") {
-        if (!submissions.length) throw new Error("Missing review submission");
+        if (!submissions.length) throw sessionError("Missing review submission", "missing_submission");
         if (submissions.some((s) => s === null)) {
-          if (submissions.length !== 1) throw new Error("Contradictory review submissions");
+          if (submissions.length !== 1) throw sessionError("Contradictory review submissions", "invalid_submission");
           return { model: req.model, submissions: [], trace, sessionId: handle.sessionId, usage: result.usage };
         }
       }

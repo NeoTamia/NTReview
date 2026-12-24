@@ -153,9 +153,10 @@ export interface WebhookServerOptions {
 }
 
 /**
- * Error handed to the queue for a failed review, with its stable cause. A
- * refused publication becomes a PublicationRefusedError: the job may then
- * leave 'publishing'. A failed publication keeps its HTTP status for the label.
+ * Error handed to the queue for a failed review, with its stable cause: the
+ * errorCode as `code`, the class name and code of the original error as
+ * `cause`. A refused publication becomes a PublicationRefusedError: the job may
+ * then leave 'publishing'. A failed publication keeps its HTTP status for the label.
  */
 export function reviewFailure(result: PullRequestResult): Error {
   const message = result.reason ?? "review failed";
@@ -165,9 +166,11 @@ export function reviewFailure(result: PullRequestResult): Error {
   }
   const error = new Error(message);
   error.name = "ReviewFailedError";
+  const code = result.errorCode ?? result.report?.errorCode;
+  if (result.report?.errorCause) error.cause = result.report.errorCause;
   return Object.assign(
     error,
-    result.report?.errorCode ? { code: result.report.errorCode } : {},
+    code ? { code } : {},
     publication?.status !== undefined ? { status: publication.status } : {},
   );
 }
