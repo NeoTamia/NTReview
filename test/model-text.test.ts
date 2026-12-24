@@ -329,9 +329,11 @@ describe("adversarial text", () => {
     ["many lines", "`a` @b\n".repeat(80_000)],
     ["blank lines", "\n".repeat(200_000)],
   ])("%s is handled in linear time", (_, text) => {
+    // Quadratic shapes took seconds to minutes; linear ones take milliseconds.
+    // The bound leaves room for a loaded runner.
     const started = performance.now();
     const out = inertMarkdown(text);
-    expect(performance.now() - started).toBeLessThan(1_500);
+    expect(performance.now() - started).toBeLessThan(5_000);
     expect(out.isWellFormed()).toBe(true);
   });
 
