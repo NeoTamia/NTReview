@@ -551,6 +551,13 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       routing.changedLines = reviewSize(new Map([...parsed.changes].filter(([path]) => sent.has(path))));
       // Pending files left without a batch were not read, whatever the reason.
       for (const { path } of pending) if (!sent.has(path)) uncovered.add(path);
+      // Besides omitted lock files, these are deletions or binary files of an
+      // oversized diff whose only added lines are in lock files: name them.
+      const unsent = pending.map((s) => s.path).filter((path) => path !== "" && !sent.has(path) && !unread.has(path));
+      if (unsent.length) {
+        const known = report.incremental!.unanchoredFiles ?? [];
+        report.incremental!.unanchoredFiles = [...new Set([...known, ...unsent])];
+      }
       report.incremental!.carriedFindings = carried.length;
     }
     for (const path of omitted) uncovered.add(path);

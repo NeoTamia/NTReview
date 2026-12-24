@@ -7,6 +7,7 @@ import type { Finding } from "../src/findings.ts";
 import { diffRevisions, parseDiff, splitDiff, survivingLines } from "../src/git.ts";
 import { categorizeError, isTransientCategory, WebhookQueue } from "../src/github/queue.ts";
 import { loadSavedReport, reviewFailure } from "../src/github/server.ts";
+import { unreviewedFiles } from "../src/github/review-text.ts";
 import { QuotaExceededError } from "../src/metering.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "../src/pipeline.ts";
 import type { ProviderSessionRequest } from "../src/provider.ts";
@@ -443,6 +444,18 @@ describe("incremental reviews", () => {
     const alone = await makeRepo({}, { "bun.lock": bulk("lock", MAX_SESSION_DIFF_CHARS + 1000) });
     const refused = await review({ repo: alone.dir, base: alone.base, head: alone.head }, {});
     expect(refused.report.errorCode).toBe("diff_too_large");
+  });
+
+  test("deletions beside an oversized lock file are named as unread", async () => {
+    const { dir, base, previousReport } = await firstReview();
+    const head = await commit(dir, { "bun.lock": bulk("lock", MAX_SESSION_DIFF_CHARS + 1000), "base.ts": null });
+    const { report, reviews } = await review({ repo: dir, base, head, previousReport }, { verify: CONFIRM });
+    expect(report.status).toBe("ok");
+    expect(reviews).toHaveLength(0);
+    expect(report.diff.omitted).toEqual(["bun.lock"]);
+    expect(report.incremental).toMatchObject({ mode: "incremental", unanchoredFiles: ["base.ts"] });
+    expect(report.coverage!.files).not.toContain("base.ts");
+    expect(unreviewedFiles(report).map((g) => g.files)).toEqual([["bun.lock"], ["base.ts"]]);
   });
 
   test("rejected and unverified candidates are verified again, after the findings", async () => {
