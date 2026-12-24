@@ -1450,6 +1450,20 @@ function queueErrorDetailText(detail) {
   return text;
 }
 
+/**
+ * Why the failure details are hidden, and how to show them. Behind Docker no
+ * request is local: only the administrator secret shows them.
+ */
+function queueDetailsHint(admin) {
+  const base = "Le détail des échecs est réservé à la machine locale et aux administrateurs.";
+  if (!admin || !admin.tokenConfigured) {
+    return base + " Pour l’afficher ici, notamment avec Docker Compose, configurez NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE " +
+      "(fichier 0600 d’au moins 32 caractères, voir deploy/README.md), redémarrez le dashboard puis connectez-vous.";
+  }
+  if (admin.tokenLogin) return base + " Connectez-vous avec le secret administrateur ci-dessus pour l’afficher.";
+  return base + " Connectez-vous avec le secret administrateur par une adresse HTTPS pour l’afficher.";
+}
+
 /** Rows where the detail still describes the current state: failed, retrying or uncertain. */
 const QUEUE_DETAIL_STATUSES = { dead: true, pending: true, publishing: true };
 
@@ -1561,9 +1575,7 @@ async function renderQueue(epoch) {
     }
     html += "</tbody></table></div>";
     html += '<p class="text-faint">' + esc(data.jobs.length) + " job(s) affiché(s), au plus " + esc(data.limit) + ". Actualisation automatique toutes les 10 s.</p>";
-    if (data.detailsHidden) {
-      html += '<p class="text-faint">Le détail des échecs est réservé à la machine locale et aux administrateurs.</p>';
-    }
+    if (data.detailsHidden) html += '<p class="text-faint">' + esc(queueDetailsHint(admin)) + "</p>";
   }
   if (data.commands && data.commands.length) {
     html += '<div class="detail-section"><h3>Demandes récentes</h3>';
