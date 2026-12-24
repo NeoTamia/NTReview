@@ -131,6 +131,8 @@ function summarize(report: ReviewReport): string {
     `status: ${report.status}`,
     `revisions: ${short(report.base)}..${short(report.head)}`,
     `diff: ${report.diff.files.length} file(s), ${report.diff.addedLines} added line(s)${report.diff.truncated ? " (truncated)" : ""}`,
+    ...(report.diff.batches ? [`batches: ${report.diff.batches} session(s) per pass`] : []),
+    ...(report.diff.omitted ? [`not reviewed (oversized diff): ${report.diff.omitted.join(", ")}`] : []),
     `routing: ${report.review.routing.changedLines} changed line(s), second pass: ${report.review.routing.secondPass ?? "none"}` +
       (report.review.routing.secondPassSkipped ? ` (skipped: ${report.review.routing.secondPassSkipped})` : ""),
     `repository config: ${report.repoConfig?.status ?? "n/a"}`,

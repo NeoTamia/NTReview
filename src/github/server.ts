@@ -18,7 +18,8 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { installationOctokit } from "./auth.ts";
-import { reviewPullRequest } from "./pr.ts";
+import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
+import type { ReviewReport } from "../pipeline.ts";
 import { WebhookQueue, type QueuedJob } from "./queue.ts";
 import { COMMAND_EXPIRY_MS, QueueAdminChannel } from "./queue-admin.ts";
 import { ReviewStore } from "./store.ts";
@@ -129,6 +130,30 @@ export interface WebhookServerOptions {
   adminPollMs?: number;
 }
 
+/** Error handed to the queue for a failed review, with its stable cause. */
+export function reviewFailure(result: PullRequestResult): Error {
+  const error = new Error(result.reason ?? "review failed");
+  error.name = "ReviewFailedError";
+  return Object.assign(error, result.report?.errorCode ? { code: result.report.errorCode } : {});
+}
+
+/**
+ * Successful report saved for a head, the deep one first since it is the most
+ * complete. Null when missing or unreadable: the review is then a full one.
+ */
+export async function loadSavedReport(dir: string, number: number, head: string): Promise<ReviewReport | null> {
+  for (const suffix of ["-deep", ""]) {
+    try {
+      const text = await readFile(join(dir, `${number}-${head}${suffix}.json`), "utf8");
+      const report = JSON.parse(text) as ReviewReport;
+      if (report.status === "ok" && report.head === head) return report;
+    } catch {
+      // Try the next file.
+    }
+  }
+  return null;
+}
+
 /**
  * Process one queued job. Returns a compact result label for persistence.
  * Handles result objects with status="error" (not just thrown exceptions).
@@ -167,6 +192,7 @@ async function defaultHandleJob(
   );
   const store = new ReviewStore(config.statePath);
   const startTime = Date.now() / 1000;
+  const reportDir = join(config.cacheDir, "reports", owner, repo);
 
   // Publication requires BOTH the job's captured publish mode AND the
   // current config. A dry-run job enqueued before NTREVIEW_PUBLISH=1 was set
@@ -197,10 +223,9 @@ async function defaultHandleJob(
       },
       assertActive: context.assertActive,
       saveReport: async (report) => {
-        const dir = join(config.cacheDir, "reports", owner, repo);
-        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await mkdir(reportDir, { recursive: true, mode: 0o700 });
         const suffix = event.action === "deep" ? "-deep" : "";
-        const output = join(dir, `${event.number}-${report.head}${suffix}.json`);
+        const output = join(reportDir, `${event.number}-${report.head}${suffix}.json`);
         await writeFile(output, JSON.stringify(report, null, 2), { mode: 0o600 });
         const endTime = Date.now() / 1000;
         const timing = {
@@ -215,6 +240,9 @@ async function defaultHandleJob(
           { mode: 0o600 },
         );
       },
+      ...(event.action === "synchronize"
+        ? { loadReport: (head: string) => loadSavedReport(reportDir, event.number, head) }
+        : {}),
       // Called immediately before the GitHub createReview call so the queue
       // can persist the 'publishing' status. On crash recovery, publishing
       // jobs are NOT replayed (uncertain outcome, no blind repost).
@@ -234,11 +262,7 @@ async function defaultHandleJob(
 
   // Handle result objects with error status. QuotaExceededError propagates
   // from the pipeline. Classify other failures using the queue retry policy.
-  if (result.status === "error") {
-    const err = new Error(result.reason ?? "review failed");
-    err.name = "ReviewFailedError";
-    throw err;
-  }
+  if (result.status === "error") throw reviewFailure(result);
   return result.status;
 }
 

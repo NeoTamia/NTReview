@@ -10,6 +10,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Octokit } from "@octokit/rest";
+import { survivingLines } from "../git.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
 import type { ReviewStore } from "./store.ts";
 
@@ -36,6 +37,8 @@ export interface GitHubReviewDeps {
   fetchRefs?: (mirror: string, refspecs: string[], url: string, token?: string) => Promise<void>;
   hasObject?: (mirror: string, sha: string) => Promise<boolean>;
   saveReport?: (report: ReviewReport) => Promise<void>;
+  /** Saved report of an earlier head, for an incremental review. Null when absent. */
+  loadReport?: (headSha: string) => Promise<ReviewReport | null>;
   /**
    * Called immediately before the GitHub createReview call. The webhook queue
    * uses this to persist a 'publishing' status so a crash mid-publication is
@@ -110,6 +113,21 @@ function formatComment(finding: ReviewReport["findings"][number]): string {
   ].join("\n");
 }
 
+/**
+ * Lines commented on an earlier head, renumbered for the new one. A line
+ * modified since then is forgotten: a finding on it is a new comment. When Git
+ * cannot compare the heads, the old numbers stay, because missing a comment is
+ * better than posting it twice.
+ */
+async function publishedOn(mirror: string, from: string, to: string, lines: string[] = []): Promise<string[]> {
+  if (from === to || lines.length === 0) return lines;
+  try {
+    return [...(await survivingLines(mirror, from, to, lines)).values()];
+  } catch {
+    return lines;
+  }
+}
+
 export async function reviewPullRequest(
   deps: GitHubReviewDeps,
   ref: PullRequestRef | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string }),
@@ -176,8 +194,13 @@ export async function reviewPullRequest(
   const repoConfig = deps.reviewOptions?.repoConfig === false
     ? false
     : { ...deps.reviewOptions?.repoConfig, revision: `refs/ntreview/pr-${ref.number}-base` };
+  // The store only records successful reviews, so its head is the reference.
+  const previousReport = previous && !deep && !sameRevision
+    ? await deps.loadReport?.(previous.headSha)
+    : undefined;
   const report = await runReviewFn({
     ...deps.reviewOptions,
+    ...(previousReport ? { previousReport } : {}),
     repoConfig,
     deep,
     repo: mirror,
@@ -200,8 +223,10 @@ export async function reviewPullRequest(
     return { status: "stale", reason: "pull request changed during review" };
   }
   deps.assertActive?.();
-  // Upgrading a normal review must not repost its inline comments.
-  const posted = new Set(sameRevision ? previous.publishedLines : []);
+  // Neither a deep upgrade nor a new push may repost an inline comment.
+  const posted = new Set(
+    previous ? await publishedOn(mirror, previous.headSha, headSha, previous.publishedLines) : [],
+  );
   const anchor = (f: ReviewReport["findings"][number]) => `${f.file}:${f.line}`;
   const fresh = report.findings.filter((f) => !posted.has(anchor(f)));
   if (deps.publish && fresh.length > 0) {
@@ -236,7 +261,7 @@ export async function reviewPullRequest(
     headSha,
     baseSha,
     deps.publish,
-    (deep && !report.review.routing.secondPassSkipped) || report.review.passes.length > 1,
+    !report.review.routing.secondPassSkipped && (deep || report.review.passes.length > 1),
     [...posted],
   );
   if (!deps.publish) {

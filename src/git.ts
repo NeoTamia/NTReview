@@ -40,9 +40,24 @@ export async function resolveRevision(repo: string, rev: string): Promise<string
   return sha;
 }
 
+/** The diff cannot be reviewed within the session caps. Never retried. */
+export class DiffTooLargeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DiffTooLargeError";
+  }
+}
+
 export interface DiffResult {
   text: string;
   truncated: boolean;
+}
+
+// Only exclusion pathspecs built by repo-config.ts are accepted.
+function assertPathspecs(pathspecs: string[]): void {
+  for (const spec of pathspecs) {
+    if (!/^:\(exclude,glob\)[A-Za-z0-9._@+*?/-]+$/.test(spec)) throw new Error("Invalid pathspec");
+  }
 }
 
 /** Unified diff between two resolved commits, capped in size. */
@@ -55,10 +70,7 @@ export async function diffRevisions(
 ): Promise<DiffResult> {
   assertRevision(base);
   assertRevision(head);
-  // Only exclusion pathspecs built by repo-config.ts are accepted here.
-  for (const spec of pathspecs) {
-    if (!/^:\(exclude,glob\)[A-Za-z0-9._@+*?/-]+$/.test(spec)) throw new Error("Invalid pathspec");
-  }
+  assertPathspecs(pathspecs);
   const { stdout } = await execFileAsync(
     "git",
     gitArgs(repo, [
@@ -74,7 +86,10 @@ export async function diffRevisions(
       ...pathspecs,
     ]),
     { maxBuffer: MAX_BUFFER },
-  );
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+    throw new DiffTooLargeError(`Diff exceeds the ${MAX_BUFFER} byte read limit`);
+  });
   if (stdout.length <= maxChars) return { text: stdout, truncated: false };
   return { text: stdout.slice(0, maxChars), truncated: true };
 }
@@ -167,6 +182,90 @@ export function parseDiff(diff: string): ParsedDiff {
     }
   }
   return { anchors, files, addedLines, changes };
+}
+
+export interface DiffSection {
+  /** New-side path, old-side path of a deletion, "" when the section has no text hunk. */
+  path: string;
+  text: string;
+}
+
+/**
+ * Split a unified diff into its file sections. Joining the texts restores the
+ * diff exactly. Hunk rows always start with " ", "+", "-" or "\\", so a row
+ * starting with "diff --git " is always a header. Only "\n" ends a row: the
+ * "m" flag would also stop at a carriage return inside the reviewed code.
+ */
+export function splitDiff(diff: string): DiffSection[] {
+  return diff
+    .split(/(?<![^\n])(?=diff --git )/)
+    .filter(Boolean)
+    .map((text) => {
+      const { files, changes } = parseDiff(text);
+      return { path: files[0] ?? [...changes.keys()][0] ?? "", text };
+    });
+}
+
+/** Every path that differs between two commits; a rename lists both names. */
+export async function changedPaths(
+  repo: string,
+  from: string,
+  to: string,
+  pathspecs: string[] = [],
+): Promise<Set<string>> {
+  assertRevision(from);
+  assertRevision(to);
+  assertPathspecs(pathspecs);
+  const { stdout } = await execFileAsync(
+    "git",
+    gitArgs(repo, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to, "--", ...pathspecs]),
+    { maxBuffer: MAX_BUFFER },
+  );
+  return new Set(stdout.split("\0").filter(Boolean));
+}
+
+/**
+ * Follow "path:line" anchors from one commit to another. Lines left untouched
+ * map to their new number; modified or deleted lines are absent from the map.
+ */
+export async function survivingLines(
+  repo: string,
+  from: string,
+  to: string,
+  anchors: string[],
+): Promise<Map<string, string>> {
+  assertRevision(from);
+  assertRevision(to);
+  const byFile = new Map<string, number[]>();
+  for (const anchor of anchors) {
+    const colon = anchor.lastIndexOf(":");
+    const file = anchor.slice(0, colon);
+    byFile.set(file, [...(byFile.get(file) ?? []), Number(anchor.slice(colon + 1))]);
+  }
+  const out = new Map<string, string>();
+  for (const [file, lines] of byFile) {
+    const { stdout } = await execFileAsync(
+      "git",
+      ["--literal-pathspecs", ...gitArgs(repo, [
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", from, to, "--", file,
+      ])],
+      { maxBuffer: MAX_BUFFER },
+    );
+    const hunks = [...stdout.matchAll(/(?<![^\n])@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/g)].map((m) => ({
+      start: Number(m[1]),
+      removed: Number(m[2] ?? 1),
+      added: Number(m[3] ?? 1),
+    }));
+    for (const line of lines) {
+      if (hunks.some((h) => line >= h.start && line < h.start + h.removed)) continue;
+      // A pure insertion (removed = 0) sits after line "start".
+      const shift = hunks
+        .filter((h) => line > h.start)
+        .reduce((sum, h) => sum + h.added - h.removed, 0);
+      out.set(`${file}:${line}`, `${file}:${line + shift}`);
+    }
+  }
+  return out;
 }
 
 export interface TreeEntry {

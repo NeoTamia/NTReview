@@ -55,6 +55,21 @@ export async function makeRepo(
   return { dir, base: baseSha, head: headSha };
 }
 
+/** Commit changes on top of the current head; null deletes a file. */
+export async function commit(dir: string, files: Record<string, string | null>): Promise<string> {
+  for (const [path, content] of Object.entries(files)) {
+    const full = join(dir, path);
+    if (content === null) await rm(full);
+    else {
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content);
+    }
+  }
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "--allow-empty", "-m", "change");
+  return git(dir, "rev-parse", "HEAD").trim();
+}
+
 export interface FakeBehavior {
   review?: (req: ProviderSessionRequest) => unknown[] | Error;
   verify?: (req: ProviderSessionRequest) => unknown[] | Error;

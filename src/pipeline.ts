@@ -1,13 +1,22 @@
 // Verify candidates individually and retain decisions even when a later session fails.
 // Publishable findings and compatibility risks require the whole batch to succeed.
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { QuotaExceededError } from "./metering.ts";
 import { VibeAcpProvider } from "./acp.ts";
 import { changedFlagContext, relatedTestExcerpts } from "./evidence.ts";
-import { diffRevisions, parseDiff, readSnapshot, resolveRevision } from "./git.ts";
+import {
+  DiffTooLargeError,
+  diffRevisions,
+  parseDiff,
+  readSnapshot,
+  resolveRevision,
+  splitDiff,
+  type DiffSection,
+} from "./git.ts";
 import { isAddedLine, parseFinding, parseVerdict, type Finding, type Verdict } from "./findings.ts";
 import { buildReviewPrompt, buildVerifyPrompt, excerptAround, loadSkill } from "./prompt.ts";
 import {
@@ -27,6 +36,7 @@ import {
   RepoConfigError,
   type RepoConfig,
 } from "./repo-config.ts";
+import { planBatches, planIncremental } from "./scope.ts";
 
 export interface RunReviewOptions {
   repo: string;
@@ -71,12 +81,20 @@ export interface RunReviewOptions {
    * Never read from the head.
    */
   repoConfig?: false | { revision?: string; allowedModels?: readonly string[] };
+  /**
+   * Successful report of an earlier head of the same pull request. Unchanged
+   * files are not sent again when it is compatible (see scope.ts); otherwise
+   * the whole diff is reviewed. Ignored for a deep review.
+   */
+  previousReport?: ReviewReport | null;
   /** Backoff timer between two attempts of a session (tests). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
 }
 
 export interface ReviewedFinding extends Finding {
   verification: string;
+  /** Earlier head that already reported this finding (incremental review). */
+  carriedFrom?: string;
 }
 
 export type ConfirmedFinding = ReviewedFinding;
@@ -88,7 +106,16 @@ export interface ReviewReport {
   head: string;
   model: string;
   verifyModel: string;
-  diff: { files: string[]; addedLines: number; truncated: boolean; chars: number };
+  diff: {
+    files: string[];
+    addedLines: number;
+    truncated: boolean;
+    chars: number;
+    /** Sessions per pass, when the diff was split into file batches. */
+    batches?: number;
+    /** Lock files left out of an oversized diff: no model read them. */
+    omitted?: string[];
+  };
   snapshot: {
     files: number;
     bytes: number;
@@ -103,7 +130,10 @@ export interface ReviewReport {
       secondPass: "manual" | "complex" | null;
       /** Size from which an automatic DeepSeek pass runs. */
       threshold?: number;
-      /** Reason code when a second pass was requested or due but skipped. */
+      /**
+       * Reason code when a second pass was requested or due but skipped. With
+       * secondPass also set, the pass stopped between two file batches.
+       */
       secondPassSkipped?: string;
     };
     tests: { file: string; line: number; name: string }[];
@@ -135,6 +165,18 @@ export interface ReviewReport {
     deepseekThreshold?: number;
     maxFindings?: number;
   };
+  /** What a later incremental review may reuse from this report. */
+  coverage?: { contract: string; files: string[] };
+  /** Present when an earlier report was offered: what was reused, or why nothing was. */
+  incremental?: {
+    previousHead: string;
+    mode: "incremental" | "full";
+    reason?: string;
+    /** Unchanged files that were not sent to the review models again. */
+    reusedFiles: string[];
+    /** Earlier findings put back through verification at this head. */
+    carriedFindings: number;
+  };
   /**
    * Measured token usage aggregated from all ACP sessions in this review.
    * Absent in older reports or when no session reported usage (explicitly
@@ -147,6 +189,8 @@ export interface ReviewReport {
     byModel: Record<string, number>;
   } | null;
   error?: string;
+  /** Stable machine-readable cause, used by the queue instead of the message. */
+  errorCode?: "diff_too_large";
 }
 
 function message(error: unknown): string {
@@ -336,13 +380,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     const threshold = repoConfig?.deepseekThreshold ?? COMPLEX_CHANGE_LINES;
     const ignored = compileIgnore(repoConfig?.ignore ?? []);
 
-    const diff = await diffRevisions(
-      options.repo,
-      baseSha,
-      headSha,
-      undefined,
-      ignorePathspecs(repoConfig?.ignore ?? []),
-    );
+    const pathspecs = ignorePathspecs(repoConfig?.ignore ?? []);
+    // Read in full: the session limit applies to file batches, not to the diff.
+    const diff = await diffRevisions(options.repo, baseSha, headSha, Infinity, pathspecs);
     const parsed = parseDiff(diff.text);
     // Defense in depth: Git and the local matcher must agree on exclusions.
     if ([...parsed.files, ...parsed.changes.keys()].some(ignored)) {
@@ -354,11 +394,76 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       truncated: diff.truncated,
       chars: diff.text.length,
     };
-    if (diff.truncated) return fail(report, "Diff exceeds the review size limit");
     const routing = report.review.routing;
     routing.changedLines = reviewSize(parsed.changes);
     routing.threshold = threshold;
     if (parsed.files.length === 0) return report; // empty diff or only deleted files
+
+    // --- Scope: files to send, and how many sessions they need ---------------
+    const skill = options.skill ?? loadSkill();
+    const guidance = {
+      skill,
+      extraSkills: (repoConfig?.skills ?? []).map((name) => loadSkill(name)),
+      rules: repoConfig?.rules,
+      goal: options.goal,
+      maxFindings,
+    };
+    // Any change of model, prompt or repository setting invalidates reuse.
+    const blank = { diff: "", tests: [], base: "", head: "", otherFiles: [""] };
+    const contract = createHash("sha256")
+      .update(JSON.stringify([
+        model,
+        SECOND_REVIEW_MODEL,
+        verifyModel,
+        threshold,
+        repoConfig?.ignore ?? [],
+        buildReviewPrompt({ ...guidance, ...blank, diffTruncated: false }),
+        buildVerifyPrompt({
+          ...blank,
+          finding: { file: "", line: 1, problem: "", example: "", suggestion: "" },
+          excerpt: "",
+          rules: guidance.rules,
+        }),
+      ]))
+      .digest("hex");
+    const sections = splitDiff(diff.text);
+    let pending = sections;
+    let carried: Finding[] = [];
+    if (options.previousReport && !routing.deep) {
+      const plan = await planIncremental({
+        repo: options.repo,
+        base: baseSha,
+        head: headSha,
+        contract,
+        previous: options.previousReport,
+        sections,
+        anchors: parsed.anchors,
+        pathspecs,
+      });
+      report.incremental = {
+        previousHead: options.previousReport.head,
+        mode: plan.mode,
+        ...(plan.mode === "full" ? { reason: plan.reason } : {}),
+        reusedFiles: plan.mode === "full" ? [] : plan.reused,
+        carriedFindings: 0,
+      };
+      if (plan.mode === "incremental") {
+        ({ pending, carried } = plan);
+        // Only the lines sent to the models count for the automatic second pass.
+        const sent = new Set(pending.map((s) => s.path));
+        routing.changedLines = reviewSize(new Map([...parsed.changes].filter(([path]) => sent.has(path))));
+      }
+    }
+    const { batches, omitted } = planBatches(pending);
+    if (batches.length > 1) report.diff.batches = batches.length;
+    if (omitted.length) report.diff.omitted = omitted;
+    const unread = new Set(omitted);
+    carried = carried.filter((f) => !unread.has(f.file));
+    if (report.incremental) report.incremental.carriedFindings = carried.length;
+    report.coverage = {
+      contract,
+      files: sections.map((s) => s.path).filter((path) => path !== "" && !unread.has(path)),
+    };
 
     const snapshot = await readSnapshot(options.repo, headSha, {
       prioritize: parsed.files,
@@ -370,104 +475,125 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       skipped: snapshot.skipped,
       ...(snapshot.ignored ? { ignored: snapshot.ignored } : {}),
     };
-    const tests = relatedTestExcerpts(snapshot.files, diff.text, parsed.files);
-    report.review.tests = tests.map(({ file, line, name }) => ({ file, line, name }));
-    const flagContext = changedFlagContext(snapshot.files, diff.text);
-    const skill = options.skill ?? loadSkill();
-    const extraSkills = (repoConfig?.skills ?? []).map((name) => loadSkill(name));
     const snapshotJson = JSON.stringify({
       files: Object.fromEntries(snapshot.files),
       changed: parsed.files,
     });
+    /** Diff and matching context of one group of files. */
+    const evidence = (group: DiffSection[]) => {
+      const text = group.map((s) => s.text).join("");
+      const paths = new Set(group.map((s) => s.path));
+      return {
+        paths,
+        diff: text,
+        tests: relatedTestExcerpts(snapshot.files, text, parsed.files.filter((f) => paths.has(f))),
+        flagContext: changedFlagContext(snapshot.files, text),
+        ...(group.length < sections.length
+          ? { otherFiles: sections.map((s) => s.path).filter((path) => path !== "" && !paths.has(path)) }
+          : {}),
+      };
+    };
+    const parts = batches.map(evidence);
+    for (const { tests } of parts) {
+      for (const { file, line, name } of tests) {
+        if (!report.review.tests.some((t) => t.file === file && t.line === line)) {
+          report.review.tests.push({ file, line, name });
+        }
+      }
+    }
 
-    const reviewPrompt = buildReviewPrompt({
-      skill,
-      flagContext,
-      diff: diff.text,
-      diffTruncated: diff.truncated,
-      tests,
-      goal: options.goal,
-      base: baseSha,
-      head: headSha,
-      maxFindings,
-      extraSkills,
-      rules: repoConfig?.rules,
-    });
-    const seen = new Set<string>();
+    const anchorOf = (f: Finding) => `${f.file}:${f.line}`;
+    const candidates = report.review.candidates;
+    candidates.push(...carried);
+    const submitted = new Set(carried.map(anchorOf));
     const models = model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
-    for (const [index, reviewer] of models.entries()) {
+    review: for (const [index, reviewer] of models.entries()) {
       if (
         index === 1 &&
         !routing.deep &&
-        (routing.changedLines < threshold || report.review.candidates.length)
+        (routing.changedLines < threshold || candidates.length > carried.length)
       )
         break;
-      if (reviewer === SECOND_REVIEW_MODEL) {
-        const reason = index === 0 || routing.deep ? "manual" : "complex";
-        const blocked = await options.secondPassGate?.(reason);
-        if (blocked) {
-          routing.secondPassSkipped = blocked;
-          if (index === 0) return fail(report, `DeepSeek pass disabled (${blocked})`);
-          break;
+      // One entry per model, whatever the number of batches.
+      let pass: ReviewReport["review"]["passes"][number] | undefined;
+      for (const { paths, ...part } of parts) {
+        if (reviewer === SECOND_REVIEW_MODEL) {
+          const reason = index === 0 || routing.deep ? "manual" : "complex";
+          const blocked = await options.secondPassGate?.(reason);
+          if (blocked) {
+            routing.secondPassSkipped = blocked;
+            if (index === 0) return fail(report, `DeepSeek pass disabled (${blocked})`);
+            break review;
+          }
+          if (index === 1) routing.secondPass = reason;
         }
-        if (index === 1) routing.secondPass = reason;
-      }
-      let session;
-      try {
-        session = await runSession(
-          { mode: "review", model: reviewer, prompt: reviewPrompt },
-          options.reviewTimeoutMs ?? 360_000,
-          snapshotJson,
-        );
-      } catch (error) {
-        // Quota errors propagate to the caller unmodified.
-        if (error instanceof QuotaExceededError) throw error;
-        return fail(report, `Review session failed (${reviewer}): ${message(error)}`);
-      }
-      report.review.passes.push({
-        model: reviewer,
-        inspections: session.trace.length,
-        submissions: session.submissions.length,
-      });
-      report.review.inspections.push(...session.trace);
-      if (!session.submissions.length) continue;
-      const candidates = report.review.candidates;
-      let valid = false;
-      for (const raw of session.submissions) {
-        const parsedFinding = parseFinding(raw);
-        if (!parsedFinding.ok) {
-          report.review.invalid.push({ error: parsedFinding.error });
-          continue;
+        let session;
+        try {
+          session = await runSession(
+            {
+              mode: "review",
+              model: reviewer,
+              prompt: buildReviewPrompt({
+                ...guidance,
+                ...part,
+                diffTruncated: diff.truncated,
+                known: carried.filter((f) => paths.has(f.file)),
+                base: baseSha,
+                head: headSha,
+              }),
+            },
+            options.reviewTimeoutMs ?? 360_000,
+            snapshotJson,
+          );
+        } catch (error) {
+          // Quota errors propagate to the caller unmodified.
+          if (error instanceof QuotaExceededError) throw error;
+          return fail(report, `Review session failed (${reviewer}): ${message(error)}`);
         }
-        const finding = parsedFinding.value;
-        if (!isAddedLine(parsed.anchors, finding.file, finding.line)) {
-          report.review.invalid.push({
-            error: `Not an added line of the diff: ${finding.file}:${finding.line}`,
-          });
-          continue;
+        if (!pass) {
+          pass = { model: reviewer, inspections: 0, submissions: 0 };
+          report.review.passes.push(pass);
         }
-        valid = true;
-        const key = `${finding.file}:${finding.line}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        candidates.push(finding);
+        pass.inspections += session.trace.length;
+        pass.submissions += session.submissions.length;
+        report.review.inspections.push(...session.trace);
+        if (!session.submissions.length) continue;
+        let valid = false;
+        for (const raw of session.submissions) {
+          const parsedFinding = parseFinding(raw);
+          if (!parsedFinding.ok) {
+            report.review.invalid.push({ error: parsedFinding.error });
+            continue;
+          }
+          const finding = parsedFinding.value;
+          // Any added line of the pull request is a valid anchor, even from
+          // another batch, except in a file that no session was shown.
+          if (!isAddedLine(parsed.anchors, finding.file, finding.line) || unread.has(finding.file)) {
+            report.review.invalid.push({ error: `Not an added line of the diff: ${anchorOf(finding)}` });
+            continue;
+          }
+          valid = true;
+          if (submitted.has(anchorOf(finding))) continue;
+          submitted.add(anchorOf(finding));
+          candidates.push(finding);
+        }
+        if (!valid) return fail(report, "No valid finding submitted");
       }
-      if (!valid) return fail(report, "No valid finding submitted");
     }
-    const candidates = report.review.candidates;
     const capped = candidates.slice(0, maxFindings);
     report.review.droppedByCap = candidates.length - capped.length;
 
     // --- Independent verification, one separate session per candidate --------
     const findings: ReviewedFinding[] = [];
     const risks: ReviewedFinding[] = [];
-    for (const finding of capped) {
+    for (const [index, finding] of capped.entries()) {
+      // A finding on an unchanged file is checked against the diff of that file.
+      const { paths: _, ...part } = parts.find(({ paths }) => paths.has(finding.file)) ??
+        evidence(sections.filter((s) => s.path === finding.file));
       const verifyPrompt = buildVerifyPrompt({
+        ...part,
         finding,
-        flagContext,
-        diff: diff.text,
         excerpt: excerptAround(snapshot.files, finding.file, finding.line),
-        tests,
         head: headSha,
         rules: repoConfig?.rules,
       });
@@ -515,11 +641,16 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         : verdict.value;
       report.verification.verdicts.push(value);
       report.verification.attempted++;
+      const reviewed: ReviewedFinding = {
+        ...finding,
+        verification: value.reason,
+        ...(index < carried.length ? { carriedFrom: report.incremental!.previousHead } : {}),
+      };
       if (value.verdict === "confirm") {
         report.verification.confirmed++;
-        findings.push({ ...finding, verification: value.reason });
+        findings.push(reviewed);
       } else if (value.verdict === "compatibility") {
-        risks.push({ ...finding, verification: value.reason });
+        risks.push(reviewed);
       } else if (value.verdict === "reject") {
         report.verification.rejected++;
       }
@@ -531,6 +662,10 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     // Quota errors propagate to the caller unmodified — the worker needs to
     // distinguish them from review failures to park until the daily reset.
     if (error instanceof QuotaExceededError) throw error;
+    if (error instanceof DiffTooLargeError) {
+      report.diff.truncated = true;
+      report.errorCode = "diff_too_large";
+    }
     return fail(report, message(error));
   } finally {
     await rm(work, { recursive: true, force: true });

@@ -74,6 +74,7 @@ export type ErrorCategory =
   | "timeout"
   | "rate_limit"
   | "quota_exhausted"
+  | "diff_too_large"
   | "terminal"
   | "unknown";
 
@@ -106,6 +107,8 @@ export function categorizeError(error: unknown): { category: ErrorCategory; stat
     }
   }
   if (!(error instanceof Error)) return { category: "unknown" };
+  // Set from ReviewReport.errorCode: the message may quote reviewed content.
+  if ((error as { code?: unknown }).code === "diff_too_large") return { category: "diff_too_large" };
   const msg = error.message.toLowerCase();
   if (error.name === "QuotaExceededError" || msg.includes("quota exhausted")) {
     return { category: "quota_exhausted" };

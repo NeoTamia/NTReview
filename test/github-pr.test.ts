@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
 import { reviewPullRequest, type GitHubReviewDeps } from "../src/github/pr.ts";
-import { FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD } from "./helpers.ts";
+import { commit, FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD } from "./helpers.ts";
 import { ReviewStore } from "../src/github/store.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "../src/pipeline.ts";
 
@@ -451,5 +451,86 @@ describe("administrative cancellation and repository configuration", () => {
     await deps.store.set("octo/demo", 42, "0".repeat(40), BASE, false);
     await reviewPullRequest(deps, REF);
     expect(reviewCalls[1]!.repoConfig).toBe(false);
+  });
+});
+
+describe("successive pushes", () => {
+  const file = (name: string) => [1, 2, 3, 4].map((n) => `${name}${n}\n`).join("");
+  const at = (path: string, line: number) => ({
+    file: path, line, problem: "p", example: "e", suggestion: "s", verification: "v",
+  });
+
+  async function pushes(publish: boolean) {
+    const { dir, base, head } = await makeRepo({}, { "a.ts": file("a"), "b.ts": file("b") });
+    const data = { head: { sha: head }, base: { sha: base, ref: "main" }, state: "open", draft: false };
+    const h = await harness({ publish, prData: data });
+    h.deps.ensureMirror = async () => dir;
+    h.deps.mergeBase = async () => base;
+    const review = async (sha: string, findings: ReviewReport["findings"]) => {
+      data.head.sha = sha;
+      h.deps.runReview = async (options) => {
+        h.reviewCalls.push(options);
+        return cannedReport({ base, head: sha, findings });
+      };
+      return reviewPullRequest(h.deps, { ...REF, headSha: sha, baseSha: base });
+    };
+    return { ...h, dir, head, review };
+  }
+
+  test("a comment is never repeated on a line that did not change", async () => {
+    const { dir, head, review, comments, store } = await pushes(true);
+    expect((await review(head, [at("a.ts", 2), at("b.ts", 3)])).comments).toEqual(["a.ts:2", "b.ts:3"]);
+    // b.ts:3 moves to line 4, and a new finding appears.
+    const second = await commit(dir, { "b.ts": "b0\n" + file("b") });
+    expect((await review(second, [at("a.ts", 2), at("b.ts", 4), at("b.ts", 1)])).comments).toEqual(["b.ts:1"]);
+    expect((await store.get("octo/demo", 42))?.publishedLines).toEqual(["a.ts:2", "b.ts:4", "b.ts:1"]);
+    // The commented line itself is rewritten: a finding on it is new.
+    const third = await commit(dir, { "a.ts": file("a").replace("a2", "other") });
+    expect((await review(third, [at("a.ts", 2), at("b.ts", 4)])).comments).toEqual(["a.ts:2"]);
+    expect(comments).toHaveLength(3);
+  });
+
+  test("an unknown earlier head keeps the recorded lines rather than repeating them", async () => {
+    const { head, review, comments, store } = await pushes(true);
+    await store.set("octo/demo", 42, OTHER, BASE, true, false, ["a.ts:2"]);
+    expect((await review(head, [at("a.ts", 2)])).status).toBe("ok");
+    expect(comments).toHaveLength(0);
+  });
+
+  test("the saved report of the last reviewed head is offered, except to a deep review", async () => {
+    const { dir, head, review, deps, reviewCalls, comments } = await pushes(false);
+    const asked: string[] = [];
+    const saved = cannedReport();
+    deps.loadReport = async (sha) => {
+      asked.push(sha);
+      return saved;
+    };
+    await review(head, []);
+    expect(asked).toEqual([]);
+    expect((await review(await commit(dir, { "a.ts": "x\n" }), [])).status).toBe("dry-run");
+    expect(asked).toEqual([head]);
+    expect(reviewCalls[1]!.previousReport).toBe(saved);
+
+    await commit(dir, { "a.ts": "y\n" });
+    deps.octokit.repos.getCollaboratorPermissionLevel =
+      (async () => ({ data: { permission: "write" } })) as never;
+    await reviewPullRequest(deps, command);
+    expect(asked).toHaveLength(1);
+    expect(reviewCalls[2]!.previousReport).toBeUndefined();
+    expect(comments).toHaveLength(0);
+  });
+
+  test("a deep pass stopped between two batches stays open to a deep request", async () => {
+    const { deps, store } = await harness({
+      report: cannedReport({
+        review: {
+          ...cannedReport().review,
+          routing: { deep: false, changedLines: 900, secondPass: "complex", secondPassSkipped: "plan:deep_cutoff" },
+          passes: ["mistral", "deepseek"].map((model) => ({ model, inspections: 1, submissions: 0 })),
+        },
+      }),
+    });
+    await reviewPullRequest(deps, REF);
+    expect((await store.get("octo/demo", 42))?.deep).toBe(false);
   });
 });
