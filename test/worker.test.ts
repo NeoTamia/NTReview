@@ -122,8 +122,12 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
 
 test("a dry-run job reuses the saved report, and the job deadline stops a stuck one", async () => {
   const { repo, head, hang, requests, push } = await setup(false);
+  // Left by a process killed during a write: removed when the worker starts.
+  const stale = join(dir, "state.json.77.0f8fad5b-d9cb-469f-a165-70867728950e.tmp");
+  writeFileSync(stale, "{");
 
   const first = await push("d1", head);
+  expect(existsSync(stale)).toBe(false);
   expect(first.log).toEndWith("dry-run");
   expect(first.report?.incremental).toBeUndefined();
 

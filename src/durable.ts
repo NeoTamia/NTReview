@@ -4,8 +4,9 @@
 // Without both steps, a machine crash right after a write can bring back the
 // previous content, or an empty file, although the write had returned.
 import { randomUUID } from "node:crypto";
+import { readdirSync, rmSync } from "node:fs";
 import { open, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** File operations used here, injectable so that tests can observe their order. */
 export interface DurableIo {
@@ -58,4 +59,26 @@ async function syncDirectory(dir: string, io: DurableIo): Promise<void> {
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * Remove the temporary files that writeFileDurable left beside `path` when a
+ * process died mid-write. Only call it while no other process writes `path`.
+ * Synchronous, so that no write of this process can start meanwhile. Returns
+ * the number of files removed; a missing directory removes nothing.
+ */
+export function removeStaleTemporaries(path: string): number {
+  const dir = dirname(path);
+  const prefix = basename(path) + ".";
+  const pattern = /^\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+  const stale = entries.filter((name) => name.startsWith(prefix) && pattern.test(name.slice(prefix.length)));
+  for (const name of stale) rmSync(join(dir, name), { force: true });
+  return stale.length;
 }

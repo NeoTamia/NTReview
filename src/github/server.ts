@@ -23,6 +23,7 @@ import type { ReviewReport } from "../pipeline.ts";
 import { PublicationRefusedError, WebhookQueue, type QueuedJob } from "./queue.ts";
 import { COMMAND_EXPIRY_MS, QueueAdminChannel } from "./queue-admin.ts";
 import { ReviewStore } from "./store.ts";
+import { removeStaleTemporaries } from "../durable.ts";
 import { UsageMonitor, quotaConfigFromEnv, type AccountBudget, type QuotaConfig } from "../usage.ts";
 import { metering, QuotaExceededError } from "../metering.ts";
 import { PlanGate, planHooks, PlanPausedError } from "../plan.ts";
@@ -541,6 +542,13 @@ export function createWebhookServer(
           options.readBudget ?? (() => readBudgetWithoutPrompt(config.model)),
         );
         if (plan.enabled) log("plan guard enabled");
+      }
+      // The worker lock makes this process the only writer of the state file.
+      try {
+        const removed = removeStaleTemporaries(config.statePath);
+        if (removed > 0) log(`removed ${removed} stale temporary state file(s)`);
+      } catch {
+        log("cannot clean temporary state files");
       }
       const recovered = queue.recover();
       if (recovered.running > 0) log(`recovered ${recovered.running} interrupted job(s)`);

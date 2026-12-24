@@ -4,7 +4,7 @@
 // survive a machine crash.
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { writeFileDurable } from "../durable.ts";
+import { writeFileDurable, type DurableIo } from "../durable.ts";
 
 interface Entry {
   headSha: string;
@@ -22,7 +22,8 @@ export interface PendingPublication {
 }
 
 export class ReviewStore {
-  constructor(private readonly path: string) {}
+  /** `io` is for tests only: it observes the durable writes. */
+  constructor(private readonly path: string, private readonly io?: DurableIo) {}
 
   private async read(): Promise<Record<string, Entry | PendingPublication>> {
     try {
@@ -78,6 +79,6 @@ export class ReviewStore {
 
   private async write(data: Record<string, Entry | PendingPublication>): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
-    await writeFileDurable(this.path, JSON.stringify(data, null, 2));
+    await writeFileDurable(this.path, JSON.stringify(data, null, 2), this.io ? { io: this.io } : {});
   }
 }
