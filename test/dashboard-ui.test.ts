@@ -13,6 +13,7 @@ async function loadRenderDetail(): Promise<{
   queueErrorLabel: (code: string) => string;
   queueErrorCell: QueueErrorCell;
   renderReviewTable: (reviews: unknown[]) => string;
+  queueDetailsHint: (admin: unknown) => string;
   main: { innerHTML: string };
 }> {
   const html = await readFile(new URL("../src/dashboard/public/index.html", import.meta.url), "utf8");
@@ -25,9 +26,9 @@ async function loadRenderDetail(): Promise<{
   const windowStub = { addEventListener: () => {}, confirm: () => true };
   const factory = new Function(
     "document", "window", "location", "history", "fetch",
-    `${script.slice(0, boot)}\nreturn { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable };`,
+    `${script.slice(0, boot)}\nreturn { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable, queueDetailsHint };`,
   );
-  const { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable } = factory(
+  const { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable, queueDetailsHint } = factory(
     documentStub,
     windowStub,
     { hash: "" },
@@ -38,8 +39,9 @@ async function loadRenderDetail(): Promise<{
     queueErrorLabel: (code: string) => string;
     queueErrorCell: QueueErrorCell;
     renderReviewTable: (reviews: unknown[]) => string;
+    queueDetailsHint: (admin: unknown) => string;
   };
-  return { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable, main };
+  return { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable, queueDetailsHint, main };
 }
 
 function makeReport(): ReviewReport {
@@ -193,6 +195,16 @@ describe("set-aside submissions", () => {
     renderDetail(detail, null);
     expect(main.innerHTML).toContain("Aucune alerte détectée lors de cette review.");
     expect(main.innerHTML).not.toContain("Propositions invalides");
+  });
+});
+
+describe("hidden failure details", () => {
+  test("say how to enable them when no administrator secret is configured", async () => {
+    const { queueDetailsHint } = await loadRenderDetail();
+    expect(queueDetailsHint({ mode: "local", tokenConfigured: false })).toContain("NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE");
+    expect(queueDetailsHint({ mode: "local", tokenConfigured: false })).toContain("Docker Compose");
+    expect(queueDetailsHint({ mode: "token", tokenConfigured: true, tokenLogin: true })).toContain("secret administrateur ci-dessus");
+    expect(queueDetailsHint({ mode: "token", tokenConfigured: true, tokenLogin: false })).toContain("HTTPS");
   });
 });
 

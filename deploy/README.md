@@ -257,7 +257,8 @@ doit correspondre à `NOOK_URL` dans `compose.yaml`, sinon le dashboard répond
 
 Le dashboard ne reçoit ni `.env`, ni la clé GitHub, ni `~/.vibe`. Il monte le
 cache en lecture seule. Derrière Docker, aucune requête n’arrive en loopback :
-le mode `local` laisse donc la file en lecture seule. Pour annuler ou relancer
+le mode `local` laisse donc la file en lecture seule et masque le détail des
+échecs, réservé aux administrateurs. Pour lire ce détail, annuler ou relancer
 des jobs depuis le dashboard, placer un secret dédié dans
 `.ntreview/dashboard/admin.token` en `0600`, puis ajouter à `.env` :
 
@@ -265,6 +266,10 @@ des jobs depuis le dashboard, placer un secret dédié dans
 NTREVIEW_DASHBOARD_ADMIN=token
 NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE=.ntreview/dashboard/admin.token
 ```
+
+Après `bun run compose:up`, se connecter avec ce secret dans la vue « File »
+(par `https://dashboard.ntreview.localhost`, en HTTPS) : la session
+administrateur de 30 minutes affiche aussi « Détail du dernier échec ».
 
 Seul le dashboard écoute sur toutes les interfaces du conteneur, et seulement
 avec `NTREVIEW_CONTAINER=1`, défini par l’image. Le port publié sur l’hôte
