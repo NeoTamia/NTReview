@@ -190,12 +190,27 @@ describe("code", () => {
     expect(inertMarkdown("a\r\nb\rc")).toBe("a\nb\nc");
   });
 
-  test("every character a file name loses, model text loses too, except tab and line breaks", () => {
-    for (let code = 0; code <= 0xffff; code++) {
-      if (code >= 0xd800 && code <= 0xdfff) continue;
-      const char = String.fromCharCode(code);
-      if (!codeSpan("a" + char).includes("\ufffd") || "\t\n\r".includes(char)) continue;
-      expect(inertMarkdown("a" + char)).toBe("a\ufffd");
+  test("hidden characters are replaced: invisible operators, fillers, selectors, tags", () => {
+    expect(inertMarkdown("a\u2061b\u2064c\u{e0041}\u{e0042}d\u00ade\u180ef\u034fg\u3164h\ufe00i\u{e0100}j"))
+      .toBe("a\ufffdb\ufffdc\ufffd\ufffdd\ufffde\ufffdf\ufffdg\ufffdh\ufffdi\ufffdj");
+    // U+FE0F keeps an emoji in color, but a run of them could carry data.
+    expect(inertMarkdown("\u26a0\ufe0f warning, \u26a0\ufe0f\ufe0f\ufe0f, x\ufe0e")).toBe(
+      "\u26a0\ufe0f warning, \u26a0\ufe0f\ufffd\ufffd, x\ufffd",
+    );
+    expect(codeSpan("a\u{e0041}\u00ad\ufe0f\ufe0f.ts")).toBe("`a\ufffd\ufffd\ufe0f\ufffd.ts`");
+  });
+
+  test("model text and file names lose the same characters, except tab and line breaks", () => {
+    const ranges = [[0, 0xffff], [0x1d100, 0x1d1ff], [0xe0000, 0xe01ff]] as const;
+    for (const [from, to] of ranges) {
+      for (let code = from; code <= to; code++) {
+        if (code >= 0xd800 && code <= 0xdfff) continue;
+        const char = String.fromCodePoint(code);
+        const name = codeSpan("a" + char).includes("\ufffd");
+        const text = inertMarkdown("a" + char) === "a\ufffd";
+        if ("\t\n\r".includes(char)) expect([name, text]).toEqual([true, false]);
+        else expect(text).toBe(name);
+      }
     }
   });
 });

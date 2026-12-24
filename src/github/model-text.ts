@@ -20,9 +20,8 @@
 // code whatever the model wrote. Reading the model's Markdown differently from
 // GitHub only costs looks: a fence the parser misses is shown escaped, an
 // unclosed fence is closed. No invisible character is added, and the
-// invisible and bidirectional characters that file names lose (review-text.ts)
-// are replaced here too, in code as well, so that a suggestion cannot hide
-// what it contains.
+// characters that file names lose (INVISIBLE) are replaced here too, in code
+// as well, so that a suggestion cannot hide what it contains.
 
 /** A part of the output. A cut must not fall inside an atomic part. */
 export interface Piece {
@@ -33,10 +32,20 @@ export interface Piece {
 }
 
 /**
- * The characters replaced in file names, except tab and line feed. Carriage
- * returns become line feeds first.
+ * Characters that show nothing, or turn text around, and can hide what a text
+ * holds from a reader: line separators, bidirectional marks, isolates and
+ * overrides, zero width characters, joiners, invisible operators, soft
+ * hyphen, fillers, variation selectors, tag characters (which spell hidden
+ * instructions) and the byte order mark. U+FE0F stays after another
+ * character: it selects the color form of an emoji such as a warning sign,
+ * and one carries no more than a bit. A run of them is replaced. File names
+ * lose the same ones (review-text.ts).
  */
-const UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+export const INVISIBLE =
+  "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e" +
+  "\u2060-\u2069\u3164\ufe00-\ufe0e\ufeff\uffa0\u{1d173}-\u{1d17a}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}";
+/** Replaced in model text: invisible characters and controls but tab and line feed. */
+const UNSAFE = new RegExp(`[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f${INVISIBLE}]|(?<=\\ufe0f)\\ufe0f`, "gu");
 /** Escaped in prose: they could open code, HTML, an entity, a link, a fence or math. */
 const ESCAPED = /[\\`<&[~$]/g;
 /** A fence line, at any indentation: the output puts every block at the start of a line. */

@@ -7,7 +7,7 @@
 // no mention, reference, link, image or HTML. Every text is cut on whole
 // characters and kept well formed.
 import type { ReviewReport } from "../pipeline.ts";
-import { inertPieces, literalSpan, type Piece } from "./model-text.ts";
+import { INVISIBLE, inertPieces, literalSpan, type Piece } from "./model-text.ts";
 
 type Finding = ReviewReport["findings"][number];
 
@@ -23,12 +23,8 @@ export const MAX_BODY_LENGTH = 60_000;
  */
 export const MAX_FIELD_LENGTH = 20_000;
 
-/**
- * Characters replaced in a name: controls, line separators, bidirectional
- * marks and overrides, and invisible characters (zero width, word joiner,
- * byte order mark) that could hide part of a name.
- */
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+/** Characters replaced in a name: controls, and the invisible characters of model-text.ts. */
+const UNSAFE = new RegExp(`[\\u0000-\\u001f\\u007f-\\u009f${INVISIBLE}]|(?<=\\ufe0f)\\ufe0f`, "gu");
 
 /**
  * At most `max` UTF-16 units of `text`, never half of a surrogate pair: GitHub
