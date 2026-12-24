@@ -464,6 +464,37 @@ describe("categories of identified failures", () => {
     expect(isTransientCategory("git")).toBe(false);
   });
 
+  test("only Git's stderr decides, never the PR number, the repository or the mirror path", () => {
+    /** The execFile error of the real fetch in pr.ts, with its refspecs. */
+    const fetchError = (number: number, stderr: string, mirror = "/srv/cache/octo/demo.git", repo = "octo/demo") => {
+      const cmd = `git -C ${mirror} fetch --no-tags https://github.com/${repo}.git ` +
+        `+refs/pull/${number}/head:refs/ntreview/pr-${number}-head +refs/heads/main:refs/ntreview/pr-${number}-base`;
+      return Object.assign(new Error(`Command failed: ${cmd}\n${stderr}`), { cmd, code: 128, killed: false, signal: null, stderr });
+    };
+    for (const number of [429, 500, 502, 512]) {
+      expect(categorizeError(fetchError(number, "fatal: could not read Username for 'https://github.com': terminal prompts disabled")))
+        .toEqual({ category: "github_auth" });
+      expect(categorizeError(fetchError(number, "remote: Repository not found.\nfatal: repository 'https://github.com/octo/demo.git/' not found")))
+        .toEqual({ category: "github_not_found" });
+      expect(categorizeError(fetchError(number, "fatal: couldn't find remote ref refs/pull/1/head"))).toEqual({ category: "git" });
+      expect(categorizeError(fetchError(number, "fatal: unable to access 'https://github.com/octo/demo.git/': Could not resolve host")))
+        .toEqual({ category: "network" });
+    }
+    for (const [mirror, repo] of [
+      ["/srv/network-cache/octo/demo.git", "octo/demo"],
+      ["/srv/cache/timeout/socket.git", "timeout/socket"],
+      ["/srv/cache/octo/rate-limit-unauthorized.git", "octo/rate-limit-unauthorized"],
+    ] as const) {
+      expect(categorizeError(fetchError(7, "fatal: bad object 1234", mirror, repo))).toEqual({ category: "git" });
+    }
+    expect(categorizeError(fetchError(7, "fatal: Authentication failed for 'https://github.com/octo/demo.git/'")))
+      .toEqual({ category: "github_auth" });
+    expect(categorizeError(fetchError(7, "fatal: write error: No space left on device"))).toEqual({ category: "filesystem" });
+    // Without a stderr property, the lines after the command line are stderr.
+    const merge = Object.assign(new Error("Command failed: git -C /srv/timeout/m.git merge-base 429 512\n"), { code: 1 });
+    expect(categorizeError(merge)).toEqual({ category: "git" });
+  });
+
   test("the kind of the cause names protocol, JSON and file system errors", () => {
     const failed = (cause: unknown) => Object.assign(new Error("Review session failed (m): oops"), { name: "ReviewFailedError", cause });
     expect(categorizeError(failed({ name: "RequestError", code: -32603 }))).toEqual({ category: "acp_protocol" });
@@ -471,6 +502,9 @@ describe("categories of identified failures", () => {
     expect(categorizeError(failed({ name: "Error", code: "ENOSPC" }))).toEqual({ category: "filesystem" });
     expect(categorizeError(failed({ name: "Error" }))).toEqual({ category: "review_failed" });
     expect(categorizeError(new SyntaxError("Unexpected token"))).toEqual({ category: "parse_error" });
+    // An Octokit RequestError is not a Vibe protocol error.
+    expect(categorizeError(Object.assign(new Error("Not modified"), { name: "RequestError", status: 304 })))
+      .toEqual({ category: "unknown" });
     expect(categorizeError(Object.assign(new Error("EACCES: permission denied, open '/x'"), { code: "EACCES" })))
       .toEqual({ category: "filesystem" });
     for (const category of ["acp_protocol", "parse_error", "filesystem", "review_failed"] as const) {

@@ -114,19 +114,31 @@ const FS_CODES = new Set([
 ]);
 
 /**
+ * What Git wrote on stderr, without the command line: the mirror path, the
+ * repository name and the refspecs (refs/pull/429/head) must not decide.
+ */
+function gitStderr(error: Error): string {
+  const stderr = (error as { stderr?: unknown }).stderr;
+  if (typeof stderr === "string") return stderr;
+  if (Buffer.isBuffer(stderr)) return stderr.toString("utf8");
+  // execFile puts "Command failed: <command line>" on the first line, then stderr.
+  return /^Command failed: /.test(error.message) ? error.message.split("\n").slice(1).join("\n") : "";
+}
+
+/**
  * Failed Git command outside the review (fetch, merge-base): a lost link is
- * transient, a refused access or a missing repository is not.
+ * transient, a refused access or a missing repository is not. Only stderr is read.
  */
 function gitCategory(error: Error): ErrorCategory {
-  const msg = error.message.toLowerCase();
-  if (/returned error: 40[13]|authentication failed|could not read username/.test(msg)) {
-    return "github_auth";
-  }
-  if (/returned error: 404|repository '.*' not found|repository not found/.test(msg)) return "github_not_found";
+  const stderr = gitStderr(error).toLowerCase();
+  if (/returned error: 40[13]|authentication failed|could not read username/.test(stderr)) return "github_auth";
+  if (/returned error: 404|repository '[^']*' not found|repository not found/.test(stderr)) return "github_not_found";
+  if (/rate limit/.test(stderr)) return "rate_limit";
   if ((error as { killed?: unknown }).killed === true) return "timeout";
-  if (/could not resolve host|unable to access|failed to connect|connection (timed out|refused|reset)|operation timed out|early eof|remote end hung up|\b(tls|ssl|gnutls)\b|returned error: 5\d\d/.test(msg)) {
+  if (/could not resolve host|unable to access|failed to connect|connection (timed out|refused|reset)|operation timed out|early eof|remote end hung up|\b(tls|ssl|gnutls)\b|returned error: 5\d\d/.test(stderr)) {
     return "network";
   }
+  if (/no space left on device|read-only file system|disk quota exceeded/.test(stderr)) return "filesystem";
   return "git";
 }
 
@@ -135,10 +147,10 @@ function gitCategory(error: Error): ErrorCategory {
  * recognize. A failed review carries the class name and code of its cause.
  */
 function causeCategory(error: Error): ErrorCategory | undefined {
-  if (isGitFailure(error)) return gitCategory(error);
   const review = error.name === "ReviewFailedError";
   const cause = (review ? error.cause : error) as { name?: unknown; code?: unknown } | undefined;
-  if (cause?.name === "RequestError") return "acp_protocol";
+  // Only the review cause: Octokit names its own errors RequestError too.
+  if (review && cause?.name === "RequestError") return "acp_protocol";
   if (cause?.name === "SyntaxError") return "parse_error";
   if (typeof cause?.code === "string" && FS_CODES.has(cause.code)) return "filesystem";
   return review ? "review_failed" : undefined;
@@ -146,9 +158,10 @@ function causeCategory(error: Error): ErrorCategory | undefined {
 
 /**
  * Classify an error into a compact category. Reads error.status (Octokit
- * errors carry it) and the review errorCode before the message heuristics,
- * then the kind of error (Git command, JSON-RPC, JSON, file system, failed
- * review). "unknown" is left for a thrown value nothing identifies.
+ * errors carry it), the review errorCode and Git's stderr for a failed Git
+ * command before the message heuristics, then the kind of error (JSON-RPC,
+ * JSON, file system, failed review). "unknown" is left for a thrown value
+ * nothing identifies.
  */
 export function categorizeError(error: unknown): { category: ErrorCategory; status?: number } {
   // Octokit / RequestError carries a numeric status.
@@ -177,6 +190,8 @@ export function categorizeError(error: unknown): { category: ErrorCategory; stat
   // Set from ReviewReport.errorCode: the message may quote reviewed content.
   const code = (error as { code?: unknown }).code;
   if (typeof code === "string" && Object.hasOwn(REVIEW_STOPS, code)) return { category: code as ReviewErrorCode };
+  // Before the message heuristics: the command line holds paths and PR numbers.
+  if (isGitFailure(error)) return { category: gitCategory(error) };
   const msg = error.message.toLowerCase();
   if (error.name === "QuotaExceededError" || msg.includes("quota exhausted")) {
     return { category: "quota_exhausted" };
