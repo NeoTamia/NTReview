@@ -433,9 +433,9 @@ describe("reviewPullRequest", () => {
     });
 
     test("the findings written in the body fit GitHub's limit and keep the unreviewed files", () => {
-      const long = { ...cannedReport().findings[0]!, problem: "x".repeat(40_000) };
+      const long = { ...cannedReport().findings[0]!, problem: "x".repeat(19_000) };
       const report = cannedReport({ diff: { ...cannedReport().diff, omitted: ["bun.lock"] } });
-      const body = reviewBody(report, [long, { ...long, line: 3 }], { inline: false });
+      const body = reviewBody(report, [2, 3, 4, 5].map((line) => ({ ...long, line })), { inline: false });
       expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
       expect(body).toContain("They are cut to fit GitHub's limit");
       expect(body).toEndWith("x");
@@ -457,10 +457,12 @@ describe("reviewPullRequest", () => {
     test("a cut never splits a character, so GitHub never gets invalid UTF-8", () => {
       const emoji = "\u{1f600}";
       const report = cannedReport();
-      // One of the two shifts puts the cut in the middle of an emoji.
-      const filler = (n: number) => ({ ...cannedReport().findings[0]!, problem: "x".repeat(n) + emoji.repeat(2000) });
+      // One of the two shifts puts the cut in the middle of an emoji, in the
+      // fourth finding.
+      const finding = (line: number, shift = 0) =>
+        ({ ...cannedReport().findings[0]!, line, problem: "x".repeat(shift) + emoji.repeat(9_000) });
       for (const shift of [0, 1]) {
-        const body = reviewBody(report, [filler(MAX_BODY_LENGTH - 2000 + shift)], { inline: false });
+        const body = reviewBody(report, [finding(2, shift), finding(3), finding(4), finding(5)], { inline: false });
         expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
         expect(body.isWellFormed()).toBe(true);
         expect(body).toEndWith(emoji);

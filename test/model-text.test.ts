@@ -255,4 +255,32 @@ describe("adversarial text", () => {
       }
     }
   });
+
+  test.each([
+    ["span with a leading space", "` " + "a".repeat(300_000) + "`"],
+    ["many runs in a block", "```\n" + "` ".repeat(300_000) + "\n```"],
+    ["many runs in a span", "``" + "` ".repeat(200_000) + "``"],
+    ["runs of every length", Array.from({ length: 700 }, (_, i) => "`".repeat(i + 1)).join(" ")],
+    ["adjacent spans", "`x`@a".repeat(40_000)],
+    ["at signs", "a@".repeat(80_000)],
+    ["one long address", "a@" + "b.".repeat(80_000) + "b"],
+    ["chained addresses", "a@b".repeat(80_000)],
+    ["references", "x#1".repeat(80_000)],
+    ["a long alphanumeric run", "a".repeat(200_000) + "#1@x"],
+    ["parentheses in a URL", "https://x" + "(".repeat(80_000) + ")".repeat(80_000)],
+    ["closing fence candidates", "```\n" + ("```" + " ".repeat(200) + "x\n").repeat(400)],
+    ["spans with pipes", "`a|b` ".repeat(40_000)],
+    ["many lines", "`a` @b\n".repeat(80_000)],
+    ["blank lines", "\n".repeat(200_000)],
+  ])("%s is handled in linear time", (_, text) => {
+    const started = performance.now();
+    const out = inertMarkdown(text);
+    expect(performance.now() - started).toBeLessThan(1_500);
+    expect(out.isWellFormed()).toBe(true);
+  });
+
+  test("a million backtick runs do not overflow the stack", () => {
+    expect(() => inertMarkdown("```\n" + "` ".repeat(1_200_000))).not.toThrow();
+    expect(() => inertMarkdown("x " + "` ".repeat(1_200_000))).not.toThrow();
+  });
 });

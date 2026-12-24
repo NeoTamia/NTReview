@@ -17,6 +17,11 @@ export const MAX_LISTED_FILES = 10;
 const MAX_NAME_LENGTH = 200;
 /** GitHub refuses a review body over 65,536 characters. */
 export const MAX_BODY_LENGTH = 60_000;
+/**
+ * Longest field of a finding sent to GitHub, in characters. Models write at
+ * most 1,500 (findings.ts); this only bounds what a report could hold.
+ */
+export const MAX_FIELD_LENGTH = 20_000;
 
 /**
  * Characters replaced in a name: controls, line separators, bidirectional
@@ -114,13 +119,22 @@ export function formatComment(finding: Finding): string {
 function findingPieces(finding: Finding): Piece[] {
   const label = (text: string): Piece => ({ text, atomic: false });
   return [
-    ...inertPieces(finding.problem),
+    ...fieldPieces(finding.problem),
     label("\n\nExample: "),
-    ...inertPieces(finding.example),
+    ...fieldPieces(finding.example),
     label("\n\nSuggested fix: "),
-    ...inertPieces(finding.suggestion),
+    ...fieldPieces(finding.suggestion),
     label("\n\nVerification: "),
-    ...inertPieces(finding.verification),
+    ...fieldPieces(finding.verification),
+  ];
+}
+
+/** A field cut to MAX_FIELD_LENGTH before it is made inert, the cut said after it. */
+function fieldPieces(text: string): Piece[] {
+  if (text.length <= MAX_FIELD_LENGTH) return inertPieces(text);
+  return [
+    ...inertPieces(cutText(text, MAX_FIELD_LENGTH)),
+    { text: "\n\n_(cut: the full text is in the NTReview report)_", atomic: false },
   ];
 }
 

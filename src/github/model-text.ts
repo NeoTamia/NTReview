@@ -98,10 +98,20 @@ export function inertPieces(text: string): Piece[] {
  * GitHub removes one on each side. The text must not hold a line break.
  */
 export function literalSpan(text: string): string {
-  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
-  const fence = "`".repeat(longest + 1);
+  const fence = "`".repeat(longestRun(text) + 1);
   const pad = /^[` ]|[` ]$/.test(text) && /[^ ]/.test(text) ? " " : "";
   return fence + pad + text + pad + fence;
+}
+
+/** Length of the longest backtick run of `text`. */
+function longestRun(text: string): number {
+  let longest = 0;
+  let run = 0;
+  for (let i = 0; i < text.length; i++) {
+    run = text.charCodeAt(i) === 96 ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  return longest;
 }
 
 function plain(text: string): Piece {
@@ -117,8 +127,7 @@ function dedent(line: string, width: number): string {
 /** The opening fence of a block, then its lines and closing fence. */
 function codeBlock(body: string[], info: string): [string, string] {
   const content = body.join("\n");
-  const longest = Math.max(0, ...(content.match(/`+/g) ?? []).map((run) => run.length));
-  const fence = "`".repeat(Math.max(3, longest + 1));
+  const fence = "`".repeat(Math.max(3, longestRun(content) + 1));
   // A label with a space is dropped whole: how GitHub reads it is not known.
   const label = info.trim();
   const rendered = RENDERED.has(label.toLowerCase().replace(/[^a-z0-9]/g, ""));
@@ -156,7 +165,8 @@ function proseLine(line: string, out: Piece[]): void {
     if (!content.includes("|")) {
       prose(line.slice(done, run.start), out);
       // GitHub removes one space on each side when there is one on both.
-      span(/^ .*[^ ].* $/s.test(content) ? content.slice(1, -1) : content, out);
+      const padded = content.length > 2 && content.startsWith(" ") && content.endsWith(" ") && /[^ ]/.test(content);
+      span(padded ? content.slice(1, -1) : content, out);
       done = close.end;
     }
     k = same[p]!;

@@ -5,6 +5,7 @@ import {
   cutPieces,
   formatComment,
   MAX_BODY_LENGTH,
+  MAX_FIELD_LENGTH,
   MAX_LISTED_FILES,
   reviewBody,
   unreviewedSection,
@@ -153,18 +154,25 @@ describe("model text sent to GitHub", () => {
   });
 
   test("a body cut to fit GitHub's limit never ends inside a code span", () => {
-    // Every shift moves the cut by one character over spans of every kind.
-    const filler = "x".repeat(MAX_BODY_LENGTH - 600);
+    // Every shift moves the cut by one character over spans of every kind, in
+    // the last of four findings, since each field is at most MAX_FIELD_LENGTH.
+    const filler = { ...hostile, problem: "x".repeat(MAX_FIELD_LENGTH) };
+    const spans = " @octocat `@Override` #12".repeat(40);
     for (let shift = 0; shift < 400; shift += 3) {
-      const finding = {
-        ...hostile,
-        problem: "y".repeat(shift) + filler + " @octocat `@Override` #12".repeat(40),
-      };
-      const body = reviewBody(report({}), [finding], { inline: false });
+      const last = { ...hostile, line: 9, problem: "y".repeat(shift) + "x".repeat(MAX_FIELD_LENGTH - 2_000) + spans };
+      const body = reviewBody(report({}), [filler, filler, last], { inline: false });
       expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
       expect(body).toContain("They are cut to fit GitHub's limit");
       expectInert(body);
     }
+  });
+
+  test("a field longer than MAX_FIELD_LENGTH is cut before it is made inert, and says so", () => {
+    const long = { ...hostile, problem: "```ts\n" + "@a ".repeat(MAX_FIELD_LENGTH) };
+    const comment = formatComment(long);
+    expectInert(comment);
+    expect(comment.length).toBeLessThan(MAX_FIELD_LENGTH + 2_000);
+    expect(comment).toContain("\n```\n\n_(cut: the full text is in the NTReview report)_\n\nExample: ");
   });
 
   test("the local report keeps the raw model text", () => {
