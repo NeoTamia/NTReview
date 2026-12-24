@@ -77,7 +77,8 @@ describe("redactSecrets", () => {
     expect(redactSecrets("invalid verdict for app/home/page.tsx:12")).toBe("invalid verdict for app/home/page.tsx:12");
     expect(redactSecrets("invalid verdict for src/api/Users/controller.cs:4")).toBe("invalid verdict for src/api/Users/controller.cs:4");
     expect(redactSecrets("lib/root/x.ts and src/home/alice.ts")).toBe("lib/root/x.ts and src/home/alice.ts");
-    expect(redactSecrets(`app${homedir()}/x`)).toBe(`app${homedir()}/x`);
+    // The exact home directory is masked anywhere, even after a / or a bracket.
+    expect(redactSecrets(`file://${homedir()}/x [${homedir()}/y] <${homedir()}>`)).toBe("file://~/x [~/y] <~>");
     expect(redactSecrets("ENOENT (/home/alice/x) file:/Users/bob/y cwd=/root/z")).toBe("ENOENT (~/x) file:~/y cwd=~/z");
   });
 
@@ -110,8 +111,53 @@ describe("redactSecrets", () => {
       .toBe('{"token":"[redacted]"} access_token=[redacted] token: [redacted]');
   });
 
+  test("redacts any key=value whose key holds a secret word, but not a counter", () => {
+    for (const [input, key] of [
+      ["GITHUB_TOKEN_FILE=hunter2", "GITHUB_TOKEN_FILE="],
+      ["api_key_v2=hunter2", "api_key_v2="],
+      ["apikey2: hunter2", "apikey2: "],
+      ["SECRET_KEY_BASE=hunter2", "SECRET_KEY_BASE="],
+      ["client_secret_id=hunter2", "client_secret_id="],
+      ["MISTRAL_API_KEY_PROD=hunter2", "MISTRAL_API_KEY_PROD="],
+      ["password1=hunter2", "password1="],
+      ["auth_token_2=hunter2", "auth_token_2="],
+      ["secrets: hunter2", "secrets: "],
+      ["credentials_json=hunter2", "credentials_json="],
+      ["TOKEN=hunter2", "TOKEN="],
+      ["token=abcdefghijkl", "token="],
+      ["?token=abcdefghijkl&x=1", "?token="],
+      ["token: abcdefgh1", "token: "],
+      ["token: hunter2", "token: "],
+      ["token: abcdefghijkl", "token: "],
+      ['"token": "abc"', '"token": "'],
+    ]) {
+      const out = redactSecrets(input);
+      expect(out).toContain(`${key}[redacted]`);
+      expect(out).not.toContain("hunter2");
+      expect(out).not.toContain("abcdefghijkl");
+    }
+    for (const kept of ["max_tokens: 4096", "totalTokens=12345", "token_count=7", "Unexpected token: foo"]) {
+      expect(redactSecrets(kept)).toBe(kept);
+    }
+  });
+
+  test("keeps grouped hex keys out of the readable-name exemption", () => {
+    expect(redactSecrets("key 0a1b2c3d4e5f6a7b-8c9d0e1f2a3b4c5d-6e7f8a9b0c1d2e3f")).toBe("key [redacted]");
+    expect(redactSecrets("file feature-flag-rollout-percentage-v2-migration.sql"))
+      .toBe("file feature-flag-rollout-percentage-v2-migration.sql");
+  });
+
+  test("strips every default ignorable character before matching", () => {
+    for (const mark of ["\u034f", "\ufe0f", "\u3164", "\u2028", "\u{e0041}", "\u200b", "\u00ad"]) {
+      expect(redactSecrets(`ghs_A1b2C3${mark}d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 end`)).toBe("ghs_[redacted] end");
+    }
+  });
+
   test("redacts a URL password holding a slash", () => {
     expect(redactSecrets("https://user:pa/ss@host/x")).toBe("https://[redacted]@host/x");
+    // A port and a path before a later @ are not a password.
+    expect(redactSecrets("https://host:8080/a/b@c")).toBe("https://host:8080/a/b@c");
+    expect(redactSecrets("http://localhost:8787/x?to=a@b.c")).toBe("http://localhost:8787/x?to=a@b.c");
     expect(redactSecrets("https://github.com/octo/demo.git/ not found")).toBe("https://github.com/octo/demo.git/ not found");
   });
 
@@ -124,6 +170,15 @@ describe("redactSecrets", () => {
       const once = redactSecrets(text);
       expect(redactSecrets(once)).toBe(once);
     }
+  });
+
+  test("keeps a whole last word when the cut falls right after it", () => {
+    const words = "word ".repeat(1_600);
+    expect(redactSecrets(words + "tail")).toBe(words.trim());
+    const started = performance.now();
+    redactSecrets("x".repeat(7_999) + " " + "y".repeat(9_000));
+    redactSecrets("\u200b".repeat(9_000) + "ok");
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   test("stays fast on long and adversarial input", () => {
