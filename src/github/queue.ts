@@ -43,7 +43,10 @@ export interface QueuedJob {
   startedAt: number | null;
   finishedAt: number | null;
   lastError: string | null;
-  /** Redacted detail of the last failed attempt, null when none was recorded. */
+  /**
+   * Redacted detail of the last failed attempt, null when none was recorded.
+   * Cleared when the job completes, is cancelled, parked or retried by hand.
+   */
   lastErrorDetail: ErrorDetail | null;
   result: string | null;
   adminRetries: number;
@@ -421,7 +424,7 @@ export class WebhookQueue {
    */
   complete(jobId: number, result: string): boolean {
     return this.db
-      .query(`UPDATE jobs SET status = 'done', finished_at = ?, result = ?
+      .query(`UPDATE jobs SET status = 'done', finished_at = ?, result = ?, last_error_detail = NULL
               WHERE id = ? AND status IN ('running', 'publishing')`)
       .run(Date.now(), result, jobId).changes === 1;
   }
@@ -448,7 +451,8 @@ export class WebhookQueue {
       if (!row) return { ok: false, reason: "not_found" };
       if (row.status === "publishing") return { ok: false, reason: "publishing" };
       const changed = this.db
-        .query(`UPDATE jobs SET status = 'cancelled', finished_at = ?, last_error = 'cancelled:admin'
+        .query(`UPDATE jobs SET status = 'cancelled', finished_at = ?, last_error = 'cancelled:admin',
+                last_error_detail = NULL
                 WHERE id = ? AND status IN ('pending', 'running', 'quota_wait')`)
         .run(Date.now(), jobId).changes;
       return changed ? { ok: true, previous: row.status } : { ok: false, reason: "not_cancellable" };
@@ -486,7 +490,9 @@ export class WebhookQueue {
    * Record a job failure. Transient errors schedule a retry with backoff;
    * terminal errors or exhausted attempts mark the job dead. The category (and
    * optional HTTP status) goes to last_error, the redacted detail returned
-   * here to last_error_detail. It describes the last failed attempt only.
+   * here to last_error_detail. It describes the last failed attempt only, and
+   * is cleared whenever last_error stops describing a failure (done, cancel,
+   * park, manual retry).
    * Jobs in 'publishing' status are NEVER retried: the GitHub createReview
    * outcome is uncertain and a blind repost could duplicate comments. The
    * exception is a PublicationRefusedError (nothing posted): the job then
@@ -572,7 +578,7 @@ export class WebhookQueue {
    */
   parkUntil(jobId: number, until: number, reason: string, consumed = false): void {
     this.db.query(
-      `UPDATE jobs SET status = 'quota_wait', next_attempt_at = ?, last_error = ?,
+      `UPDATE jobs SET status = 'quota_wait', next_attempt_at = ?, last_error = ?, last_error_detail = NULL,
        attempts = MAX(0, attempts - ?) WHERE id = ? AND status = 'running'`,
     ).run(Math.max(until, Date.now()), reason, consumed ? 0 : 1, jobId);
     this.retireExhausted();
@@ -580,7 +586,8 @@ export class WebhookQueue {
 
   private retireExhausted(): void {
     this.db.query(
-      `UPDATE jobs SET status = 'dead', finished_at = ?, last_error = COALESCE(last_error, 'interrupted')
+      `UPDATE jobs SET status = 'dead', finished_at = ?, last_error = COALESCE(last_error, 'interrupted'),
+       last_error_detail = CASE WHEN last_error IS NULL THEN NULL ELSE last_error_detail END
        WHERE status IN ('running','pending','quota_wait') AND attempts >= max_attempts`,
     ).run(Date.now());
   }

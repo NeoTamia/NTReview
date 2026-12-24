@@ -1446,13 +1446,16 @@ function queueErrorDetailText(detail) {
   return text;
 }
 
+/** Rows where the detail still describes the current state: failed, retrying or uncertain. */
+const QUEUE_DETAIL_STATUSES = { dead: true, pending: true, publishing: true };
+
 /**
  * Error cell of the queue table: category label, then the escaped detail on
  * demand. `openIds` keeps a detail open across the automatic refresh.
  */
 function queueErrorCell(job, openIds) {
   let html = esc(queueErrorLabel(job.error) || (job.result ? "résultat : " + job.result : ""));
-  const text = queueErrorDetailText(job.errorDetail);
+  const text = QUEUE_DETAIL_STATUSES[job.status] ? queueErrorDetailText(job.errorDetail) : "";
   if (text) {
     const open = openIds && openIds.has(String(job.id)) ? " open" : "";
     html += '<details class="queue-detail" data-job-id="' + esc(job.id) + '"' + open + '><summary class="cell-faint">Détail du dernier échec</summary>' +

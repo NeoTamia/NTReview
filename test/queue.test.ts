@@ -327,6 +327,43 @@ describe("WebhookQueue", () => {
     expect(readQueueView(join(dir, "queue.db")).jobs[0]).toMatchObject({ error: null, errorDetail: null });
   });
 
+  test("the detail goes away when last_error no longer describes a failure", () => {
+    const detailOf = (id: number) => readQueueView(join(dir, "queue.db")).jobs.find((j) => j.id === id)!;
+    const failOnce = (delivery: string) => {
+      queue.enqueue(delivery, event, false);
+      const job = queue.claimNext()!;
+      queue.fail(job.id, new Error("socket hang up"));
+      expect(detailOf(job.id).errorDetail).toEqual({ name: "Error", message: "socket hang up" });
+      return queue.claimNext()!;
+    };
+    // Done after a transient failure: the category stays as a trace, the detail goes.
+    const done = failOnce("d1");
+    queue.complete(done.id, "dry-run");
+    expect(detailOf(done.id)).toMatchObject({ status: "done", error: "network", errorDetail: null });
+    // Parked by the quota or the plan.
+    const parked = failOnce("d2");
+    queue.parkUntilUtcMidnight(parked.id, "quota:day");
+    expect(detailOf(parked.id)).toMatchObject({ status: "quota_wait", error: "quota:day", errorDetail: null });
+    // Cancelled while pending after a failure.
+    queue.enqueue("d3", event, false);
+    const pending = queue.claimNext()!;
+    queue.fail(pending.id, new Error("socket hang up"));
+    expect(queue.cancel(pending.id).ok).toBe(true);
+    expect(detailOf(pending.id)).toMatchObject({ status: "cancelled", error: "cancelled:admin", errorDetail: null });
+    // Retired after the last attempt: an existing category keeps its detail, "interrupted" has none.
+    queue.enqueue("d4", event, false);
+    const last = queue.claimNext()!;
+    queue.fail(last.id, new Error("socket hang up"));
+    const raw = new Database(join(dir, "queue.db"));
+    raw.query("UPDATE jobs SET attempts = max_attempts WHERE id = ?").run(last.id);
+    raw.query("UPDATE jobs SET status = 'running', attempts = max_attempts, last_error = NULL, last_error_detail = ? WHERE id = ?")
+      .run(JSON.stringify({ name: "Error", message: "old" }), done.id);
+    raw.close();
+    queue.recover();
+    expect(detailOf(last.id)).toMatchObject({ status: "dead", error: "network", errorDetail: { message: "socket hang up" } });
+    expect(detailOf(done.id)).toMatchObject({ status: "dead", error: "interrupted", errorDetail: null });
+  });
+
   test("an uncertain publication keeps its detail too", () => {
     queue.enqueue("d1", event, true);
     const job = queue.claimNext()!;
