@@ -153,7 +153,30 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
     env: buildChildEnv(model),
   });
   child.stderr.resume();
-  child.on("error", () => child.stdout.destroy());
+  // How the child ended, added to a closed connection error for the logs and
+  // the queue detail. The text keeps "ACP connection closed": still transient.
+  let ended: string | undefined;
+  child.on("error", (error) => {
+    ended ??= `could not start (${(error as NodeJS.ErrnoException).code ?? error.name})`;
+    child.stdout.destroy();
+  });
+  child.on("exit", (code, signal) => {
+    ended ??= signal ? `exited on ${signal}` : `exited with code ${code}`;
+  });
+  const exited = new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) resolve();
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
+  });
+  const explain = async (error: unknown): Promise<unknown> => {
+    // A JSON-RPC error is an answer: the child is still running.
+    if (!(error instanceof Error) || error.name === "RequestError") return error;
+    if (ended === undefined) await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 500))]);
+    // A child that never started breaks the streams with any error, an abort most of the time.
+    const closed = /\bACP connection closed\b/.test(error.message) || ended?.startsWith("could not start");
+    if (closed && ended !== undefined && !error.message.includes("(vibe-acp ")) error.message += ` (vibe-acp ${ended})`;
+    return error;
+  };
   const terminate = () => child.kill("SIGKILL");
   signal.addEventListener("abort", terminate, { once: true });
   const names = new Map<string, unknown>();
@@ -232,6 +255,8 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
         const result = await agent.request(methods.agent.session.prompt, {
           sessionId,
           prompt: [{ type: "text", text }],
+        }).catch(async (error: unknown) => {
+          throw await explain(error);
         });
         // PromptResponse.usage is declared in the ACP unstable schema but may
         // be absent from the stable v1 types. Access it defensively: the
@@ -284,8 +309,10 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
       close,
     };
   } catch (error) {
+    // Explained first: close() kills the child, which would hide how it ended.
+    const explained = await explain(error);
     close();
-    throw error;
+    throw explained;
   }
 }
 
