@@ -95,6 +95,14 @@ function exactKeys(raw: Record<string, unknown>, keys: string[], optionalKeys: s
   return null;
 }
 
+/**
+ * Path as written in the diff: trimmed, without a leading "./" (models often
+ * write ./src/a.ts). Other forms (a/ or b/ prefixes, old names) are left alone.
+ */
+function normalizePath(file: string): string {
+  return file.trim().replace(/^(?:\.\/)+/, "");
+}
+
 export function parseFinding(raw: unknown): Result<Finding> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return { ok: false, error: "finding must be an object" };
@@ -116,7 +124,7 @@ export function parseFinding(raw: unknown): Result<Finding> {
   return {
     ok: true,
     value: {
-      file: (record.file as string).trim(),
+      file: normalizePath(record.file as string),
       line: record.line as number,
       problem: (record.problem as string).trim(),
       example: (record.example as string).trim(),
@@ -153,7 +161,7 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
   return {
     ok: true,
     value: {
-      file: (record.file as string).trim(),
+      file: normalizePath(record.file as string),
       line: record.line as number,
       verdict: record.verdict,
       reason: (record.reason as string).trim(),

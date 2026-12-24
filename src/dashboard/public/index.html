@@ -1379,6 +1379,10 @@ function renderReviewTable(reviews) {
 
     const deepBadge = r.routing.deep ? ' <span class="badge badge-blue">deep</span>' : "";
     const fpBadge = r.falsePositives > 0 ? ' <span class="badge badge-gray">' + r.falsePositives + " FP</span>" : "";
+    const invalidCount = r.summary.invalid || 0;
+    const invalidBadge = invalidCount > 0
+      ? ' <span class="badge badge-yellow" title="Propositions du modèle écartées, par exemple hors des lignes ajoutées">' + esc(invalidCount) + " invalide(s)</span>"
+      : "";
 
     const models = r.passes.map(function(p) { return modelName(p.model); }).join(", ");
     const tokensStr = r.tokens ? fmtNum(r.tokens.total) : '<span class="text-faint">-</span>';
@@ -1389,7 +1393,7 @@ function renderReviewTable(reviews) {
 
     html += '<tr data-review-id="' + esc(r.id) + '" tabindex="0" role="button" aria-label="Voir le détail de ' + esc(r.repo) + ' ' + esc(prLabel) + '">';
     html += '<td class="cell-dim nowrap">' + esc(fmtDate(r.reviewedAt)) + "</td>";
-    html += "<td><div>" + esc(r.repo) + " " + esc(prLabel) + deepBadge + fpBadge + "</div>" +
+    html += "<td><div>" + esc(r.repo) + " " + esc(prLabel) + deepBadge + fpBadge + invalidBadge + "</div>" +
       '<div class="cell-faint" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(title) + "</div></td>";
     html += "<td>" + statusBadge + "</td>";
     html += '<td class="cell-num">' + (r.summary.confirmed > 0 ? '<span class="text-green" style="font-weight:600">' + r.summary.confirmed + "</span>" : '<span class="text-faint">0</span>') + "</td>";
@@ -1687,8 +1691,12 @@ function renderDetail(detail, quotas) {
     entry.summary.risks === 0 &&
     entry.summary.rejected === 0 &&
     entry.summary.errors === 0;
-  if (noAlerts) {
+  const invalid = invalidSubmissions(report);
+  if (noAlerts && invalid.length === 0) {
     html += '<div class="detail-section"><h3>Résultat</h3><div class="text-dim">Aucune alerte détectée lors de cette review.</div></div>';
+  } else if (noAlerts) {
+    html += '<div class="detail-section"><h3>Résultat</h3><div class="text-yellow">Aucune alerte retenue, mais ' + esc(invalid.length) +
+      " proposition(s) du modèle ont été écartées : la review n’a peut-être rien vérifié. Voir « Propositions invalides ».</div></div>";
   }
 
   html += renderQuotas(quotas, entry.repo + (entry.prNumber ? "#" + entry.prNumber : ""));
@@ -1795,6 +1803,8 @@ function renderDetail(detail, quotas) {
     html += "</div>";
   }
 
+  html += renderInvalidSubmissions(invalid);
+
   if (report && report.verification && report.verification.errors && report.verification.errors.length > 0) {
     html += '<div class="detail-section"><h3>Erreurs de vérification</h3>';
     for (const e of report.verification.errors) {
@@ -1804,6 +1814,33 @@ function renderDetail(detail, quotas) {
   }
 
   main.innerHTML = html;
+}
+
+/** review.invalid of a report, or an empty list for older or partial reports. */
+function invalidSubmissions(report) {
+  const list = report && report.review && Array.isArray(report.review.invalid) ? report.review.invalid : [];
+  return list.filter(function(item) { return item && typeof item === "object"; });
+}
+
+/** Set-aside submissions, model text included: everything is escaped. */
+function renderInvalidSubmissions(invalid) {
+  if (invalid.length === 0) return "";
+  let html = '<div class="detail-section"><h3>Propositions invalides (' + esc(invalid.length) + ")</h3>";
+  html += '<p class="text-dim">Propositions du modèle écartées sans vérification, par exemple sur une ligne que le diff n’ajoute pas.</p>';
+  for (const item of invalid.slice(0, 50)) {
+    const f = item.finding && typeof item.finding === "object" ? item.finding : null;
+    html += '<div style="font-size:13px;padding:6px 0;word-break:break-word">';
+    html += '<div class="text-yellow">' + esc(item.error) + "</div>";
+    if (f) {
+      html += '<div class="mono">' + esc(f.file) + ":" + esc(f.line) + "</div>";
+      if (f.problem) html += "<div>" + esc(f.problem) + "</div>";
+      if (f.suggestion) html += '<div class="text-dim">Suggestion : ' + esc(f.suggestion) + "</div>";
+    }
+    html += "</div>";
+  }
+  if (invalid.length > 50) html += '<p class="text-faint">' + esc(invalid.length - 50) + " autre(s) non affichée(s).</p>";
+  html += "</div>";
+  return html;
 }
 
 function renderFinding(f, type, reviewId, annMap) {

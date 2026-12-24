@@ -62,6 +62,18 @@ describe("parseVerdict", () => {
   });
 });
 
+describe("finding paths", () => {
+  test("a leading ./ is dropped from findings and verdicts, other prefixes are kept", () => {
+    const base = { line: 2, problem: "p", example: "e", suggestion: "s" };
+    expect(parseFinding({ ...base, file: " ./src/a.ts " })).toMatchObject({ ok: true, value: { file: "src/a.ts" } });
+    expect(parseFinding({ ...base, file: "././src/a.ts" })).toMatchObject({ ok: true, value: { file: "src/a.ts" } });
+    expect(parseFinding({ ...base, file: "b/src/a.ts" })).toMatchObject({ ok: true, value: { file: "b/src/a.ts" } });
+    expect(parseFinding({ ...base, file: "../a.ts" })).toMatchObject({ ok: true, value: { file: "../a.ts" } });
+    expect(parseVerdict({ file: "./src/a.ts", line: 2, verdict: "reject", reason: "r" }))
+      .toMatchObject({ ok: true, value: { file: "src/a.ts" } });
+  });
+});
+
 describe("isAddedLine", () => {
   test("only added lines of the new side are valid anchors", () => {
     const diff = [

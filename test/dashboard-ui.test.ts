@@ -12,6 +12,7 @@ async function loadRenderDetail(): Promise<{
   renderDetail: RenderDetail;
   queueErrorLabel: (code: string) => string;
   queueErrorCell: QueueErrorCell;
+  renderReviewTable: (reviews: unknown[]) => string;
   main: { innerHTML: string };
 }> {
   const html = await readFile(new URL("../src/dashboard/public/index.html", import.meta.url), "utf8");
@@ -24,16 +25,21 @@ async function loadRenderDetail(): Promise<{
   const windowStub = { addEventListener: () => {}, confirm: () => true };
   const factory = new Function(
     "document", "window", "location", "history", "fetch",
-    `${script.slice(0, boot)}\nreturn { renderDetail, queueErrorLabel, queueErrorCell };`,
+    `${script.slice(0, boot)}\nreturn { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable };`,
   );
-  const { renderDetail, queueErrorLabel, queueErrorCell } = factory(
+  const { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable } = factory(
     documentStub,
     windowStub,
     { hash: "" },
     { replaceState: () => {} },
     () => { throw new Error("Unexpected fetch"); },
-  ) as { renderDetail: RenderDetail; queueErrorLabel: (code: string) => string; queueErrorCell: QueueErrorCell };
-  return { renderDetail, queueErrorLabel, queueErrorCell, main };
+  ) as {
+    renderDetail: RenderDetail;
+    queueErrorLabel: (code: string) => string;
+    queueErrorCell: QueueErrorCell;
+    renderReviewTable: (reviews: unknown[]) => string;
+  };
+  return { renderDetail, queueErrorLabel, queueErrorCell, renderReviewTable, main };
 }
 
 function makeReport(): ReviewReport {
@@ -137,6 +143,56 @@ describe("dashboard detail empty state", () => {
       "Non relus, sans ligne ajoutée : logo.png",
       "Branche cible : 7 autre(s) fichier(s) modifié(s) depuis cette révision (1, 2, 3, 4, 5, ...)",
     ]) expect(main.innerHTML).toContain(text);
+  });
+});
+
+describe("set-aside submissions", () => {
+  test("a review that only mis-anchors says so, with the rejected findings as escaped text", async () => {
+    const { renderDetail, main } = await loadRenderDetail();
+    const report = makeReport();
+    report.review.passes = [{ model: "mistral-5-0-flash", inspections: 3, submissions: 2 }];
+    report.review.invalid = [
+      {
+        error: "Not an added line of the diff: <b>x.ts</b>:1",
+        finding: { file: "<img src=x onerror=alert(1)>.ts", line: 1, problem: "<script>alert(2)</script>", suggestion: "a & b" },
+      },
+      { error: "finding must be an object" },
+    ];
+    const detail = detailFor(report);
+    expect(detail.entry.summary.invalid).toBe(2);
+    renderDetail(detail, null);
+    const html = main.innerHTML;
+    expect(html).not.toContain("Aucune alerte détectée lors de cette review.");
+    expect(html).toContain("2 proposition(s) du modèle ont été écartées");
+    expect(html).toContain("Propositions invalides (2)");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;.ts:1");
+    expect(html).toContain("&lt;script&gt;alert(2)&lt;/script&gt;");
+    expect(html).toContain("Suggestion : a &amp; b");
+    expect(html).toContain("finding must be an object");
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<b>");
+  });
+
+  test("the review list counts them", async () => {
+    const { renderReviewTable } = await loadRenderDetail();
+    const report = makeReport();
+    report.review.invalid = [{ error: "Not an added line of the diff: a.ts:1" }];
+    const entry = { ...detailFor(report).entry, falsePositives: 0 };
+    expect(renderReviewTable([entry])).toContain("1 invalide(s)</span>");
+    const older = { ...entry, summary: { ...entry.summary, invalid: undefined } };
+    expect(renderReviewTable([older])).not.toContain("invalide(s)");
+  });
+
+  test("an older report without invalid entries still renders", async () => {
+    const { renderDetail, main } = await loadRenderDetail();
+    const report = makeReport();
+    delete (report.review as { invalid?: unknown }).invalid;
+    const detail = detailFor(report);
+    delete detail.entry.summary.invalid;
+    renderDetail(detail, null);
+    expect(main.innerHTML).toContain("Aucune alerte détectée lors de cette review.");
+    expect(main.innerHTML).not.toContain("Propositions invalides");
   });
 });
 

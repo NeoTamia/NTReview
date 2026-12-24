@@ -120,6 +120,8 @@ export interface ReviewEntry {
     risks: number;
     rejected: number;
     errors: number;
+    /** Submissions set aside (review.invalid). Absent from entries built before it existed. */
+    invalid?: number;
     /** Part of confirmed and risks already counted at an earlier head of the PR. */
     carried?: { confirmed: number; risks: number };
   };
@@ -284,6 +286,7 @@ export function entryFromReport(
       risks: risks.length,
       rejected: typeof verification.rejected === "number" ? verification.rejected : 0,
       errors: Array.isArray(verification.errors) ? verification.errors.length : 0,
+      invalid: Array.isArray(report.review?.invalid) ? report.review.invalid.length : 0,
       ...(carried.confirmed || carried.risks ? { carried } : {}),
     },
     error: typeof report.error === "string" ? report.error : undefined,

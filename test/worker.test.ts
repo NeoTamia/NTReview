@@ -191,7 +191,10 @@ test("a session whose only finding has no added line completes with nothing foun
   const done = await push("d1", head);
   expect(done.job).toMatchObject({ status: "done" });
   expect(done.report).toMatchObject({ status: "ok", findings: [] });
-  expect(done.report!.review.invalid).toEqual([{ error: "Not an added line of the diff: a.ts:5" }]);
+  expect(done.report!.review.invalid).toEqual([{
+    error: "Not an added line of the diff: a.ts:5",
+    finding: { file: "a.ts", line: 5, problem: "Wrong letter", suggestion: "Return b" },
+  }]);
   expect(reviews).toHaveLength(0);
 });
 
