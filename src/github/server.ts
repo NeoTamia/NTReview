@@ -25,7 +25,7 @@ import { COMMAND_EXPIRY_MS, QueueAdminChannel } from "./queue-admin.ts";
 import { ReviewStore } from "./store.ts";
 import { UsageMonitor, quotaConfigFromEnv, type AccountBudget, type QuotaConfig } from "../usage.ts";
 import { metering, QuotaExceededError } from "../metering.ts";
-import { PlanGate, PlanPausedError } from "../plan.ts";
+import { PlanGate, planHooks, PlanPausedError } from "../plan.ts";
 import { readBudgetWithoutPrompt } from "../acp.ts";
 import { allowedModelsFromEnv } from "../repo-config.ts";
 import {
@@ -61,6 +61,8 @@ export interface WebhookConfig {
   adminPath?: string;
   /** Operator allowlist of models a repository may select (NTREVIEW_ALLOWED_MODELS). */
   allowedModels?: string[];
+  /** Time limit of one job (NTREVIEW_JOB_TIMEOUT_MINUTES). Default: 90 minutes. */
+  jobTimeoutMs?: number;
 }
 
 /** Per-job context handed to the job handler. */
@@ -79,6 +81,24 @@ export class JobCancelledError extends Error {
 }
 
 const MAX_BODY_BYTES = 1_000_000;
+
+/**
+ * Time limit of a job. The longest review without retry takes 56 minutes with
+ * the default settings: six review sessions of 6 minutes, five verifications
+ * of 4 minutes. The default leaves room for a few replaced sessions.
+ */
+export const DEFAULT_JOB_TIMEOUT_MS = 90 * 60_000;
+
+/** Parse NTREVIEW_JOB_TIMEOUT_MINUTES. An invalid value stops the server. */
+export function jobTimeoutFromEnv(env: NodeJS.ProcessEnv): number {
+  const raw = env.NTREVIEW_JOB_TIMEOUT_MINUTES;
+  if (raw === undefined || raw === "") return DEFAULT_JOB_TIMEOUT_MS;
+  const minutes = Number(raw);
+  if (!/^\d+$/.test(raw) || minutes < 10 || minutes > 1440) {
+    throw new Error("NTREVIEW_JOB_TIMEOUT_MINUTES must be an integer between 10 and 1440");
+  }
+  return minutes * 60_000;
+}
 
 export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<WebhookConfig> {
   const secret = env.NTREVIEW_WEBHOOK_SECRET;
@@ -113,6 +133,7 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     adminPath: env.NTREVIEW_QUEUE_ADMIN_PATH ??
       join(env.NTREVIEW_DASHBOARD_DATA ?? join(process.cwd(), ".ntreview", "dashboard"), "queue-admin.db"),
     allowedModels: allowedModelsFromEnv(env),
+    jobTimeoutMs: jobTimeoutFromEnv(env),
   };
 }
 
@@ -174,6 +195,7 @@ async function defaultHandleJob(
   if (!owner || !repo) throw new Error(`Bad repository name: ${event.repoFullName}`);
 
   const reviewKey = `${event.repoFullName}#${event.number}`;
+  const deadline = AbortSignal.timeout(config.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS);
 
   // Plan guard before any spending (a fresh budget read sends no prompt).
   if (plan?.enabled) {
@@ -212,14 +234,8 @@ async function defaultHandleJob(
         ...metering(usage, reviewKey),
         signal: context.signal,
         repoConfig: { allowedModels: config.allowedModels },
-        ...(plan?.enabled
-          ? {
-              secondPassGate: async () => {
-                const decision = await plan.evaluate();
-                return decision.action === "allow" ? null : `plan:${decision.reason}`;
-              },
-            }
-          : {}),
+        deadline,
+        ...(plan?.enabled ? planHooks(plan) : {}),
       },
       assertActive: context.assertActive,
       saveReport: async (report) => {
@@ -378,17 +394,17 @@ export function createWebhookServer(
             log(`job ${job.id}: cancelled`);
           } else if (error instanceof PlanPausedError) {
             const until = error.decision.resumeAt ?? Date.now() + 15 * 60_000;
-            queue.parkUntil(job.id, until, `plan:${error.decision.reason}`);
+            queue.parkUntil(job.id, until, `plan:${error.decision.reason}`, error.consumed);
             log(`job ${job.id}: paused by the plan guard (${error.decision.reason}) until ${new Date(until).toISOString()}`);
           } else if (error instanceof QuotaExceededError) {
-            if (error.scope === "day") {
+            if (!error.terminal) {
               queue.parkUntilUtcMidnight(job.id, "quota:day", error.consumed);
               log(`job ${job.id}: daily quota exhausted`);
             } else {
-              // PR quota covers all revisions - it does not reset daily.
-              // Mark terminal (dead) rather than looping forever.
+              // The PR quota covers all revisions and never resets. A review
+              // that needs more than a whole day would restart every day.
               queue.fail(job.id, error);
-              log(`job ${job.id}: PR quota exhausted (${error.key}), terminal`);
+              log(`job ${job.id}: ${error.scope} quota too small for this review (${error.key}), terminal`);
             }
           } else {
             const { retry, dead, category } = queue.fail(job.id, error);

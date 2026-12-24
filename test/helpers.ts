@@ -59,7 +59,7 @@ export async function makeRepo(
 export async function commit(dir: string, files: Record<string, string | null>): Promise<string> {
   for (const [path, content] of Object.entries(files)) {
     const full = join(dir, path);
-    if (content === null) await rm(full);
+    if (content === null) await rm(full, { force: true });
     else {
       await mkdir(dirname(full), { recursive: true });
       await writeFile(full, content);

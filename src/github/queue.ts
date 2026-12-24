@@ -13,6 +13,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { ReviewErrorCode } from "../pipeline.ts";
 import type { PullRequestEvent } from "./webhook.ts";
 
 export type JobStatus =
@@ -74,9 +75,20 @@ export type ErrorCategory =
   | "timeout"
   | "rate_limit"
   | "quota_exhausted"
-  | "diff_too_large"
+  | ReviewErrorCode
   | "terminal"
   | "unknown";
+
+/**
+ * Terminal review outcomes. A new job would start again from the first session
+ * and most likely stop at the same point, at full price: an administrator or a
+ * new push decides. The type check keeps the list complete.
+ */
+const REVIEW_STOPS: Record<ReviewErrorCode, true> = {
+  diff_too_large: true,
+  session_timeout: true,
+  review_deadline: true,
+};
 
 /**
  * Classify an error into a compact category. Reads error.status (Octokit
@@ -108,7 +120,8 @@ export function categorizeError(error: unknown): { category: ErrorCategory; stat
   }
   if (!(error instanceof Error)) return { category: "unknown" };
   // Set from ReviewReport.errorCode: the message may quote reviewed content.
-  if ((error as { code?: unknown }).code === "diff_too_large") return { category: "diff_too_large" };
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && Object.hasOwn(REVIEW_STOPS, code)) return { category: code as ReviewErrorCode };
   const msg = error.message.toLowerCase();
   if (error.name === "QuotaExceededError" || msg.includes("quota exhausted")) {
     return { category: "quota_exhausted" };

@@ -3,16 +3,17 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VibeAcpProvider } from "../src/acp.ts";
-import { categorizeError } from "../src/github/queue.ts";
+import { categorizeError, isTransientCategory, WebhookQueue } from "../src/github/queue.ts";
+import { reviewFailure } from "../src/github/server.ts";
 import { metering, QuotaExceededError } from "../src/metering.ts";
-import { runReview, SESSION_RETRY_DELAYS_MS, type RunReviewOptions } from "../src/pipeline.ts";
-import { isTransportFailure } from "../src/provider.ts";
+import { runReview, SESSION_RETRY_DELAYS_MS, type ReviewReport, type RunReviewOptions } from "../src/pipeline.ts";
+import { isTransportFailure, type ProviderSessionRequest } from "../src/provider.ts";
 import { usageFromAcp, UsageMonitor } from "../src/usage.ts";
 import { FakeProvider, LIMITS_BASE, LIMITS_HEAD, makeRepo, VALID_FINDING } from "./helpers.ts";
 
 const CLOSED = () => new Error("ACP connection closed");
 const CONFIRM = [{ file: VALID_FINDING.file, line: 2, verdict: "confirm", evidence: "direct", reason: "ok" }];
-const usage = usageFromAcp({ totalTokens: 80, cachedReadTokens: 30 })!;
+const usage = usageFromAcp({ totalTokens: 80_000, cachedReadTokens: 30_000 })!;
 
 /** Run a review with a recorded, instantaneous backoff. */
 async function run(provider: FakeProvider | VibeAcpProvider, options: Partial<RunReviewOptions> = {}) {
@@ -84,8 +85,80 @@ describe("session retry", () => {
     const { report, delays } = await run(provider, { reviewTimeoutMs: 20 });
     expect(provider.requests).toHaveLength(1);
     expect(delays).toEqual([]);
-    expect(report.error).toContain("session timeout after 20 ms");
-    expect(categorizeError(new Error(report.error))).toEqual({ category: "timeout" });
+    expect(report).toMatchObject({ errorCode: "session_timeout", error: expect.stringContaining("session timeout after 20 ms") });
+  });
+
+  test("our own signals are recognized whatever the provider reports", async () => {
+    for (const text of ["The operation was aborted", "Missing review submission", "ACP connection closed"]) {
+      const onSession = async ({ signal }: ProviderSessionRequest) => {
+        await new Promise((resolve) => signal.addEventListener("abort", resolve));
+        throw new Error(text);
+      };
+      const timedOut = await run(new FakeProvider({ onSession }), { reviewTimeoutMs: 20 });
+      expect(timedOut.report.errorCode).toBe("session_timeout");
+      const cancelled = await run(new FakeProvider({ onSession }), { signal: AbortSignal.abort(new Error("cancelled by an administrator")) });
+      expect(cancelled.report.errorCode).toBeUndefined();
+      expect(cancelled.report.error).toContain("cancelled by an administrator");
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new Error("cancelled by an administrator")), 20);
+      expect((await run(new FakeProvider({ onSession }), { signal: controller.signal })).report.error).toContain("cancelled");
+    }
+    // A verification that runs out of time is terminal too.
+    const verify = new FakeProvider({
+      review: () => [VALID_FINDING],
+      onSession: async ({ mode, signal }) => {
+        if (mode === "verify") await new Promise((resolve) => signal.addEventListener("abort", resolve));
+      },
+    });
+    expect((await run(verify, { verifyTimeoutMs: 20 })).report).toMatchObject({ errorCode: "session_timeout", findings: [] });
+  });
+
+  test("the queue never restarts a timed-out or overdue job", async () => {
+    for (const code of ["session_timeout", "review_deadline"] as const) {
+      const report = { errorCode: code } as ReviewReport;
+      const error = reviewFailure({ status: "error", reason: "Review session failed (m): session timeout after 1 ms", report });
+      expect(categorizeError(error)).toEqual({ category: code });
+      expect(isTransientCategory(code)).toBe(false);
+      const queue = new WebhookQueue(":memory:");
+      queue.enqueue("d", { action: "deep", requester: "a", number: 1, repoFullName: "o/r", installationId: 1 }, false);
+      const job = queue.claimNext()!;
+      expect(queue.fail(job.id, error)).toEqual({ retry: false, dead: true, category: code });
+      expect(queue.claimNext()).toBeNull();
+      // An administrator can still ask for it.
+      expect(queue.retry(job.id).ok).toBe(true);
+      queue.close();
+    }
+  });
+
+  test("the job deadline stops a session, a backoff and the next session, after a cancellation", async () => {
+    for (const during of ["session", "backoff", "next"]) {
+      const controller = new AbortController();
+      const provider = new FakeProvider({
+        review: () => (during === "next" ? [VALID_FINDING] : CLOSED()),
+        verify: () => CONFIRM,
+        onSession: () => {
+          if (during !== "backoff") controller.abort();
+        },
+      });
+      // FakeProvider reports an aborted session by itself: hide the signal to end "next" normally.
+      const factory = () => ({
+        id: "fake",
+        runSession: (req: ProviderSessionRequest) =>
+          provider.runSession(during === "next" ? { ...req, signal: new AbortController().signal } : req),
+      });
+      const { report } = await run(provider, {
+        providerFactory: factory,
+        deadline: controller.signal,
+        sleep: async () => controller.abort(),
+      });
+      expect(report).toMatchObject({ status: "error", errorCode: "review_deadline", findings: [] });
+      expect(provider.requests).toHaveLength(1);
+    }
+    const both = await run(new FakeProvider(), {
+      deadline: AbortSignal.abort(), signal: AbortSignal.abort(new Error("cancelled by an administrator")),
+    });
+    expect(both.report.errorCode).toBeUndefined();
+    expect(both.report.error).toContain("cancelled");
   });
 
   test("a cancellation wins during a session and during the backoff", async () => {
@@ -110,7 +183,7 @@ describe("session retry", () => {
   });
 
   test("each attempt is charged once and the quota is checked before the next one", async () => {
-    const monitor = new UsageMonitor(":memory:", { dailyTokens: 100 });
+    const monitor = new UsageMonitor(":memory:", { dailyTokens: 100_000 });
     const provider = new FakeProvider({
       review: CLOSED,
       onSession: (req) => {
@@ -121,7 +194,58 @@ describe("session retry", () => {
     });
     await expect(run(provider, metering(monitor, "octo/demo#1"))).rejects.toBeInstanceOf(QuotaExceededError);
     expect(provider.requests).toHaveLength(2);
-    expect(monitor.dailyUsed()).toBe(100);
+    expect(monitor.dailyUsed()).toBe(100_000);
+    monitor.close();
+  });
+});
+
+describe("active token limits", () => {
+  const key = "octo/demo#1";
+
+  test("a lost session without any measurement is replaced, then blocks the other reviews", async () => {
+    for (const config of [{ dailyTokens: 1_000_000 }, { prTokens: 1_000_000 }]) {
+      const monitor = new UsageMonitor(":memory:", config);
+      const provider: FakeProvider = new FakeProvider({
+        review: () => (provider.requests.length === 1 ? CLOSED() : [VALID_FINDING]),
+        verify: () => CONFIRM,
+        // Like the ACP provider: the callback runs before the session error is known.
+        onSession: (req) => {
+          const id = `s${provider.requests.length}`;
+          if (id === "s1") req.onMissingUsage!(id);
+          else req.onUsage!(id, usage);
+        },
+      });
+      const { report, delays } = await run(provider, metering(monitor, key));
+      expect(report).toMatchObject({ status: "ok", tokens: null, review: { sessionRetries: 1 } });
+      expect(report.findings).toHaveLength(1);
+      expect(delays).toEqual([2_000]);
+      // The total stays unknown for everybody else.
+      expect(monitor.prUsed(key)).toBeNull();
+      expect(() => metering(monitor, key).checkQuota()).toThrow(QuotaExceededError);
+      monitor.close();
+    }
+  });
+
+  test("when every attempt is lost the connection error is reported and the next job is refused", async () => {
+    const monitor = new UsageMonitor(":memory:", { dailyTokens: 1_000_000 });
+    const provider: FakeProvider = new FakeProvider({
+      review: CLOSED,
+      onSession: (req) => req.onMissingUsage!(`s${provider.requests.length}`),
+    });
+    const { report } = await run(provider, metering(monitor, key));
+    expect(provider.requests).toHaveLength(3);
+    expect(categorizeError(new Error(report.error))).toEqual({ category: "vibe_acp" });
+    await expect(run(provider, metering(monitor, key))).rejects.toBeInstanceOf(QuotaExceededError);
+    expect(provider.requests).toHaveLength(3);
+    monitor.close();
+  });
+
+  test("a finished session without measurement still fails closed", async () => {
+    const monitor = new UsageMonitor(":memory:", { dailyTokens: 1_000_000 });
+    const provider = new FakeProvider({ onSession: (req) => req.onMissingUsage!("s") });
+    const { report } = await run(provider, metering(monitor, key));
+    expect(report.error).toContain("Missing token measurement with active limits");
+    expect(provider.requests).toHaveLength(1);
     monitor.close();
   });
 });
@@ -174,6 +298,6 @@ for await (const line of console) {
     expect(report.status).toBe("ok");
     expect(delays).toEqual([2_000]);
     expect(report.review.passes).toEqual([{ model: "mistral-5-0-flash", inspections: 0, submissions: 1 }]);
-    expect(report.tokens?.byModel).toEqual({ "mistral-5-0-flash": 100, "zai-glm-5-3": 50 });
+    expect(report.tokens?.byModel).toEqual({ "mistral-5-0-flash": 100, "zai-glm-5-3": 50_000 });
   });
 });

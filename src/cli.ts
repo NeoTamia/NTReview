@@ -15,7 +15,7 @@ import { createDashboardServer } from "./dashboard/server.ts";
 import { defaultDataDir, DashboardStore } from "./dashboard/store.ts";
 import { importGithubCache, importResultsFile, importSingleReport } from "./dashboard/import.ts";
 import { adminConfigFromEnv } from "./dashboard/admin.ts";
-import { PlanGate } from "./plan.ts";
+import { PlanGate, planHooks } from "./plan.ts";
 import { readBudgetWithoutPrompt } from "./acp.ts";
 import { allowedModelsFromEnv } from "./repo-config.ts";
 import type { AccountBudget } from "./usage.ts";
@@ -133,6 +133,7 @@ function summarize(report: ReviewReport): string {
     `diff: ${report.diff.files.length} file(s), ${report.diff.addedLines} added line(s)${report.diff.truncated ? " (truncated)" : ""}`,
     ...(report.diff.batches ? [`batches: ${report.diff.batches} session(s) per pass`] : []),
     ...(report.diff.omitted ? [`not reviewed (oversized diff): ${report.diff.omitted.join(", ")}`] : []),
+    ...(report.diff.deferred ? [`not reviewed (no verification slot left): ${report.diff.deferred.join(", ")}`] : []),
     `routing: ${report.review.routing.changedLines} changed line(s), second pass: ${report.review.routing.secondPass ?? "none"}` +
       (report.review.routing.secondPassSkipped ? ` (skipped: ${report.review.routing.secondPassSkipped})` : ""),
     `repository config: ${report.repoConfig?.status ?? "n/a"}`,
@@ -210,10 +211,7 @@ async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
         if (decision.action === "no_deep" && options.deep) {
           err(`plan guard: deep pass disabled (${decision.reason}); GLM verification still runs\n`);
         }
-        options.secondPassGate = async () => {
-          const next = await plan.evaluate();
-          return next.action === "allow" ? null : `plan:${next.reason}`;
-        };
+        Object.assign(options, planHooks(plan));
       }
     }
     report = await runReview(options);

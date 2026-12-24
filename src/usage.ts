@@ -130,6 +130,8 @@ export function utcDay(now: number = Date.now()): string {
 const NET_SUM = `CASE WHEN COUNT(*) = COUNT(outside_cache_tokens)
                  THEN COALESCE(SUM(outside_cache_tokens), 0) END`;
 
+const NOT_EXCEPTED = "session_id NOT IN (SELECT value FROM json_each(?))";
+
 export class UsageMonitor {
   private readonly db: Database;
   private readonly config: QuotaConfig;
@@ -426,26 +428,26 @@ export class UsageMonitor {
   }
 
   /** A missing counter makes the entire scoped sum unknown. */
-  dailyUsed(now: number = Date.now()): number | null {
+  dailyUsed(now: number = Date.now(), except: string[] = []): number | null {
     const day = utcDay(now);
     const dayStart = new Date(day + "T00:00:00.000Z").getTime();
     const dayEnd = dayStart + 86_400_000;
     const row = this.db
       .query(
         `SELECT ${NET_SUM} as n FROM session_usage
-         WHERE recorded_at >= ? AND recorded_at < ?`,
+         WHERE recorded_at >= ? AND recorded_at < ? AND ${NOT_EXCEPTED}`,
       )
-      .get(dayStart, dayEnd) as { n: number | null };
+      .get(dayStart, dayEnd, JSON.stringify(except)) as { n: number | null };
     return row.n;
   }
 
   /** Lifetime of a PR, including all revisions and verification sessions. */
-  prUsed(reviewKey: string): number | null {
+  prUsed(reviewKey: string, except: string[] = []): number | null {
     const row = this.db
       .query(
-        `SELECT ${NET_SUM} as n FROM session_usage WHERE review_key = ?`,
+        `SELECT ${NET_SUM} as n FROM session_usage WHERE review_key = ? AND ${NOT_EXCEPTED}`,
       )
-      .get(reviewKey) as { n: number | null };
+      .get(reviewKey, JSON.stringify(except)) as { n: number | null };
     return row.n;
   }
 
@@ -454,20 +456,21 @@ export class UsageMonitor {
    * of exhausted scopes. When quotas are disabled, always returns [].
    * Unknown future usage is not estimated — the check is against recorded
    * consumption only. A session that pushes usage over the limit mid-flight
-   * is allowed to finish; the next session is blocked.
+   * is allowed to finish; the next session is blocked. Sessions listed in
+   * "except" are left out of the sums (see metering.ts).
    */
-  checkQuotas(reviewKey?: string, now: number = Date.now()): QuotaScope[] {
-    return this.quotaState(reviewKey, now).filter(scope => !scope.remainingTokens);
+  checkQuotas(reviewKey?: string, now: number = Date.now(), except: string[] = []): QuotaScope[] {
+    return this.quotaState(reviewKey, now, except).filter(scope => !scope.remainingTokens);
   }
 
   /** Full quota state for dashboard / CLI display. Read-only. */
-  quotaState(reviewKey?: string, now: number = Date.now()): QuotaScope[] {
+  quotaState(reviewKey?: string, now: number = Date.now(), except: string[] = []): QuotaScope[] {
     if (!this.enabled) return [];
     const scopes: QuotaScope[] = [];
     const day = utcDay(now);
 
     if (this.config.dailyTokens !== undefined) {
-      const used = this.dailyUsed(now);
+      const used = this.dailyUsed(now, except);
       scopes.push({
         kind: "day",
         key: day,
@@ -479,7 +482,7 @@ export class UsageMonitor {
     }
 
     if (this.config.prTokens !== undefined && reviewKey) {
-      const used = this.prUsed(reviewKey);
+      const used = this.prUsed(reviewKey, except);
       scopes.push({
         kind: "pr",
         key: reviewKey,

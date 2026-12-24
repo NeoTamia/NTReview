@@ -10,8 +10,8 @@
 // happened, the guard asks Vibe again WITHOUT sending a prompt (no model call)
 // before any spending. If no fresh measurement is available the configured
 // policy applies explicitly: "pause" (default) or "continue" without deep
-// passes. GLM verification is never disabled by this guard: it gates review
-// startup and every DeepSeek pass.
+// passes. The guard is consulted before every session: a pause stops the
+// review, whatever the model, while the deep cutoff only skips DeepSeek.
 // Local token quotas (usage.ts) stay in force independently. Nothing here
 // changes Vibe settings and there is never a paid fallback.
 import type { AccountBudget, UsageMonitor } from "./usage.ts";
@@ -225,8 +225,30 @@ export class PlanGate {
   }
 }
 
-/** Raised before any spending when the plan guard pauses a job. */
+/**
+ * Pipeline hooks. A pause stops the review before its next session, whatever
+ * the model. A closed deep cutoff only skips DeepSeek.
+ */
+export function planHooks(gate: PlanGate) {
+  const evaluate = async () => {
+    const decision = await gate.evaluate();
+    if (decision.action === "pause") throw new PlanPausedError(decision);
+    return decision;
+  };
+  return {
+    checkPlan: async () => void (await evaluate()),
+    secondPassGate: async () => {
+      const decision = await evaluate();
+      return decision.action === "allow" ? null : `plan:${decision.reason}`;
+    },
+  };
+}
+
+/** Raised before a session when the plan guard pauses a job. */
 export class PlanPausedError extends Error {
+  /** True once a session was started: the attempt then counts. */
+  consumed = false;
+
   constructor(readonly decision: PlanDecision) {
     super(`plan guard: ${decision.action} (${decision.reason})`);
     this.name = "PlanPausedError";

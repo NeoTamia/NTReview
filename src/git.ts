@@ -42,6 +42,8 @@ export async function resolveRevision(repo: string, rev: string): Promise<string
 
 /** The diff cannot be reviewed within the session caps. Never retried. */
 export class DiffTooLargeError extends Error {
+  readonly code = "diff_too_large";
+
   constructor(message: string) {
     super(message);
     this.name = "DiffTooLargeError";

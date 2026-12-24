@@ -543,11 +543,11 @@ describe("selective second pass", () => {
 
 describe("session metering", () => {
   const key = "octo/demo#42";
-  const usage = usageFromAcp({ totalTokens: 80, cachedReadTokens: 30 })!;
+  const usage = usageFromAcp({ totalTokens: 80_000, cachedReadTokens: 30_000 })!;
 
   test("a depleted PR wins over the daily limit before verification", async () => {
     const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
-    const monitor = new UsageMonitor(":memory:", { prTokens: 50, dailyTokens: 50 });
+    const monitor = new UsageMonitor(":memory:", { prTokens: 50_000, dailyTokens: 50_000 });
     const provider = new FakeProvider({
       review: () => [VALID_FINDING],
       onSession(req) {
@@ -564,13 +564,13 @@ describe("session metering", () => {
       expect(error).toMatchObject({ scope: "pr", consumed: true });
     }
     expect(provider.requests.map(r => r.mode)).toEqual(["review"]);
-    expect(monitor.dailyUsed()).toBe(50);
+    expect(monitor.dailyUsed()).toBe(50_000);
     monitor.close();
   });
 
   test("a missing second pass invalidates partial totals and suspends the affected quota", async () => {
     const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
-    const monitor = new UsageMonitor(":memory:", { dailyTokens: 300 });
+    const monitor = new UsageMonitor(":memory:", { dailyTokens: 300_000 });
     const provider = new FakeProvider({
       onSession(req) {
         if (req.model.startsWith("mistral")) req.onUsage!("s1", usage);
@@ -603,9 +603,9 @@ describe("session metering", () => {
     const report = await runReview({ repo: dir, base, head, skill: SKILL,
       providerFactory: () => provider, ...metering(monitor, key) });
     expect(report.status).toBe("error");
-    expect(report.tokens).toEqual({total: 100, cached: 60,
-      byModel: {"mistral-5-0-flash": 50, "zai-glm-5-3": 50}});
-    expect(monitor.prUsed(key)).toBe(100);
+    expect(report.tokens).toEqual({total: 100_000, cached: 60_000,
+      byModel: {"mistral-5-0-flash": 50_000, "zai-glm-5-3": 50_000}});
+    expect(monitor.prUsed(key)).toBe(100_000);
     expect(monitor.latestBudget()).toEqual(budget);
     monitor.close();
   });

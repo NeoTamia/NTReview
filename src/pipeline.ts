@@ -1,11 +1,11 @@
 // Verify candidates individually and retain decisions even when a later session fails.
 // Publishable findings and compatibility risks require the whole batch to succeed.
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { QuotaExceededError } from "./metering.ts";
+import { PlanPausedError } from "./plan.ts";
 import { VibeAcpProvider } from "./acp.ts";
 import { changedFlagContext, relatedTestExcerpts } from "./evidence.ts";
 import {
@@ -36,7 +36,7 @@ import {
   RepoConfigError,
   type RepoConfig,
 } from "./repo-config.ts";
-import { planBatches, planIncremental } from "./scope.ts";
+import { contractOf, isLockFile, planBatches, planIncremental } from "./scope.ts";
 
 export interface RunReviewOptions {
   repo: string;
@@ -65,14 +65,28 @@ export interface RunReviewOptions {
    * exhausted. The error propagates to the caller unmodified.
    */
   checkQuota?: () => void;
+  /**
+   * Called once, before the first session, with every session the review is
+   * already known to need. Throw to refuse a review that cannot be finished.
+   */
+  preflight?: (planned: PlannedSession[]) => void;
+  /** Called before each session, retries included. Throw PlanPausedError to stop. */
+  checkPlan?: () => Promise<void> | void;
   onBudget?: ProviderSessionRequest["onBudget"];
   onMissingUsage?: (sessionId: string, model: string, mode: SessionMode) => void;
+  /**
+   * The connection of this unmeasured session broke. Called after
+   * onMissingUsage threw, so that a replacement session may start.
+   */
+  onLostSession?: (sessionId: string) => void;
   /** Aborts every running and future session (administrative cancellation). */
   signal?: AbortSignal;
+  /** Aborted when the whole job has run for too long. Never retried. */
+  deadline?: AbortSignal;
   /**
    * Consulted right before every DeepSeek pass, including an explicitly
    * selected primary pass. Returns null to allow it, or a compact reason code
-   * to skip it (Vibe plan guard). GLM verification is never gated here.
+   * to skip it (Vibe plan guard). GLM verification only depends on checkPlan.
    */
   secondPassGate?: (reason: "manual" | "complex") => Promise<string | null> | string | null;
   /**
@@ -89,6 +103,12 @@ export interface RunReviewOptions {
   previousReport?: ReviewReport | null;
   /** Backoff timer between two attempts of a session (tests). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
+}
+
+export interface PlannedSession {
+  mode: SessionMode;
+  /** Length of the diff given to the session. */
+  characters: number;
 }
 
 export interface ReviewedFinding extends Finding {
@@ -115,6 +135,8 @@ export interface ReviewReport {
     batches?: number;
     /** Lock files left out of an oversized diff: no model read them. */
     omitted?: string[];
+    /** Files of batches not started because every verification slot was taken. */
+    deferred?: string[];
   };
   snapshot: {
     files: number;
@@ -133,6 +155,7 @@ export interface ReviewReport {
       /**
        * Reason code when a second pass was requested or due but skipped. With
        * secondPass also set, the pass stopped between two file batches.
+       * "candidate_cap" means no verification slot was left for its findings.
        */
       secondPassSkipped?: string;
     };
@@ -142,6 +165,8 @@ export interface ReviewReport {
     invalid: { error: string }[];
     inspections: TraceEntry[];
     droppedByCap: number;
+    /** "file:line" of the candidates the cap left without a verdict. */
+    dropped?: string[];
     /** Sessions restarted after a lost provider connection. */
     sessionRetries?: number;
   };
@@ -174,8 +199,10 @@ export interface ReviewReport {
     reason?: string;
     /** Unchanged files that were not sent to the review models again. */
     reusedFiles: string[];
-    /** Earlier findings put back through verification at this head. */
+    /** Earlier candidates, whatever their verdict, queued for verification at this head. */
     carriedFindings: number;
+    /** Changed files not sent because they only delete lines or hold binary data. */
+    unanchoredFiles?: string[];
   };
   /**
    * Measured token usage aggregated from all ACP sessions in this review.
@@ -190,14 +217,33 @@ export interface ReviewReport {
   } | null;
   error?: string;
   /** Stable machine-readable cause, used by the queue instead of the message. */
-  errorCode?: "diff_too_large";
+  errorCode?: ReviewErrorCode;
+}
+
+/** Causes the queue must never retry by itself. */
+export const REVIEW_ERROR_CODES = ["diff_too_large", "session_timeout", "review_deadline"] as const;
+export type ReviewErrorCode = (typeof REVIEW_ERROR_CODES)[number];
+
+class ReviewStoppedError extends Error {
+  constructor(readonly code: ReviewErrorCode, message: string) {
+    super(message);
+    this.name = "ReviewStoppedError";
+  }
+}
+
+/** Quota and plan stops reach the caller unmodified: the job waits instead of failing. */
+function isPause(error: unknown): boolean {
+  return error instanceof QuotaExceededError || error instanceof PlanPausedError;
 }
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function fail(report: ReviewReport, error: string): ReviewReport {
+function fail(report: ReviewReport, error: string, cause?: unknown): ReviewReport {
+  const code = (cause as { code?: unknown } | undefined)?.code;
+  const known = REVIEW_ERROR_CODES.find((c) => c === code);
+  if (known) report.errorCode = known;
   report.status = "error";
   report.error = error;
   report.findings = [];
@@ -215,9 +261,8 @@ function reviewSize(changes: Map<string, number>): number {
   for (const [file, count] of changes) {
     if (
       isTestFile(file) ||
-      /(^|\/)docs?\/|\.(mdx?|rst|lock)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|bun\.lockb)$/i.test(
-        file,
-      )
+      isLockFile(file) ||
+      /(^|\/)docs?\/|\.(mdx?|rst)$/i.test(file)
     )
       continue;
     lines += count;
@@ -258,9 +303,11 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
   let total = 0;
   let cached = 0;
   let incomplete = false;
+  let started = false;
   async function runAttempt(req: ProviderSessionRequest) {
     const { model, mode } = req;
     let accounted = false;
+    let unmeasured: { id: string; error: unknown } | undefined;
     const onUsage: NonNullable<ProviderSessionRequest["onUsage"]> = (id, usage) => {
       accounted = true;
       if (seen.has(id)) return;
@@ -276,23 +323,40 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       accounted = true;
       incomplete = true;
       report.tokens = null;
-      options.onMissingUsage?.(id, model, mode);
+      try {
+        options.onMissingUsage?.(id, model, mode);
+      } catch (error) {
+        // Thrown below: inside the provider it would hide the session error.
+        unmeasured = { id, error };
+      }
     };
     let result;
     try {
       result = await factory(mode, model).runSession({ ...req, onUsage, onMissingUsage, onBudget: options.onBudget });
     } catch (error) {
       if (!accounted) report.tokens = null;
+      if (unmeasured) {
+        if (!isTransportFailure(error)) throw unmeasured.error;
+        options.onLostSession?.(unmeasured.id);
+      }
       throw error;
     }
     if (!accounted && result.usage && result.sessionId) onUsage(result.sessionId, result.usage);
     if (!accounted) onMissingUsage(result.sessionId ?? crypto.randomUUID());
+    if (unmeasured) throw unmeasured.error;
     return result;
+  }
+  function assertOpen() {
+    options.signal?.throwIfAborted();
+    if (options.deadline?.aborted) {
+      throw new ReviewStoppedError("review_deadline", "review stopped: job time limit reached");
+    }
   }
   /**
    * Run one session, restarting it when the provider connection breaks. Every
-   * attempt checks the quota, gets its own time budget and starts in an empty
-   * directory, so submissions of a broken attempt are never read twice.
+   * attempt checks the quota and the plan, gets its own time budget and starts
+   * in an empty directory, so submissions of a broken attempt are never read
+   * twice.
    */
   async function runSession(
     req: Omit<ProviderSessionRequest, "workDir" | "signal">,
@@ -300,24 +364,27 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     snapshotJson: string,
   ) {
     for (let attempt = 0; ; attempt++) {
-      options.signal?.throwIfAborted();
+      assertOpen();
       options.checkQuota?.();
+      await options.checkPlan?.();
       const workDir = await mkdtemp(join(work, `${req.mode}-`));
       await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
       const timeout = AbortSignal.timeout(timeoutMs);
-      const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      const stops = [options.signal, options.deadline].filter((s) => s !== undefined);
+      started = true;
       try {
-        return await runAttempt({ ...req, workDir, signal });
+        return await runAttempt({ ...req, workDir, signal: AbortSignal.any([...stops, timeout]) });
       } catch (error) {
+        // Our own signals first: they kill the child, and the provider may then
+        // report anything, a closed connection most of the time.
+        assertOpen();
+        if (timeout.aborted) throw new ReviewStoppedError("session_timeout", `session timeout after ${timeoutMs} ms`);
         if (!isTransportFailure(error)) throw error;
-        // Cancelling or timing out kills the child, which also closes the connection.
-        options.signal?.throwIfAborted();
-        if (timeout.aborted) throw new Error(`session timeout after ${timeoutMs} ms`);
         const delay = SESSION_RETRY_DELAYS_MS[attempt];
         if (delay === undefined) throw error;
         report.review.sessionRetries = (report.review.sessionRetries ?? 0) + 1;
         // An abort ends the wait early; the next turn of the loop reports it.
-        await sleep(delay, options.signal).catch(() => {});
+        await sleep(delay, AbortSignal.any(stops)).catch(() => {});
       }
     }
   }
@@ -410,25 +477,25 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     };
     // Any change of model, prompt or repository setting invalidates reuse.
     const blank = { diff: "", tests: [], base: "", head: "", otherFiles: [""] };
-    const contract = createHash("sha256")
-      .update(JSON.stringify([
-        model,
-        SECOND_REVIEW_MODEL,
-        verifyModel,
-        threshold,
-        repoConfig?.ignore ?? [],
-        buildReviewPrompt({ ...guidance, ...blank, diffTruncated: false }),
-        buildVerifyPrompt({
-          ...blank,
-          finding: { file: "", line: 1, problem: "", example: "", suggestion: "" },
-          excerpt: "",
-          rules: guidance.rules,
-        }),
-      ]))
-      .digest("hex");
+    const contract = contractOf([
+      model,
+      SECOND_REVIEW_MODEL,
+      verifyModel,
+      threshold,
+      repoConfig?.ignore ?? [],
+      buildReviewPrompt({ ...guidance, ...blank, diffTruncated: false }),
+      buildVerifyPrompt({
+        ...blank,
+        finding: { file: "", line: 1, problem: "", example: "", suggestion: "" },
+        excerpt: "",
+        rules: guidance.rules,
+      }),
+    ]);
     const sections = splitDiff(diff.text);
     let pending = sections;
     let carried: Finding[] = [];
+    let retained = 0;
+    const uncovered = new Set<string>();
     if (options.previousReport && !routing.deep) {
       const plan = await planIncremental({
         repo: options.repo,
@@ -448,22 +515,25 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         carriedFindings: 0,
       };
       if (plan.mode === "incremental") {
-        ({ pending, carried } = plan);
-        // Only the lines sent to the models count for the automatic second pass.
-        const sent = new Set(pending.map((s) => s.path));
-        routing.changedLines = reviewSize(new Map([...parsed.changes].filter(([path]) => sent.has(path))));
+        ({ pending, carried, retained } = plan);
+        if (plan.unanchored.length) report.incremental.unanchoredFiles = plan.unanchored;
+        for (const path of plan.unanchored) uncovered.add(path);
       }
     }
-    const { batches, omitted } = planBatches(pending);
+    const incremental = report.incremental?.mode === "incremental";
+    const { batches, omitted } = planBatches(pending, incremental);
     if (batches.length > 1) report.diff.batches = batches.length;
     if (omitted.length) report.diff.omitted = omitted;
     const unread = new Set(omitted);
-    carried = carried.filter((f) => !unread.has(f.file));
-    if (report.incremental) report.incremental.carriedFindings = carried.length;
-    report.coverage = {
-      contract,
-      files: sections.map((s) => s.path).filter((path) => path !== "" && !unread.has(path)),
-    };
+    if (incremental) {
+      // Only the lines sent to the models count for the automatic second pass.
+      const sent = new Set(batches.flat().map((s) => s.path));
+      routing.changedLines = reviewSize(new Map([...parsed.changes].filter(([path]) => sent.has(path))));
+      // Pending files left without a batch were not read, whatever the reason.
+      for (const { path } of pending) if (!sent.has(path)) uncovered.add(path);
+      report.incremental!.carriedFindings = carried.length;
+    }
+    for (const path of omitted) uncovered.add(path);
 
     const snapshot = await readSnapshot(options.repo, headSha, {
       prioritize: parsed.files,
@@ -503,20 +573,45 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     }
 
     const anchorOf = (f: Finding) => `${f.file}:${f.line}`;
-    const candidates = report.review.candidates;
-    candidates.push(...carried);
+    const partOf = (f: Finding) => parts.find(({ paths }) => paths.has(f.file)) ??
+      evidence(sections.filter((s) => s.path === f.file));
+    // maxFindings bounds the verifications of the whole review. Earlier findings
+    // come first but leave slots to new ones; the slots nobody needs go back to
+    // the other earlier candidates.
+    const reserved = Math.max(1, Math.floor(maxFindings / 2));
+    const freshSlots = maxFindings - Math.min(retained, maxFindings - reserved);
+    const fresh: Finding[] = [];
     const submitted = new Set(carried.map(anchorOf));
     const models = model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
+    const planned: PlannedSession[] = [
+      ...models
+        .filter((_, index) => index === 0 || routing.deep || routing.changedLines >= threshold)
+        .flatMap(() => parts.map((part) => ({ mode: "review" as const, characters: part.diff.length }))),
+      ...carried
+        .slice(0, maxFindings)
+        .map((f) => ({ mode: "verify" as const, characters: partOf(f).diff.length })),
+    ];
+    if (planned.length) options.preflight?.(planned);
     review: for (const [index, reviewer] of models.entries()) {
       if (
         index === 1 &&
         !routing.deep &&
-        (routing.changedLines < threshold || candidates.length > carried.length)
+        (routing.changedLines < threshold || fresh.length > 0)
       )
         break;
       // One entry per model, whatever the number of batches.
       let pass: ReviewReport["review"]["passes"][number] | undefined;
-      for (const { paths, ...part } of parts) {
+      for (const [batch, { paths, ...part }] of parts.entries()) {
+        if (fresh.length >= freshSlots) {
+          // A further session could only submit candidates that nobody verifies.
+          if (index === 0) {
+            const deferred = parts.slice(batch).flatMap((p) => [...p.paths]).filter(Boolean);
+            report.diff.deferred = deferred;
+            for (const path of deferred) uncovered.add(path);
+          }
+          if (routing.deep || index === 1) routing.secondPassSkipped = "candidate_cap";
+          break review;
+        }
         if (reviewer === SECOND_REVIEW_MODEL) {
           const reason = index === 0 || routing.deep ? "manual" : "complex";
           const blocked = await options.secondPassGate?.(reason);
@@ -536,6 +631,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
               prompt: buildReviewPrompt({
                 ...guidance,
                 ...part,
+                maxFindings: freshSlots - fresh.length,
                 diffTruncated: diff.truncated,
                 known: carried.filter((f) => paths.has(f.file)),
                 base: baseSha,
@@ -546,9 +642,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
             snapshotJson,
           );
         } catch (error) {
-          // Quota errors propagate to the caller unmodified.
-          if (error instanceof QuotaExceededError) throw error;
-          return fail(report, `Review session failed (${reviewer}): ${message(error)}`);
+          if (isPause(error)) throw error;
+          return fail(report, `Review session failed (${reviewer}): ${message(error)}`, error);
         }
         if (!pass) {
           pass = { model: reviewer, inspections: 0, submissions: 0 };
@@ -575,21 +670,31 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           valid = true;
           if (submitted.has(anchorOf(finding))) continue;
           submitted.add(anchorOf(finding));
-          candidates.push(finding);
+          fresh.push(finding);
         }
+        report.review.candidates = [...carried, ...fresh];
         if (!valid) return fail(report, "No valid finding submitted");
       }
     }
-    const capped = candidates.slice(0, maxFindings);
-    report.review.droppedByCap = candidates.length - capped.length;
+    const kept = fresh.slice(0, freshSlots);
+    // A lock file omitted from an oversized diff cannot be shown to the verifier.
+    const verifiable = carried.filter((f) => !unread.has(f.file));
+    const capped = [...verifiable.slice(0, maxFindings - kept.length), ...kept];
+    report.review.candidates = [...carried, ...fresh];
+    const dropped = report.review.candidates.filter((f) => !capped.includes(f)).map(anchorOf);
+    report.review.droppedByCap = dropped.length;
+    if (dropped.length) report.review.dropped = dropped;
+    report.coverage = {
+      contract,
+      files: sections.map((s) => s.path).filter((path) => path !== "" && !uncovered.has(path)),
+    };
 
     // --- Independent verification, one separate session per candidate --------
     const findings: ReviewedFinding[] = [];
     const risks: ReviewedFinding[] = [];
-    for (const [index, finding] of capped.entries()) {
+    for (const finding of capped) {
       // A finding on an unchanged file is checked against the diff of that file.
-      const { paths: _, ...part } = parts.find(({ paths }) => paths.has(finding.file)) ??
-        evidence(sections.filter((s) => s.path === finding.file));
+      const { paths: _, ...part } = partOf(finding);
       const verifyPrompt = buildVerifyPrompt({
         ...part,
         finding,
@@ -605,12 +710,12 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           snapshotJson,
         );
       } catch (error) {
-        // Quota errors propagate to the caller unmodified.
-        if (error instanceof QuotaExceededError) throw error;
+        if (isPause(error)) throw error;
         report.verification.errors.push(`${finding.file}:${finding.line}: ${message(error)}`);
         return fail(
           report,
           `Verification session failed for ${finding.file}:${finding.line}: ${message(error)}. No finding retained.`,
+          error,
         );
       }
       const verdictRaw =
@@ -644,7 +749,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       const reviewed: ReviewedFinding = {
         ...finding,
         verification: value.reason,
-        ...(index < carried.length ? { carriedFrom: report.incremental!.previousHead } : {}),
+        ...(carried.includes(finding) ? { carriedFrom: report.incremental!.previousHead } : {}),
       };
       if (value.verdict === "confirm") {
         report.verification.confirmed++;
@@ -659,14 +764,12 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     report.findings = findings;
     return report;
   } catch (error) {
-    // Quota errors propagate to the caller unmodified - the worker needs to
-    // distinguish them from review failures to park until the daily reset.
-    if (error instanceof QuotaExceededError) throw error;
-    if (error instanceof DiffTooLargeError) {
-      report.diff.truncated = true;
-      report.errorCode = "diff_too_large";
-    }
-    return fail(report, message(error));
+    // The worker must tell these from a failure, to park the job until the
+    // daily reset or the plan renewal.
+    if (error instanceof PlanPausedError) error.consumed = started;
+    if (isPause(error)) throw error;
+    if (error instanceof DiffTooLargeError) report.diff.truncated = true;
+    return fail(report, message(error), error);
   } finally {
     await rm(work, { recursive: true, force: true });
   }
