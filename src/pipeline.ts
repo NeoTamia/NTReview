@@ -162,7 +162,12 @@ export interface ReviewReport {
     tests: { file: string; line: number; name: string }[];
     passes: { model: string; inspections: number; submissions: number }[];
     candidates: Finding[];
-    invalid: { error: string }[];
+    /**
+     * Submissions set aside. A well-formed finding without an added line to
+     * anchor it keeps its file, line and a shortened problem and suggestion
+     * (absent from older reports), so a review that only mis-anchors is visible.
+     */
+    invalid: InvalidSubmission[];
     inspections: TraceEntry[];
     droppedByCap: number;
     /** "file:line" of the candidates the cap left without a verdict. */
@@ -225,6 +230,20 @@ export interface ReviewReport {
   errorCode?: ReviewErrorCode;
   /** Class name and code of the error behind `error`, when one was thrown. Never its message. */
   errorCause?: { name: string; code?: string | number };
+}
+
+/** A submission set aside by the review; `finding` only when it was well formed. */
+export interface InvalidSubmission {
+  error: string;
+  finding?: { file: string; line: number; problem: string; suggestion?: string };
+}
+
+/** Bounds of the texts kept for a set-aside finding. */
+const INVALID_PROBLEM = 300;
+const INVALID_SUGGESTION = 200;
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, max - 3).trimEnd() + "...";
 }
 
 /**
@@ -736,7 +755,15 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           // Any added line of the pull request is a valid anchor, even from
           // another batch, except in a file that no session was shown.
           if (!isAddedLine(parsed.anchors, finding.file, finding.line) || unread.has(finding.file)) {
-            report.review.invalid.push({ error: `Not an added line of the diff: ${anchorOf(finding)}` });
+            report.review.invalid.push({
+              error: `Not an added line of the diff: ${anchorOf(finding)}`,
+              finding: {
+                file: finding.file,
+                line: finding.line,
+                problem: clip(finding.problem, INVALID_PROBLEM),
+                ...(finding.suggestion ? { suggestion: clip(finding.suggestion, INVALID_SUGGESTION) } : {}),
+              },
+            });
             continue;
           }
           valid = true;

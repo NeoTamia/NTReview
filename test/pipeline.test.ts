@@ -626,8 +626,29 @@ describe("stable codes of a failed review", () => {
     expect(report.status).toBe("ok");
     expect(report.findings).toEqual([]);
     expect(report.review.candidates).toEqual([]);
-    expect(report.review.invalid).toEqual([{ error: `Not an added line of the diff: ${VALID_FINDING.file}:1` }]);
+    expect(report.review.invalid).toEqual([{
+      error: `Not an added line of the diff: ${VALID_FINDING.file}:1`,
+      finding: { file: VALID_FINDING.file, line: 1, problem: VALID_FINDING.problem, suggestion: VALID_FINDING.suggestion },
+    }]);
     expect(verify.requests).toHaveLength(0);
+  });
+
+  test("a set-aside finding keeps a bounded copy, and a leading ./ is not a reason to set it aside", async () => {
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const long = { ...VALID_FINDING, file: "b/src/limits.ts", problem: "p".repeat(1_000), suggestion: "s".repeat(1_000) };
+    const review = new FakeProvider({ review: () => [long, { ...VALID_FINDING, file: "./src/limits.ts" }] });
+    const verify = new FakeProvider({
+      verify: (req) => [{ file: `./${req.finding!.file}`, line: req.finding!.line, verdict: "confirm", evidence: "direct", reason: "seen" }],
+    });
+    const report = await runReview({ repo: dir, base, head, skill: SKILL, providerFactory: factory(review, verify) });
+    expect(report.status).toBe("ok");
+    expect(report.findings.map((f) => `${f.file}:${f.line}`)).toEqual(["src/limits.ts:2"]);
+    const [aside] = report.review.invalid;
+    expect(aside!.error).toBe("Not an added line of the diff: b/src/limits.ts:2");
+    expect(aside!.finding).toMatchObject({ file: "b/src/limits.ts", line: 2 });
+    expect(aside!.finding!.problem.length).toBeLessThanOrEqual(300);
+    expect(aside!.finding!.suggestion!.length).toBeLessThanOrEqual(200);
+    expect(report.review.invalid).toHaveLength(1);
   });
 
   test("a session whose only finding is malformed fails with invalid_submission", async () => {
