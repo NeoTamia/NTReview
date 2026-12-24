@@ -229,6 +229,55 @@ describe("reviewPullRequest", () => {
     // The SHA is still recorded: the review happened.
     expect((await store.get("octo/demo", 42))?.headSha).toBe(HEAD);
   });
+
+  test("the published review names the files no model read", async () => {
+    const { deps, comments } = await harness({
+      publish: true,
+      report: cannedReport({
+        diff: {
+          files: ["src/limits.ts", "bun.lock", "src/other.ts"],
+          addedLines: 3, truncated: false, chars: 100, omitted: ["bun.lock"], deferred: ["src/other.ts"],
+        },
+      }),
+    });
+    expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+    expect(comments).toHaveLength(1);
+    const body = comments[0]!.body as string;
+    expect(body).toStartWith("NTReview · 1 confirmed finding(s)\n\n**Not reviewed.**");
+    expect(body).toContain("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
+    expect(body).toContain("- 1 file(s) deferred, every verification slot was already taken: `src/other.ts`");
+  });
+
+  test("deferred files are reported even without a new finding", async () => {
+    const { deps, comments, store } = await harness({
+      publish: true,
+      report: cannedReport({
+        findings: [],
+        diff: { files: ["src/limits.ts", "src/other.ts"], addedLines: 2, truncated: false, chars: 100, deferred: ["src/other.ts"] },
+      }),
+    });
+    const marked: string[] = [];
+    deps.beforePublish = (head) => marked.push(head);
+    const result = await reviewPullRequest(deps, REF);
+    expect(result).toMatchObject({ status: "published", comments: [] });
+    expect(marked).toEqual([HEAD]); // the same crash protection as any publication
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).not.toHaveProperty("comments");
+    expect(comments[0]!.body).toStartWith("NTReview · no new confirmed finding\n\n**Not reviewed.**");
+    expect((await store.get("octo/demo", 42))?.publishedLines).toEqual([]);
+  });
+
+  test("omitted lock files alone do not start a review", async () => {
+    const { deps, comments } = await harness({
+      publish: true,
+      report: cannedReport({
+        findings: [],
+        diff: { files: ["bun.lock"], addedLines: 1, truncated: false, chars: 100, omitted: ["bun.lock"] },
+      }),
+    });
+    expect((await reviewPullRequest(deps, REF)).status).toBe("ok");
+    expect(comments).toHaveLength(0);
+  });
 });
 
 describe("ReviewStore", () => {

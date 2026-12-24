@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import type { Octokit } from "@octokit/rest";
 import { survivingLines } from "../git.ts";
 import { runReview, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
+import { formatComment, reviewBody } from "./review-text.ts";
 import type { ReviewStore } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
@@ -97,20 +98,6 @@ async function defaultHasObject(mirror: string, sha: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function formatComment(finding: ReviewReport["findings"][number]): string {
-  return [
-    "**NTReview** - finding confirmed by an independent verification session.",
-    "",
-    finding.problem,
-    "",
-    `Example: ${finding.example}`,
-    "",
-    `Suggested fix: ${finding.suggestion}`,
-    "",
-    `Verification: ${finding.verification}`,
-  ].join("\n");
 }
 
 /**
@@ -232,7 +219,13 @@ export async function reviewPullRequest(
   ]);
   const anchor = (f: ReviewReport["findings"][number]) => `${f.file}:${f.line}`;
   const fresh = report.findings.filter((f) => !posted.has(anchor(f)));
-  if (deps.publish && fresh.length > 0) {
+  // Without a new finding nothing is posted, as before, except when source
+  // files were deferred for lack of verification slots: silence would then
+  // pass for a review of the whole pull request. Omitted lock files and
+  // deletion-only files do not trigger a review on their own, since every push
+  // would repeat them; they are listed whenever a review is posted.
+  const notice = fresh.length === 0 && (report.diff.deferred?.length ?? 0) > 0;
+  if (deps.publish && (fresh.length > 0 || notice)) {
     try {
       // Persist the intent to publish BEFORE the API call. If the process
       // crashes here, recovery will not blindly repost.
@@ -246,13 +239,17 @@ export async function reviewPullRequest(
         ...target,
         commit_id: headSha,
         event: "COMMENT",
-        body: "NTReview · " + fresh.length + " confirmed finding(s)",
-        comments: fresh.map((f) => ({
-          path: f.file,
-          line: f.line,
-          side: "RIGHT",
-          body: formatComment(f),
-        })),
+        body: reviewBody(report, fresh),
+        ...(fresh.length
+          ? {
+            comments: fresh.map((f) => ({
+              path: f.file,
+              line: f.line,
+              side: "RIGHT" as const,
+              body: formatComment(f),
+            })),
+          }
+          : {}),
       });
     } catch (error) {
       // GitHub refused the request, so nothing was posted. Any other failure
@@ -280,6 +277,9 @@ export async function reviewPullRequest(
   );
   if (!deps.publish) {
     return { status: "dry-run", report };
+  }
+  if (notice) {
+    return { status: "published", reason: "no new confirmed finding, unreviewed files listed", report, comments: [] };
   }
   if (!fresh.length) return { status: "ok", reason: "no confirmed finding to publish", report };
   const comments = fresh.map(anchor);
