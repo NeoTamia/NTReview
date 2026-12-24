@@ -44,6 +44,20 @@ export interface ReviewProvider {
   runSession(req: ProviderSessionRequest): Promise<ProviderSessionResult>;
 }
 
+/**
+ * True when the link to the provider broke (peer closed, pipe or socket
+ * failure), so an identical session may succeed. Everything else (JSON-RPC
+ * errors, wrong model, invalid submissions, missing measurements) is terminal
+ * for the session. The caller must first rule out its own abort signals:
+ * killing the child also closes the connection.
+ */
+export function isTransportFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = String((error as NodeJS.ErrnoException).code ?? "");
+  return /^(EPIPE|ECONNRESET|ECONNREFUSED|ECONNABORTED)$/.test(code) ||
+    /\bACP connection closed\b|\b(EPIPE|ECONNRESET|ECONNREFUSED|ECONNABORTED)\b/i.test(error.message);
+}
+
 export const DEFAULT_REVIEW_MODEL = "mistral-5-0-flash";
 export const DEFAULT_VERIFY_MODEL = "zai-glm-5-3";
 export const SECOND_REVIEW_MODEL = "deepseek-v4-1-flash-1017";

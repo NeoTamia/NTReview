@@ -1,8 +1,9 @@
 // Verify candidates individually and retain decisions even when a later session fails.
 // Publishable findings and compatibility risks require the whole batch to succeed.
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { QuotaExceededError } from "./metering.ts";
 import { VibeAcpProvider } from "./acp.ts";
 import { changedFlagContext, relatedTestExcerpts } from "./evidence.ts";
@@ -12,6 +13,7 @@ import { buildReviewPrompt, buildVerifyPrompt, excerptAround, loadSkill } from "
 import {
   DEFAULT_REVIEW_MODEL,
   DEFAULT_VERIFY_MODEL,
+  isTransportFailure,
   SECOND_REVIEW_MODEL,
   type ProviderSessionRequest,
   type ReviewProvider,
@@ -69,6 +71,8 @@ export interface RunReviewOptions {
    * Never read from the head.
    */
   repoConfig?: false | { revision?: string; allowedModels?: readonly string[] };
+  /** Backoff timer between two attempts of a session (tests). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
 }
 
 export interface ReviewedFinding extends Finding {
@@ -108,6 +112,8 @@ export interface ReviewReport {
     invalid: { error: string }[];
     inspections: TraceEntry[];
     droppedByCap: number;
+    /** Sessions restarted after a lost provider connection. */
+    sessionRetries?: number;
   };
   compatibilityRisks: ReviewedFinding[];
   verification: {
@@ -156,6 +162,9 @@ function fail(report: ReviewReport, error: string): ReviewReport {
 
 export const COMPLEX_CHANGE_LINES = 300;
 
+/** Waits before the second and third attempt of a session. */
+export const SESSION_RETRY_DELAYS_MS = [2_000, 10_000];
+
 // Count churn outside common test, documentation and dependency lock files.
 function reviewSize(changes: Map<string, number>): number {
   let lines = 0;
@@ -199,15 +208,13 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     verification: { verdicts: [], attempted: 0, confirmed: 0, rejected: 0, errors: [] },
     findings: [],
   };
+  const sleep = options.sleep ?? ((ms, signal) => wait(ms, undefined, { signal }));
   const seen = new Set<string>();
   const byModel: Record<string, number> = Object.create(null);
   let total = 0;
   let cached = 0;
   let incomplete = false;
-  async function runSession(req: ProviderSessionRequest) {
-    options.signal?.throwIfAborted();
-    options.checkQuota?.();
-    if (options.signal) req = { ...req, signal: AbortSignal.any([options.signal, req.signal]) };
+  async function runAttempt(req: ProviderSessionRequest) {
     const { model, mode } = req;
     let accounted = false;
     const onUsage: NonNullable<ProviderSessionRequest["onUsage"]> = (id, usage) => {
@@ -237,6 +244,38 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     if (!accounted && result.usage && result.sessionId) onUsage(result.sessionId, result.usage);
     if (!accounted) onMissingUsage(result.sessionId ?? crypto.randomUUID());
     return result;
+  }
+  /**
+   * Run one session, restarting it when the provider connection breaks. Every
+   * attempt checks the quota, gets its own time budget and starts in an empty
+   * directory, so submissions of a broken attempt are never read twice.
+   */
+  async function runSession(
+    req: Omit<ProviderSessionRequest, "workDir" | "signal">,
+    timeoutMs: number,
+    snapshotJson: string,
+  ) {
+    for (let attempt = 0; ; attempt++) {
+      options.signal?.throwIfAborted();
+      options.checkQuota?.();
+      const workDir = await mkdtemp(join(work, `${req.mode}-`));
+      await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      try {
+        return await runAttempt({ ...req, workDir, signal });
+      } catch (error) {
+        if (!isTransportFailure(error)) throw error;
+        // Cancelling or timing out kills the child, which also closes the connection.
+        options.signal?.throwIfAborted();
+        if (timeout.aborted) throw new Error(`session timeout after ${timeoutMs} ms`);
+        const delay = SESSION_RETRY_DELAYS_MS[attempt];
+        if (delay === undefined) throw error;
+        report.review.sessionRetries = (report.review.sessionRetries ?? 0) + 1;
+        // An abort ends the wait early; the next turn of the loop reports it.
+        await sleep(delay, options.signal).catch(() => {});
+      }
+    }
   }
   const work = await mkdtemp(join(tmpdir(), "ntreview-"));
   try {
@@ -373,18 +412,13 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         }
         if (index === 1) routing.secondPass = reason;
       }
-      const workDir = join(work, index === 0 ? "review" : "review-second");
-      await mkdir(workDir);
-      await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
       let session;
       try {
-        session = await runSession({
-          mode: "review",
-          model: reviewer,
-          prompt: reviewPrompt,
-          workDir,
-          signal: AbortSignal.timeout(options.reviewTimeoutMs ?? 360_000),
-        });
+        session = await runSession(
+          { mode: "review", model: reviewer, prompt: reviewPrompt },
+          options.reviewTimeoutMs ?? 360_000,
+          snapshotJson,
+        );
       } catch (error) {
         // Quota errors propagate to the caller unmodified.
         if (error instanceof QuotaExceededError) throw error;
@@ -427,10 +461,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     // --- Independent verification, one separate session per candidate --------
     const findings: ReviewedFinding[] = [];
     const risks: ReviewedFinding[] = [];
-    for (const [index, finding] of capped.entries()) {
-      const verifyDir = join(work, `verify-${index}`);
-      await mkdir(verifyDir);
-      await writeFile(join(verifyDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
+    for (const finding of capped) {
       const verifyPrompt = buildVerifyPrompt({
         finding,
         flagContext,
@@ -442,14 +473,11 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       });
       let verifySession;
       try {
-        verifySession = await runSession({
-          mode: "verify",
-          model: verifyModel,
-          prompt: verifyPrompt,
-          workDir: verifyDir,
-          signal: AbortSignal.timeout(options.verifyTimeoutMs ?? 240_000),
-          finding,
-        });
+        verifySession = await runSession(
+          { mode: "verify", model: verifyModel, prompt: verifyPrompt, finding },
+          options.verifyTimeoutMs ?? 240_000,
+          snapshotJson,
+        );
       } catch (error) {
         // Quota errors propagate to the caller unmodified.
         if (error instanceof QuotaExceededError) throw error;
