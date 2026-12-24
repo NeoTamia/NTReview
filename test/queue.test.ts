@@ -211,7 +211,7 @@ describe("WebhookQueue", () => {
     expect(job.attempts).toBe(1);
     queue.parkUntilUtcMidnight(job.id, "quota:day");
     expect(queue.counts().quota_wait).toBe(1);
-    // The job is parked until next UTC midnight — releaseQuotaWaits won't
+    // The job is parked until next UTC midnight: releaseQuotaWaits won't
     // release it yet because next_attempt_at is in the future.
     expect(queue.releaseQuotaWaits()).toBe(0);
     expect(queue.counts().quota_wait).toBe(1);
