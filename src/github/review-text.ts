@@ -24,7 +24,7 @@ export const MAX_BODY_LENGTH = 60_000;
 export const MAX_FIELD_LENGTH = 20_000;
 
 /** Characters replaced in a name: controls, and the invisible characters of model-text.ts. */
-const UNSAFE = new RegExp(`[\\u0000-\\u001f\\u007f-\\u009f${INVISIBLE}]|(?<=\\ufe0f)\\ufe0f`, "gu");
+const UNSAFE = new RegExp(`[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE}`, "gu");
 
 /**
  * At most `max` UTF-16 units of `text`, never half of a surrogate pair: GitHub

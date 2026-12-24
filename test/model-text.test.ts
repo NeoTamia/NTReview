@@ -200,8 +200,23 @@ describe("code", () => {
     expect(codeSpan("a\u{e0041}\u00ad\ufe0f\ufe0f.ts")).toBe("`a\ufffd\ufffd\ufe0f\ufffd.ts`");
   });
 
+  test("every default ignorable code point is replaced, and interlinear annotations", () => {
+    const hidden = [
+      [0x206a, 0x206f], [0x180b, 0x180f], [0xfff0, 0xfffb], [0x1bca0, 0x1bca3], [0xe0000, 0xe0fff],
+      [0x200b, 0x200f], [0x2060, 0x2069], [0xfe00, 0xfe0e],
+    ] as const;
+    for (const [from, to] of hidden) {
+      for (let code = from; code <= to; code++) {
+        const char = String.fromCodePoint(code);
+        expect([code, inertMarkdown("a" + char + "b")]).toEqual([code, "a\ufffdb"]);
+        expect([code, codeSpan("a" + char + "b")]).toEqual([code, "`a\ufffdb`"]);
+      }
+    }
+    expect(inertMarkdown("\u2800 \u3000 \u00a0")).toBe("\u2800 \u3000 \u00a0"); // visible blanks stay
+  });
+
   test("model text and file names lose the same characters, except tab and line breaks", () => {
-    const ranges = [[0, 0xffff], [0x1d100, 0x1d1ff], [0xe0000, 0xe01ff]] as const;
+    const ranges = [[0, 0xffff], [0x1bc00, 0x1bcff], [0x1d100, 0x1d1ff], [0xe0000, 0xe0fff]] as const;
     for (const [from, to] of ranges) {
       for (let code = from; code <= to; code++) {
         if (code >= 0xd800 && code <= 0xdfff) continue;

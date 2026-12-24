@@ -33,19 +33,20 @@ export interface Piece {
 
 /**
  * Characters that show nothing, or turn text around, and can hide what a text
- * holds from a reader: line separators, bidirectional marks, isolates and
- * overrides, zero width characters, joiners, invisible operators, soft
- * hyphen, fillers, variation selectors, tag characters (which spell hidden
- * instructions) and the byte order mark. U+FE0F stays after another
- * character: it selects the color form of an emoji such as a warning sign,
- * and one carries no more than a bit. A run of them is replaced. File names
- * lose the same ones (review-text.ts).
+ * holds from a reader: every default ignorable code point of Unicode (zero
+ * width characters, joiners, bidirectional marks, isolates and overrides,
+ * invisible operators, soft hyphen, fillers, variation selectors, tag
+ * characters, which spell hidden instructions, and the byte order mark),
+ * plus line separators and interlinear annotations. U+FE0F stays after
+ * another character: it selects the color form of an emoji such as a warning
+ * sign, and one carries no more than a bit. A run of them is replaced. A
+ * regular expression source, for the "u" flag. File names lose the same ones
+ * (review-text.ts).
  */
 export const INVISIBLE =
-  "\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e" +
-  "\u2060-\u2069\u3164\ufe00-\ufe0e\ufeff\uffa0\u{1d173}-\u{1d17a}\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}";
+  "(?!\\ufe0f)[\\p{Default_Ignorable_Code_Point}\\u2028\\u2029\\ufff9-\\ufffb]|(?<=\\ufe0f)\\ufe0f";
 /** Replaced in model text: invisible characters and controls but tab and line feed. */
-const UNSAFE = new RegExp(`[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f${INVISIBLE}]|(?<=\\ufe0f)\\ufe0f`, "gu");
+const UNSAFE = new RegExp(`[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f]|${INVISIBLE}`, "gu");
 /** Escaped in prose: they could open code, HTML, an entity, a link, a fence or math. */
 const ESCAPED = /[\\`<&[~$]/g;
 /** A fence line, at any indentation: the output puts every block at the start of a line. */
