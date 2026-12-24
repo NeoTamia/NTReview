@@ -1,0 +1,215 @@
+// Text written by models, made inert before it is sent to GitHub. A pull
+// request can steer a model into writing a mention (@user, @org/team), which
+// notifies someone, or a reference (#12, owner/repo#12, an issue URL), which
+// adds an event to the timeline of another issue. Rather than trust a parse of
+// the model's Markdown, which the model controls, the text is rebuilt from
+// three forms whose rendering does not depend on what surrounds them:
+//
+// - Code. A fenced block or a code span written by the model is written again
+//   with a fence longer than any backtick run inside, a block always at the
+//   start of a line and closed. GitHub notifies nobody and links nothing from
+//   code, so code is kept byte for byte: a suggestion can be copied as is.
+// - Tokens. Outside code, a mention, a reference or a word holding a URL
+//   becomes a code span of its own: readable and exact, but inert.
+// - Prose. The rest, where every character that could open code, HTML, an
+//   HTML comment, an entity, a link, an image, a tilde fence or math is
+//   escaped with a backslash: \ ` < & [ ~ $. GitHub shows them unchanged.
+//
+// Prose can open nothing, so every span and block of the output renders as
+// code whatever the model wrote. Reading the model's Markdown differently from
+// GitHub only costs looks: a fence the parser misses is shown escaped, an
+// unclosed fence is closed. No invisible character is added, and the
+// invisible and bidirectional characters that file names lose (review-text.ts)
+// are replaced here too, in code as well, so that a suggestion cannot hide
+// what it contains.
+
+/** A part of the output. A cut must not fall inside an atomic part. */
+export interface Piece {
+  text: string;
+  atomic: boolean;
+}
+
+/**
+ * The characters replaced in file names, except tab and line feed. Carriage
+ * returns become line feeds first.
+ */
+const UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+/** Escaped in prose: they could open code, HTML, an entity, a link, a fence or math. */
+const ESCAPED = /[\\`<&[~$]/g;
+/** A fence line, at any indentation: the output puts every block at the start of a line. */
+const OPENING = /^(\s*)(`{3,}|~{3,})(.*)$/;
+const CLOSING = /^\s*(`{3,}|~{3,})\s*$/;
+/** Info strings GitHub renders as something else than code. */
+const RENDERED = new Set(["suggestion", "math", "mermaid", "geojson", "topojson", "stl"]);
+/** Words, in prose: a URL never spans a space, `<`, `>` or `|`. */
+const WORD = /[^\s<>|]+/g;
+const LINK = /:\/\/|www\.|github\.com/i;
+/**
+ * A mention (an at sign, also full width or small, and a user, team or
+ * package name), an issue reference, or a GH- reference. A reference is taken
+ * with the letters after it, "#12ab" whole, whether GitHub links it or not.
+ */
+const TOKEN = /[@\uff20\ufe6b][a-z0-9][\w-]*(?:[./][\w-]+)*|#\d\w*|\bgh-\d\w*/gi;
+
+/** Model text as inert GitHub Markdown. Applied once, to the raw text of the report. */
+export function inertMarkdown(text: string): string {
+  return inertPieces(text).map((piece) => piece.text).join("");
+}
+
+export function inertPieces(text: string): Piece[] {
+  const lines = text.toWellFormed().replace(/\r\n?/g, "\n").replace(UNSAFE, "\ufffd").split("\n");
+  const out: Piece[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = OPENING.exec(lines[i]!);
+    // A backtick fence cannot have a backtick in its info string.
+    if (open && (open[2]!.startsWith("~") || !open[3]!.includes("`"))) {
+      const [, indent, fence, info] = open as unknown as [string, string, string, string];
+      const body: string[] = [];
+      for (i++; i < lines.length; i++) {
+        const close = CLOSING.exec(lines[i]!);
+        if (close && close[1]![0] === fence[0] && close[1]!.length >= fence.length) break;
+        body.push(dedent(lines[i]!, indent.length));
+      }
+      // Even the first line: a caller may write a label before the text. A
+      // cut may fall in the block, which stays open and code, not in its fence.
+      const [opening, rest] = codeBlock(body, info);
+      out.push(plain("\n"), { text: opening, atomic: true }, plain(rest));
+      continue;
+    }
+    if (i > 0) out.push(plain("\n"));
+    proseLine(lines[i]!, out);
+  }
+  return out;
+}
+
+/**
+ * Text as one code span: the fence is longer than any backtick run inside, and
+ * a space pads text that starts or ends with a backtick or a space, since
+ * GitHub removes one on each side. The text must not hold a line break.
+ */
+export function literalSpan(text: string): string {
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  const pad = /^[` ]|[` ]$/.test(text) && /[^ ]/.test(text) ? " " : "";
+  return fence + pad + text + pad + fence;
+}
+
+function plain(text: string): Piece {
+  return { text, atomic: false };
+}
+
+function dedent(line: string, width: number): string {
+  let start = 0;
+  while (start < width && (line[start] === " " || line[start] === "\t")) start++;
+  return line.slice(start);
+}
+
+/** The opening fence of a block, then its lines and closing fence. */
+function codeBlock(body: string[], info: string): [string, string] {
+  const content = body.join("\n");
+  const longest = Math.max(0, ...(content.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  const language = info.trim().split(/\s+/)[0] ?? "";
+  const kept = /^[\w+#.-]{1,32}$/.test(language) && !RENDERED.has(language.toLowerCase()) ? language : "";
+  return [fence + kept, "\n" + (body.length ? content + "\n" : "") + fence];
+}
+
+/**
+ * A line outside fenced blocks. A backtick run opens a code span closed by the
+ * next run of the same length on the line; a span holding `|` stays prose,
+ * since a table cell would split it. Runs left alone are escaped.
+ */
+function proseLine(line: string, out: Piece[]): void {
+  const runs = [...line.matchAll(/`+/g)].map((m) => ({ start: m.index, end: m.index + m[0].length }));
+  const byLength = new Map<number, number[]>();
+  runs.forEach((run, k) => {
+    const n = run.end - run.start;
+    const same = byLength.get(n);
+    if (same) same.push(k);
+    else byLength.set(n, [k]);
+  });
+  // Runs are visited in order, so the search for a closer only moves forward.
+  const next = new Map<number, number>();
+  let done = 0;
+  for (let k = 0; k < runs.length; k++) {
+    const run = runs[k]!;
+    const n = run.end - run.start;
+    const same = byLength.get(n)!;
+    let p = next.get(n) ?? 0;
+    while (p < same.length && same[p]! <= k) p++;
+    next.set(n, p);
+    if (p === same.length) continue;
+    const close = runs[same[p]!]!;
+    const content = line.slice(run.end, close.start);
+    if (!content.includes("|")) {
+      prose(line.slice(done, run.start), out);
+      // GitHub removes one space on each side when there is one on both.
+      span(/^ .*[^ ].* $/s.test(content) ? content.slice(1, -1) : content, out);
+      done = close.end;
+    }
+    k = same[p]!;
+  }
+  prose(line.slice(done), out);
+}
+
+/** Prose: tokens become code spans, the rest is escaped. */
+function prose(text: string, out: Piece[]): void {
+  let done = 0;
+  const emit = (start: number, end: number) => {
+    if (start > done) out.push(plain(text.slice(done, start).replace(ESCAPED, "\\$&")));
+    span(text.slice(start, end), out);
+    done = end;
+  };
+  for (const { 0: word, index: at } of text.matchAll(WORD)) {
+    if (LINK.test(word)) {
+      const [start, end] = linkBounds(word);
+      emit(at + start, at + end);
+      continue;
+    }
+    const tokens = new RegExp(TOKEN);
+    let last = 0;
+    for (let found; (found = tokens.exec(word));) {
+      const { 0: token, index } = found;
+      let start = index;
+      if (token[0] === "#") {
+        // owner/repo#12 is one reference.
+        while (start > last && /[\w./-]/.test(word[start - 1]!)) start--;
+      } else if (/^[@\uff20\ufe6b]/.test(token) && start > last && /[a-z0-9]/i.test(word[start - 1]!)) {
+        // user@example.com: GitHub only mentions after a character that is
+        // not a letter or digit. What follows the at sign is read again.
+        tokens.lastIndex = index + 1;
+        continue;
+      }
+      emit(at + start, at + index + token.length);
+      last = index + token.length;
+    }
+  }
+  if (done < text.length) out.push(plain(text.slice(done).replace(ESCAPED, "\\$&")));
+}
+
+/**
+ * The URL of a word, without the punctuation around it, as GitHub would link
+ * it: "(see https://x)." leaves "(" and ")." to the prose. Only punctuation
+ * is left out, so the prose never gets a part of the URL.
+ */
+function linkBounds(word: string): [number, number] {
+  let start = 0;
+  let end = word.length;
+  while (start < end && /[("'*_]/.test(word[start]!)) start++;
+  const url = word.slice(start, end);
+  const opened = url.split("(").length;
+  let closed = url.split(")").length;
+  for (;;) {
+    const last = word[end - 1]!;
+    const unbalanced = last === ")" && opened < closed;
+    if (end - start <= 1 || !(unbalanced || /[.,;:!?'"*_]/.test(last))) return [start, end];
+    if (last === ")") closed--;
+    end--;
+  }
+}
+
+function span(text: string, out: Piece[]): void {
+  // $` opens math on GitHub, which would no longer be code.
+  const gap = out.at(-1)?.text.endsWith("$") ? " " : "";
+  out.push({ text: gap + literalSpan(text), atomic: true });
+}
