@@ -251,6 +251,8 @@ async function defaultHandleJob(
         ...(plan?.enabled ? planHooks(plan) : {}),
       },
       assertActive: context.assertActive,
+      refreshOctokit: async () =>
+        (await installationOctokit(config.appId, config.privateKeyPem, event.installationId)).octokit,
       saveReport: async (report) => {
         await mkdir(reportDir, { recursive: true, mode: 0o700 });
         const suffix = event.action === "deep" ? "-deep" : "";

@@ -40,6 +40,8 @@ export interface GitHubReviewDeps {
   saveReport?: (report: ReviewReport) => Promise<void>;
   /** Saved report of an earlier head, for an incremental review. Null when absent. */
   loadReport?: (headSha: string) => Promise<ReviewReport | null>;
+  /** Client with a new installation token, for the calls after the review. */
+  refreshOctokit?: () => Promise<Octokit>;
   /**
    * Called immediately before the GitHub createReview call. The webhook queue
    * uses this to persist a 'publishing' status so a crash mid-publication is
@@ -207,7 +209,10 @@ export async function reviewPullRequest(
   if (report.status !== "ok") {
     return { status: "error", reason: report.error ?? "review failed", report };
   }
-  const { data: current } = await deps.octokit.pulls.get(target);
+  // An installation token lasts one hour, a job up to its time limit: the
+  // calls after the review use a fresh one.
+  const github = deps.refreshOctokit ? await deps.refreshOctokit() : deps.octokit;
+  const { data: current } = await github.pulls.get(target);
   if (
     current.draft ||
     current.state === "closed" ||
@@ -243,7 +248,7 @@ export async function reviewPullRequest(
       lines: [...posted, ...fresh.map(anchor)],
     });
     const createReview = () =>
-      deps.octokit.pulls.createReview({
+      github.pulls.createReview({
         ...target,
         commit_id: headSha,
         event: "COMMENT",

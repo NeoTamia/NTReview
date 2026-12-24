@@ -150,6 +150,46 @@ describe("reviewPullRequest", () => {
     expect(result.comments).toEqual(["src/limits.ts:2"]);
   });
 
+  test("the calls after the review use a client with a fresh token", async () => {
+    const { deps, comments } = await harness({ publish: true });
+    const calls: string[] = [];
+    const stale = deps.octokit;
+    deps.octokit = {
+      ...stale,
+      pulls: {
+        get: async (target: unknown) => {
+          calls.push("old get");
+          return stale.pulls.get(target as never);
+        },
+        createReview: async () => {
+          throw new Error("old token used");
+        },
+      },
+    } as unknown as Octokit;
+    deps.runReview = async () => {
+      calls.push("review");
+      return cannedReport();
+    };
+    deps.refreshOctokit = async () => {
+      calls.push("refresh");
+      return {
+        pulls: {
+          get: async (target: unknown) => {
+            calls.push("new get");
+            return stale.pulls.get(target as never);
+          },
+          createReview: async (params: Record<string, unknown>) => {
+            calls.push("new createReview");
+            return stale.pulls.createReview(params as never);
+          },
+        },
+      } as unknown as Octokit;
+    };
+    expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+    expect(calls).toEqual(["old get", "review", "refresh", "new get", "new createReview"]);
+    expect(comments).toHaveLength(1);
+  });
+
   test("a failed publication remains retryable", async () => {
     const { deps, comments } = await harness({
       publish: true,

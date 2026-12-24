@@ -73,10 +73,16 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
   const requests: string[] = [];
   const reviews: Record<string, unknown>[] = [];
   const replies: Reply[] = [];
+  /** Installation token of each GitHub call, by call. */
+  const tokens: string[] = [];
+  let minted = 0;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const { pathname } = new URL(input instanceof Request ? input.url : input);
     requests.push(`${init?.method ?? "GET"} ${pathname}`);
-    if (pathname === "/app/installations/7/access_tokens") return Response.json({ token: "t" }, { status: 201 });
+    if (pathname === "/app/installations/7/access_tokens") {
+      return Response.json({ token: `t${++minted}` }, { status: 201 });
+    }
+    tokens.push(`${init?.method ?? "GET"} ${new Headers(init?.headers).get("authorization")}`);
     if (pathname === "/repos/octo/demo/pulls/1") {
       return Response.json({ state: "open", draft: false, head: { sha: current }, base: { sha: base, ref: "target" } });
     }
@@ -111,7 +117,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
     const job = readQueueView(join(cacheDir, "queue.db")).jobs[0]!;
     return { log, job, report: existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as ReviewReport) : null };
   };
-  return { repo, head, hang, requests, reviews, replies, push, cacheDir };
+  return { repo, head, hang, requests, reviews, replies, tokens, push, cacheDir };
 }
 
 test("a dry-run job reuses the saved report, and the job deadline stops a stuck one", async () => {
@@ -138,7 +144,7 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   const finding = {
     file: "a.ts", line: 1, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b",
   };
-  const { repo, head, reviews, replies, push } = await setup(true, finding);
+  const { repo, head, reviews, replies, tokens, push } = await setup(true, finding);
   const state = new ReviewStore(join(dir, "state.json"));
   const unprocessable: Reply = [422, { message: "Unprocessable Entity", errors: ["Line could not be resolved"] }];
 
@@ -148,6 +154,8 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   expect(refused.log).toContain("dead (publication refused by GitHub, http_4xx)");
   expect(refused.job).toMatchObject({ status: "dead", error: "publication_refused:http_4xx:422", canRetry: true });
   expect(reviews.map((r) => "comments" in r)).toEqual([true, false]);
+  // A token lasts one hour: the calls after the review use a second one.
+  expect(tokens).toEqual(["GET token t1", "GET token t2", "POST token t2", "POST token t2"]);
   expect(await state.pendingPublication("octo/demo", 1)).toBeUndefined();
 
   // The revision stays free: a new delivery publishes it, findings in the body.
