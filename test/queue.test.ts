@@ -9,7 +9,9 @@ import {
   errorLabel,
   msUntilUtcMidnight,
   nextAttemptAt,
+  PublicationRefusedError,
 } from "../src/github/queue.ts";
+import { readQueueView } from "../src/github/queue-view.ts";
 import type { PullRequestEvent } from "../src/github/webhook.ts";
 
 let dir: string;
@@ -133,6 +135,60 @@ describe("WebhookQueue", () => {
     expect(result.dead).toBe(false);
     // Status remains 'publishing' for manual resolution.
     expect(queue.counts().publishing).toBe(1);
+  });
+
+  test("a refused publication ends the job, which an administrator may retry", () => {
+    queue.enqueue("d1", event, true);
+    const job = queue.claimNext()!;
+    queue.markPublishing(job.id, "octo/demo#1@head:base");
+    const result = queue.fail(job.id, new PublicationRefusedError(422, "GitHub review failed: Unprocessable Entity"));
+    expect(result).toEqual({ retry: false, dead: true, category: "http_4xx", refused: true });
+    expect(queue.counts()).toMatchObject({ publishing: 0, dead: 1 });
+    expect(queue.recover().publishing).toBe(0);
+    const view = readQueueView(join(dir, "queue.db"));
+    expect(view.jobs[0]).toMatchObject({
+      status: "dead", error: "publication_refused:http_4xx:422", publicationUncertain: false, canRetry: true,
+    });
+    // Nothing was posted: the revision is free for this job or another one.
+    expect(queue.retry(job.id)).toEqual({ ok: true, previous: "dead" });
+    queue.enqueue("d2", event, true);
+    const other = queue.claimNext()!;
+    queue.markPublishing(other.id, "octo/demo#1@head:base");
+  });
+
+  test("a refused publication for permissions or a missing PR is not retried by itself", () => {
+    for (const [status, category] of [[401, "github_auth"], [403, "github_auth"], [404, "github_not_found"]] as const) {
+      queue.enqueue(`d${status}`, event, true);
+      const job = queue.claimNext()!;
+      queue.markPublishing(job.id, `key${status}`);
+      expect(queue.fail(job.id, new PublicationRefusedError(status, "refused"))).toMatchObject({ dead: true, category });
+    }
+    expect(queue.counts()).toMatchObject({ publishing: 0, dead: 3 });
+  });
+
+  test("a rate-limited publication is retried after the delay GitHub asks for", () => {
+    queue.enqueue("d1", event, true);
+    const job = queue.claimNext()!;
+    queue.markPublishing(job.id, "octo/demo#1@head:base");
+    const before = Date.now();
+    const error = new PublicationRefusedError(403, "GitHub review failed: secondary rate limit", { "retry-after": "60" });
+    expect(queue.fail(job.id, error)).toEqual({ retry: true, dead: false, category: "rate_limit", refused: true });
+    const [view] = readQueueView(join(dir, "queue.db")).jobs;
+    expect(view).toMatchObject({ status: "pending", error: "publication_refused:rate_limit:403", canCancel: true });
+    expect(view!.nextAttemptAt!).toBeGreaterThanOrEqual(before + 60_000);
+    expect(queue.recover().publishing).toBe(0);
+  });
+
+  test("a failed publication with an unknown outcome stays in publishing", () => {
+    queue.enqueue("d1", event, true);
+    const job = queue.claimNext()!;
+    queue.markPublishing(job.id, "octo/demo#1@head:base");
+    const result = queue.fail(job.id, Object.assign(new Error("GitHub review failed: Bad Gateway"), { status: 502 }));
+    expect(result).toEqual({ retry: false, dead: false, category: "http_5xx" });
+    expect(readQueueView(join(dir, "queue.db")).jobs[0]).toMatchObject({
+      status: "publishing", error: "publishing_uncertain:http_5xx:502", canRetry: false,
+    });
+    expect(queue.retry(job.id)).toEqual({ ok: false, reason: "publishing" });
   });
 
   test("recover resets running jobs but not publishing", () => {

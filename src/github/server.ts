@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { installationOctokit } from "./auth.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
 import type { ReviewReport } from "../pipeline.ts";
-import { WebhookQueue, type QueuedJob } from "./queue.ts";
+import { PublicationRefusedError, WebhookQueue, type QueuedJob } from "./queue.ts";
 import { COMMAND_EXPIRY_MS, QueueAdminChannel } from "./queue-admin.ts";
 import { ReviewStore } from "./store.ts";
 import { UsageMonitor, quotaConfigFromEnv, type AccountBudget, type QuotaConfig } from "../usage.ts";
@@ -151,11 +151,24 @@ export interface WebhookServerOptions {
   adminPollMs?: number;
 }
 
-/** Error handed to the queue for a failed review, with its stable cause. */
+/**
+ * Error handed to the queue for a failed review, with its stable cause. A
+ * refused publication becomes a PublicationRefusedError: the job may then
+ * leave 'publishing'. A failed publication keeps its HTTP status for the label.
+ */
 export function reviewFailure(result: PullRequestResult): Error {
-  const error = new Error(result.reason ?? "review failed");
+  const message = result.reason ?? "review failed";
+  const { publication } = result;
+  if (publication?.refused && publication.status !== undefined) {
+    return new PublicationRefusedError(publication.status, message, publication.headers);
+  }
+  const error = new Error(message);
   error.name = "ReviewFailedError";
-  return Object.assign(error, result.report?.errorCode ? { code: result.report.errorCode } : {});
+  return Object.assign(
+    error,
+    result.report?.errorCode ? { code: result.report.errorCode } : {},
+    publication?.status !== undefined ? { status: publication.status } : {},
+  );
 }
 
 /**
@@ -279,7 +292,7 @@ async function defaultHandleJob(
   // Handle result objects with error status. QuotaExceededError propagates
   // from the pipeline. Classify other failures using the queue retry policy.
   if (result.status === "error") throw reviewFailure(result);
-  return result.status;
+  return result.inline === false ? "published:body" : result.status;
 }
 
 export function createWebhookServer(
@@ -407,9 +420,10 @@ export function createWebhookServer(
               log(`job ${job.id}: ${error.scope} quota too small for this review (${error.key}), terminal`);
             }
           } else {
-            const { retry, dead, category } = queue.fail(job.id, error);
-            if (dead) log(`job ${job.id}: dead (${category})`);
-            else if (retry) log(`job ${job.id}: retry scheduled (${category})`);
+            const { retry, dead, category, refused } = queue.fail(job.id, error);
+            const cause = refused ? `publication refused by GitHub, ${category}` : category;
+            if (dead) log(`job ${job.id}: dead (${cause})`);
+            else if (retry) log(`job ${job.id}: retry scheduled (${cause})`);
             else log(`job ${job.id}: check publication manually (${category})`);
           }
         } finally {

@@ -7,15 +7,21 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebhookQueue } from "../src/github/queue.ts";
+import { readQueueView } from "../src/github/queue-view.ts";
 import { createWebhookServer } from "../src/github/server.ts";
+import { ReviewStore } from "../src/github/store.ts";
 import type { ReviewReport } from "../src/pipeline.ts";
 import { commit, git, makeRepo } from "./helpers.ts";
 
-const agent = (hang: string) => `#!${process.execPath}
-import { existsSync, writeFileSync } from "node:fs";
+/**
+ * Fake vibe-acp. Without the finding file, every review finds nothing. With
+ * it, a review submits that finding and a verification confirms the one shown.
+ */
+const agent = (hang: string, finding = "/nonexistent") => `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 const model = process.env.VIBE_ACTIVE_MODEL;
 for await (const line of console) {
-  const {id, method} = JSON.parse(line);
+  const {id, method, params} = JSON.parse(line);
   if (id == null) continue;
   let result = {};
   if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{}};
@@ -23,7 +29,11 @@ for await (const line of console) {
     type:"select", currentValue:model, options:[{value:model,name:model}]}]};
   if (method === "session/prompt") {
     if (existsSync(${JSON.stringify(hang)})) continue;
-    writeFileSync("submissions.jsonl", "null\\n");
+    const shown = params.prompt[0].text.match(/file: (".*?"), line: (\\d+), verdict/);
+    const submission = shown
+      ? {file: JSON.parse(shown[1]), line: Number(shown[2]), verdict: "confirm", reason: "seen", evidence: "direct"}
+      : existsSync(${JSON.stringify(finding)}) ? JSON.parse(readFileSync(${JSON.stringify(finding)}, "utf8")) : null;
+    writeFileSync("submissions.jsonl", JSON.stringify(submission) + "\\n");
     result = {stopReason:"end_turn", usage:{totalTokens:10}};
   }
   console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
@@ -41,7 +51,10 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("a dry-run job reuses the saved report, and the job deadline stops a stuck one", async () => {
+/** Pending reply of the stubbed POST .../reviews, by call: status and body. */
+type Reply = [number, Record<string, unknown>];
+
+async function setup(publish: boolean, finding?: Record<string, unknown>) {
   const { dir: repo, base, head } = await makeRepo({}, { "a.ts": "a\n" });
   git(repo, "update-ref", "refs/heads/target", base);
   const cacheDir = join(dir, "cache");
@@ -50,18 +63,27 @@ test("a dry-run job reuses the saved report, and the job deadline stops a stuck 
   git(repo, "init", "-q", "--bare", mirror);
   git(mirror, "config", `url.${repo}.insteadOf`, "https://github.com/octo/demo.git");
   const hang = join(dir, "hang");
+  const findingPath = join(dir, "finding.json");
+  if (finding) writeFileSync(findingPath, JSON.stringify(finding));
   mkdirSync(join(dir, "bin"));
-  writeFileSync(join(dir, "bin", "vibe-acp"), agent(hang), { mode: 0o700 });
+  writeFileSync(join(dir, "bin", "vibe-acp"), agent(hang, findingPath), { mode: 0o700 });
   process.env.PATH = `${join(dir, "bin")}:${PATH}`;
 
   let current = head;
   const requests: string[] = [];
+  const reviews: Record<string, unknown>[] = [];
+  const replies: Reply[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const { pathname } = new URL(input instanceof Request ? input.url : input);
     requests.push(`${init?.method ?? "GET"} ${pathname}`);
     if (pathname === "/app/installations/7/access_tokens") return Response.json({ token: "t" }, { status: 201 });
     if (pathname === "/repos/octo/demo/pulls/1") {
       return Response.json({ state: "open", draft: false, head: { sha: current }, base: { sha: base, ref: "target" } });
+    }
+    if (pathname === "/repos/octo/demo/pulls/1/reviews" && init?.method === "POST") {
+      reviews.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      const [status, body] = replies.shift() ?? [200, { id: reviews.length }];
+      return Response.json(body, { status });
     }
     return Response.json({ message: "unexpected" }, { status: 404 });
   }) as typeof fetch;
@@ -73,11 +95,11 @@ test("a dry-run job reuses the saved report, and the job deadline stops a stuck 
     const queue = new WebhookQueue(join(cacheDir, "queue.db"));
     queue.enqueue(delivery, {
       action: "synchronize", number: 1, repoFullName: "octo/demo", installationId: 7, headSha, baseSha: base, draft: false,
-    }, false);
+    }, publish);
     const finished = Promise.withResolvers<string>();
     const server = createWebhookServer({
       secret: "s", appId: "1", privateKeyPem: privateKey.export({ type: "pkcs1", format: "pem" }) as string,
-      cacheDir, statePath: join(dir, "state.json"), publish: false, port: 0, host: "127.0.0.1", jobTimeoutMs,
+      cacheDir, statePath: join(dir, "state.json"), publish, port: 0, host: "127.0.0.1", jobTimeoutMs,
     }, { queue, log: (text) => text.startsWith("job ") && finished.resolve(text) });
     server.listen(0, "127.0.0.1");
     const log = await finished.promise;
@@ -86,8 +108,14 @@ test("a dry-run job reuses the saved report, and the job deadline stops a stuck 
     await drained;
     queue.close();
     const path = join(cacheDir, "reports", "octo", "demo", `1-${headSha}.json`);
-    return { log, report: existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as ReviewReport) : null };
+    const job = readQueueView(join(cacheDir, "queue.db")).jobs[0]!;
+    return { log, job, report: existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as ReviewReport) : null };
   };
+  return { repo, head, hang, requests, reviews, replies, push, cacheDir };
+}
+
+test("a dry-run job reuses the saved report, and the job deadline stops a stuck one", async () => {
+  const { repo, head, hang, requests, push } = await setup(false);
 
   const first = await push("d1", head);
   expect(first.log).toEndWith("dry-run");
@@ -104,4 +132,42 @@ test("a dry-run job reuses the saved report, and the job deadline stops a stuck 
 
   // Dry-run: the only write is the installation token exchange.
   expect(new Set(requests)).toEqual(new Set(["POST /app/installations/7/access_tokens", "GET /repos/octo/demo/pulls/1"]));
+});
+
+test("a publication refused by GitHub ends the job, an unknown outcome never does", async () => {
+  const finding = {
+    file: "a.ts", line: 1, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b",
+  };
+  const { repo, head, reviews, replies, push } = await setup(true, finding);
+  const state = new ReviewStore(join(dir, "state.json"));
+  const unprocessable: Reply = [422, { message: "Unprocessable Entity", errors: ["Line could not be resolved"] }];
+
+  // Inline comments refused, then the findings in the body refused too: nothing was posted.
+  replies.push(unprocessable, unprocessable);
+  const refused = await push("d1", head);
+  expect(refused.log).toContain("dead (publication refused by GitHub, http_4xx)");
+  expect(refused.job).toMatchObject({ status: "dead", error: "publication_refused:http_4xx:422", canRetry: true });
+  expect(reviews.map((r) => "comments" in r)).toEqual([true, false]);
+  expect(await state.pendingPublication("octo/demo", 1)).toBeUndefined();
+
+  // The revision stays free: a new delivery publishes it, findings in the body.
+  replies.push(unprocessable);
+  const fallback = await push("d2", head);
+  expect(fallback.log).toEndWith(": published:body");
+  expect(fallback.job).toMatchObject({ status: "done", result: "published:body" });
+  expect(reviews).toHaveLength(4);
+  expect(reviews[3]!.body).toContain("#### `a.ts:1`\n\nWrong letter");
+  expect((await state.get("octo/demo", 1))?.publishedLines).toEqual(["a.ts:1"]);
+
+  // A 502 may come after the comments were posted: the job waits for a person.
+  writeFileSync(join(dir, "finding.json"), JSON.stringify({ ...finding, file: "b.ts" }));
+  replies.push([502, { message: "Bad Gateway" }]);
+  const next = await commit(repo, { "b.ts": "b\n" });
+  const uncertain = await push("d3", next);
+  expect(uncertain.log).toContain("check publication manually (http_5xx)");
+  expect(uncertain.job).toMatchObject({
+    status: "publishing", error: "publishing_uncertain:http_5xx:502", publicationUncertain: true, canRetry: false,
+  });
+  expect(reviews).toHaveLength(5); // never sent twice
+  expect(await state.pendingPublication("octo/demo", 1)).toEqual({ headSha: next, lines: ["a.ts:1", "b.ts:1"] });
 });

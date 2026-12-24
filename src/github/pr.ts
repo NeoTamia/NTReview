@@ -58,6 +58,13 @@ export interface PullRequestResult {
   reason?: string;
   report?: ReviewReport;
   comments?: string[];
+  /**
+   * The createReview call failed. `refused`: GitHub answered with a 4xx, so
+   * nothing was posted. Otherwise the outcome is unknown.
+   */
+  publication?: { refused: boolean; status?: number; headers: Record<string, string> };
+  /** False when GitHub refused the inline comments and the findings went into the body. */
+  inline?: boolean;
 }
 
 async function defaultEnsureMirror(cacheDir: string, fullName: string): Promise<string> {
@@ -225,22 +232,23 @@ export async function reviewPullRequest(
   // deletion-only files do not trigger a review on their own, since every push
   // would repeat them; they are listed whenever a review is posted.
   const notice = fresh.length === 0 && (report.diff.deferred?.length ?? 0) > 0;
+  let inline = fresh.length > 0;
   if (deps.publish && (fresh.length > 0 || notice)) {
-    try {
-      // Persist the intent to publish BEFORE the API call. If the process
-      // crashes here, recovery will not blindly repost.
-      deps.beforePublish?.(headSha, baseSha);
-      // A later push reads these lines if this process never gets to store.set.
-      await deps.store.setPendingPublication(fullName, ref.number, {
-        headSha,
-        lines: [...posted, ...fresh.map(anchor)],
-      });
-      await deps.octokit.pulls.createReview({
+    // Persist the intent to publish BEFORE the API call. If the process
+    // crashes here, recovery will not blindly repost.
+    deps.beforePublish?.(headSha, baseSha);
+    // A later push reads these lines if this process never gets to store.set.
+    await deps.store.setPendingPublication(fullName, ref.number, {
+      headSha,
+      lines: [...posted, ...fresh.map(anchor)],
+    });
+    const createReview = () =>
+      deps.octokit.pulls.createReview({
         ...target,
         commit_id: headSha,
         event: "COMMENT",
-        body: reviewBody(report, fresh),
-        ...(fresh.length
+        body: reviewBody(report, fresh, { inline }),
+        ...(inline
           ? {
             comments: fresh.map((f) => ({
               path: f.file,
@@ -251,17 +259,28 @@ export async function reviewPullRequest(
           }
           : {}),
       });
+    try {
+      try {
+        await createReview();
+      } catch (error) {
+        // GitHub validates a review as a whole: after a 422, nothing was
+        // posted. The usual cause is an inline comment GitHub cannot place, so
+        // the findings are sent once more in the body, without inline comment.
+        if (!inline || httpStatus(error) !== 422) throw error;
+        inline = false;
+        await createReview();
+      }
     } catch (error) {
       // GitHub refused the request, so nothing was posted. Any other failure
       // (network, 5xx, unknown) may have happened after the comments were.
-      const status = (error as { status?: unknown } | null)?.status;
-      if (typeof status === "number" && status >= 400 && status < 500) {
-        await deps.store.setPendingPublication(fullName, ref.number, uncertain);
-      }
+      const status = httpStatus(error);
+      const refused = status !== undefined && status >= 400 && status < 500;
+      if (refused) await deps.store.setPendingPublication(fullName, ref.number, uncertain);
       return {
         status: "error",
         reason: "GitHub review failed: " + (error instanceof Error ? error.message : String(error)),
         report,
+        publication: { refused, ...(status !== undefined ? { status } : {}), headers: rateLimitHeaders(error) },
       };
     }
   }
@@ -283,5 +302,24 @@ export async function reviewPullRequest(
   }
   if (!fresh.length) return { status: "ok", reason: "no confirmed finding to publish", report };
   const comments = fresh.map(anchor);
+  if (!inline) {
+    return { status: "published", reason: "inline comments refused, findings posted in the review body", report, comments, inline };
+  }
   return { status: "published", report, comments };
+}
+
+function httpStatus(error: unknown): number | undefined {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" ? status : undefined;
+}
+
+/** Only the headers the queue reads to schedule a retry, never the others. */
+function rateLimitHeaders(error: unknown): Record<string, string> {
+  const headers = (error as { response?: { headers?: Record<string, unknown> } } | null)?.response?.headers ?? {};
+  const kept: Record<string, string> = {};
+  for (const name of ["retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"]) {
+    const value = headers[name];
+    if (typeof value === "string" || typeof value === "number") kept[name] = String(value);
+  }
+  return kept;
 }

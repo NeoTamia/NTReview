@@ -153,6 +153,21 @@ export function categorizeError(error: unknown): { category: ErrorCategory; stat
   return { category: "unknown" };
 }
 
+/**
+ * GitHub answered the createReview call with a 4xx: the review was refused as
+ * a whole, so nothing was posted. Carries the HTTP status and the rate limit
+ * headers for categorizeError and the backoff.
+ */
+export class PublicationRefusedError extends Error {
+  readonly response?: { headers: Record<string, string> };
+
+  constructor(readonly status: number, message: string, headers?: Record<string, string>) {
+    super(message);
+    this.name = "PublicationRefusedError";
+    if (headers) this.response = { headers };
+  }
+}
+
 /** Transient categories are retried; the rest are terminal. */
 const TRANSIENT_CATEGORIES = new Set<ErrorCategory>([
   "network",
@@ -398,12 +413,14 @@ export class WebhookQueue {
    * terminal errors or exhausted attempts mark the job dead. Only the error
    * category (and optional HTTP status) is persisted, never the raw message.
    * Jobs in 'publishing' status are NEVER retried: the GitHub createReview
-   * outcome is uncertain and a blind repost could duplicate comments.
+   * outcome is uncertain and a blind repost could duplicate comments. The
+   * exception is a PublicationRefusedError (4xx, nothing posted): the job then
+   * follows the usual policy, with the 'publication_refused:' prefix.
    */
   fail(
     jobId: number,
     error: unknown,
-  ): { retry: boolean; dead: boolean; category: ErrorCategory; inactive?: boolean } {
+  ): { retry: boolean; dead: boolean; category: ErrorCategory; inactive?: boolean; refused?: boolean } {
     const job = this.db.query("SELECT * FROM jobs WHERE id = ?").get(jobId) as Record<string, unknown> | null;
     if (!job) return { retry: false, dead: false, category: "unknown" };
     const currentStatus = job.status as JobStatus;
@@ -418,19 +435,25 @@ export class WebhookQueue {
     const label = errorLabel(category, status);
     const now = Date.now();
 
-    // Publishing jobs are never retried - the publication outcome is uncertain.
-    if (currentStatus === "publishing") {
+    // A publication with an unknown outcome is never retried: the comments may
+    // be on GitHub already. Only a refusal proves that nothing was posted.
+    if (currentStatus === "publishing" && !(error instanceof PublicationRefusedError)) {
       this.db
         .query("UPDATE jobs SET finished_at = ?, last_error = ? WHERE id = ?")
         .run(now, `publishing_uncertain:${label}`, jobId);
       return { retry: false, dead: false, category };
     }
+    // A refused publication leaves 'publishing' and its key: the revision may
+    // be published again, by this job or another one.
+    const refused = currentStatus === "publishing";
+    const stored = refused ? `publication_refused:${label}` : label;
 
     if (!isTransientCategory(category) || attempts >= maxAttempts) {
       this.db
-        .query("UPDATE jobs SET status = 'dead', finished_at = ?, last_error = ? WHERE id = ? AND status = 'running'")
-        .run(now, label, jobId);
-      return { retry: false, dead: true, category };
+        .query(`UPDATE jobs SET status = 'dead', finished_at = ?, last_error = ?, publication_key = NULL
+                WHERE id = ? AND status = ?`)
+        .run(now, stored, jobId, currentStatus);
+      return { retry: false, dead: true, category, ...(refused ? { refused } : {}) };
     }
 
     let next = nextAttemptAt(attempts, this.baseBackoffMs, this.maxBackoffMs, now);
@@ -445,10 +468,11 @@ export class WebhookQueue {
     }
     this.db
       .query(
-        "UPDATE jobs SET status = 'pending', next_attempt_at = ?, last_error = ? WHERE id = ? AND status = 'running'",
+        `UPDATE jobs SET status = 'pending', next_attempt_at = ?, last_error = ?, publication_key = NULL
+         WHERE id = ? AND status = ?`,
       )
-      .run(next, label, jobId);
-    return { retry: true, dead: false, category };
+      .run(next, stored, jobId, currentStatus);
+    return { retry: true, dead: false, category, ...(refused ? { refused } : {}) };
   }
 
   /** Refund the claim only if the daily limit blocked the first session. */

@@ -6,7 +6,11 @@ import type { ReviewReport } from "../src/pipeline.ts";
 
 type RenderDetail = (detail: ReviewDetail, quotas: null) => void;
 
-async function loadRenderDetail(): Promise<{ renderDetail: RenderDetail; main: { innerHTML: string } }> {
+async function loadRenderDetail(): Promise<{
+  renderDetail: RenderDetail;
+  queueErrorLabel: (code: string) => string;
+  main: { innerHTML: string };
+}> {
   const html = await readFile(new URL("../src/dashboard/public/index.html", import.meta.url), "utf8");
   const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
   const boot = script?.indexOf("// ---------- Boot ----------") ?? -1;
@@ -17,16 +21,16 @@ async function loadRenderDetail(): Promise<{ renderDetail: RenderDetail; main: {
   const windowStub = { addEventListener: () => {}, confirm: () => true };
   const factory = new Function(
     "document", "window", "location", "history", "fetch",
-    `${script.slice(0, boot)}\nreturn renderDetail;`,
+    `${script.slice(0, boot)}\nreturn { renderDetail, queueErrorLabel };`,
   );
-  const renderDetail = factory(
+  const { renderDetail, queueErrorLabel } = factory(
     documentStub,
     windowStub,
     { hash: "" },
     { replaceState: () => {} },
     () => { throw new Error("Unexpected fetch"); },
-  ) as RenderDetail;
-  return { renderDetail, main };
+  ) as { renderDetail: RenderDetail; queueErrorLabel: (code: string) => string };
+  return { renderDetail, queueErrorLabel, main };
 }
 
 function makeReport(): ReviewReport {
@@ -130,5 +134,16 @@ describe("dashboard detail empty state", () => {
       "Non relus, sans ligne ajoutée : logo.png",
       "Branche cible : 7 autre(s) fichier(s) modifié(s) depuis cette révision (1, 2, 3, 4, 5, ...)",
     ]) expect(main.innerHTML).toContain(text);
+  });
+});
+
+describe("queue error labels", () => {
+  test("a refused publication says that nothing was posted, unlike an uncertain one", async () => {
+    const { queueErrorLabel } = await loadRenderDetail();
+    expect(queueErrorLabel("publication_refused:http_4xx:422"))
+      .toBe("publication refusée par GitHub, rien n’a été publié (requête refusée)");
+    expect(queueErrorLabel("publication_refused:rate_limit:403"))
+      .toBe("publication refusée par GitHub, rien n’a été publié (limitation de débit)");
+    expect(queueErrorLabel("publishing_uncertain:http_5xx:502")).toBe("publication incertaine (erreur serveur)");
   });
 });

@@ -1424,9 +1424,11 @@ function fmtEpoch(ms) {
 function queueErrorLabel(code) {
   if (!code) return "";
   if (QUEUE_ERROR_LABELS[code]) return QUEUE_ERROR_LABELS[code];
-  const base = code.replace(/^publishing_uncertain:/, "").split(":")[0];
+  const base = code.replace(/^(publishing_uncertain|publication_refused):/, "").split(":")[0];
   const label = QUEUE_ERROR_LABELS[base] || code;
-  return code.startsWith("publishing_uncertain:") ? "publication incertaine (" + label + ")" : label;
+  if (code.startsWith("publishing_uncertain:")) return "publication incertaine (" + label + ")";
+  if (code.startsWith("publication_refused:")) return "publication refusée par GitHub, rien n’a été publié (" + label + ")";
+  return label;
 }
 
 function renderAdminBox(admin) {

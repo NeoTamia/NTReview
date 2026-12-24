@@ -11,6 +11,8 @@ type Finding = ReviewReport["findings"][number];
 export const MAX_LISTED_FILES = 10;
 /** Longest name shown, in characters, before it is cut. */
 const MAX_NAME_LENGTH = 200;
+/** GitHub refuses a review body over 65,536 characters. */
+export const MAX_BODY_LENGTH = 60_000;
 
 /**
  * Untrusted text as a Markdown code span. Line breaks, other control
@@ -65,6 +67,12 @@ export function formatComment(finding: Finding): string {
   return [
     "**NTReview** - finding confirmed by an independent verification session.",
     "",
+    findingText(finding),
+  ].join("\n");
+}
+
+function findingText(finding: Finding): string {
+  return [
     finding.problem,
     "",
     `Example: ${finding.example}`,
@@ -75,14 +83,33 @@ export function formatComment(finding: Finding): string {
   ].join("\n");
 }
 
-/** Body of the published review: the count, then the unreviewed files. */
-export function reviewBody(report: ReviewReport, findings: Finding[]): string {
+/**
+ * Body of the published review: the count, then the unreviewed files. With
+ * `inline: false`, GitHub refused the inline comments and the findings are
+ * written in the body instead, cut to fit GitHub's limit.
+ */
+export function reviewBody(report: ReviewReport, findings: Finding[], options = { inline: true }): string {
   const parts = [
     findings.length
       ? `NTReview · ${findings.length} confirmed finding(s)`
       : "NTReview · no new confirmed finding",
   ];
+  if (!options.inline && findings.length) {
+    parts.push(
+      "GitHub refused the inline comments (HTTP 422), for example because a line is no longer " +
+        "part of the diff. The findings follow.",
+    );
+    for (const finding of findings) {
+      parts.push(`#### ${codeSpan(`${finding.file}:${finding.line}`)}\n\n${findingText(finding)}`);
+    }
+  }
   const unreviewed = unreviewedSection(report);
-  if (unreviewed) parts.push(unreviewed);
-  return parts.join("\n\n");
+  let body = parts.join("\n\n");
+  // The list of unreviewed files is short and always kept whole, at the end.
+  const tail = unreviewed ? "\n\n" + unreviewed : "";
+  if (body.length + tail.length > MAX_BODY_LENGTH) {
+    const cut = "\n\n_(cut: the full text is in the NTReview report)_";
+    body = body.slice(0, MAX_BODY_LENGTH - cut.length - tail.length) + cut;
+  }
+  return body + tail;
 }

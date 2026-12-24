@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
 import { reviewPullRequest, type GitHubReviewDeps } from "../src/github/pr.ts";
+import { MAX_BODY_LENGTH, reviewBody } from "../src/github/review-text.ts";
 import { commit, FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD, VALID_FINDING } from "./helpers.ts";
 import { loadSavedReport } from "../src/github/server.ts";
 import { ReviewStore } from "../src/github/store.ts";
@@ -265,6 +266,91 @@ describe("reviewPullRequest", () => {
     expect(comments[0]).not.toHaveProperty("comments");
     expect(comments[0]!.body).toStartWith("NTReview · no new confirmed finding\n\n**Not reviewed.**");
     expect((await store.get("octo/demo", 42))?.publishedLines).toEqual([]);
+  });
+
+  describe("refused publications", () => {
+    const refusal = (status: number, headers: Record<string, string> = {}) =>
+      Object.assign(new Error(`HTTP ${status}`), { status, response: { headers: { ...headers, "x-secret": "no" } } });
+    /** createReview that throws the given errors in turn, then succeeds. */
+    function failing(deps: GitHubReviewDeps, errors: Error[]) {
+      const calls: Record<string, unknown>[] = [];
+      deps.octokit.pulls.createReview = (async (params: Record<string, unknown>) => {
+        calls.push(params);
+        const error = errors.shift();
+        if (error) throw error;
+        return { data: {} };
+      }) as never;
+      return calls;
+    }
+
+    test("a 422 on the inline comments sends the findings once more in the body", async () => {
+      const { deps, store } = await harness({ publish: true });
+      const calls = failing(deps, [refusal(422)]);
+      const result = await reviewPullRequest(deps, REF);
+      expect(result).toMatchObject({ status: "published", inline: false, comments: ["src/limits.ts:2"] });
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toHaveProperty("comments");
+      expect(calls[1]).not.toHaveProperty("comments");
+      expect(calls[1]).toMatchObject({ commit_id: HEAD, event: "COMMENT" });
+      const body = calls[1]!.body as string;
+      expect(body).toContain("GitHub refused the inline comments (HTTP 422)");
+      expect(body).toContain("#### `src/limits.ts:2`\n\nRejects the last seat");
+      // The lines count as posted: a later push does not comment them inline.
+      expect((await store.get("octo/demo", 42))?.publishedLines).toEqual(["src/limits.ts:2"]);
+      expect(await store.pendingPublication("octo/demo", 42)).toBeUndefined();
+    });
+
+    test("a second refusal ends the publication, with the lines freed", async () => {
+      const { deps, store } = await harness({ publish: true });
+      const calls = failing(deps, [refusal(422), refusal(422)]);
+      const result = await reviewPullRequest(deps, REF);
+      expect(result).toMatchObject({ status: "error", publication: { refused: true, status: 422, headers: {} } });
+      expect(calls).toHaveLength(2); // never a third call
+      expect(await store.pendingPublication("octo/demo", 42)).toBeUndefined();
+      expect(await store.get("octo/demo", 42)).toBeUndefined();
+    });
+
+    test("other refusals and unknown outcomes are not sent again", async () => {
+      for (const [error, refused] of [
+        [refusal(403, { "retry-after": "60" }), true],
+        [refusal(404), true],
+        [refusal(502), false],
+        [new Error("socket hang up"), false],
+      ] as const) {
+        const { deps, store } = await harness({ publish: true });
+        const calls = failing(deps, [error]);
+        const result = await reviewPullRequest(deps, REF);
+        expect(calls).toHaveLength(1);
+        expect(result.status).toBe("error");
+        expect(result.publication?.refused).toBe(refused);
+        expect(result.publication?.headers).toEqual("status" in error && error.status === 403 ? { "retry-after": "60" } : {});
+        expect(await store.pendingPublication("octo/demo", 42)).toEqual(
+          refused ? undefined : { headSha: HEAD, lines: ["src/limits.ts:2"] },
+        );
+      }
+    });
+
+    test("a refused notice without inline comment is not sent again", async () => {
+      const { deps } = await harness({
+        publish: true,
+        report: cannedReport({
+          findings: [],
+          diff: { files: ["src/other.ts"], addedLines: 1, truncated: false, chars: 10, deferred: ["src/other.ts"] },
+        }),
+      });
+      const calls = failing(deps, [refusal(422)]);
+      expect((await reviewPullRequest(deps, REF)).publication).toMatchObject({ refused: true, status: 422 });
+      expect(calls).toHaveLength(1);
+    });
+
+    test("the findings written in the body fit GitHub's limit and keep the unreviewed files", () => {
+      const long = { ...cannedReport().findings[0]!, problem: "x".repeat(40_000) };
+      const report = cannedReport({ diff: { ...cannedReport().diff, omitted: ["bun.lock"] } });
+      const body = reviewBody(report, [long, { ...long, line: 3 }], { inline: false });
+      expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+      expect(body).toContain("_(cut: the full text is in the NTReview report)_");
+      expect(body).toEndWith("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
+    });
   });
 
   test("omitted lock files alone do not start a review", async () => {
