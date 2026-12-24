@@ -81,6 +81,7 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | `NTREVIEW_JOB_TIMEOUT_MINUTES` | [Durée maximale d’un job](#durée-maximale-dun-job), 90 par défaut |
 | `NTREVIEW_QUEUE_ADMIN_PATH` | Canal des demandes du dashboard, `queue-admin.db` dans `NTREVIEW_DASHBOARD_DATA` par défaut |
 | `NTREVIEW_PUBLISH` | Seule la valeur `1` active la publication, voir [les réserves](#avant-dactiver-la-publication) |
+| `NTREVIEW_PUBLISH_REPOS` | Avec `NTREVIEW_PUBLISH=1`, limite la publication aux dépôts listés (`organisation/dépôt`, séparés par des virgules, sans tenir compte de la casse). Les autres dépôts restent en dry-run. Vide ou absente : tous les dépôts où l’app est installée. Une valeur invalide bloque le démarrage |
 
 **Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR. Son texte nomme les fichiers non relus, voir [les réserves](#avant-dactiver-la-publication).
 
@@ -256,7 +257,7 @@ Après vérification de la signature et filtrage, le webhook enregistre la livra
 
 Un seul worker détient le verrou SQLite `queue.db.worker` et traite les jobs dans l’ordre de disponibilité. À l’arrêt, il termine le job en cours. Après un incident, les jobs `running` reprennent au démarrage dans la limite de cinq tentatives. Les erreurs réseau, les limitations de débit et les erreurs HTTP 5xx déclenchent un délai exponentiel aléatoire. Le worker respecte aussi les délais indiqués par GitHub. Les échecs définitifs passent en `dead`. La file conserve la catégorie d’erreur et le code HTTP éventuel dans `last_error`, et le détail du dernier essai en échec dans `last_error_detail`.
 
-Une publication nécessite `NTREVIEW_PUBLISH=1` à la réception **et** au traitement. Avant l’appel GitHub, le job passe en `publishing`. Un refus explicite de GitHub (voir [les réserves](#avant-dactiver-la-publication)) l’en fait sortir, car rien n’a été publié. Si l’issue reste incertaine, le worker bloque toute autre publication de la même révision. Contrôlez les commentaires sur GitHub avant de traiter manuellement ces jobs. La vue « File » du dashboard les signale. Sans dashboard, ouvrez la base de la file en lecture seule et lancez la requête suivante.
+Une publication nécessite `NTREVIEW_PUBLISH=1` à la réception **et** au traitement, et, si `NTREVIEW_PUBLISH_REPOS` est définie, que le dépôt y figure aux deux moments. Retirer un dépôt de la liste arrête donc aussi la publication des jobs déjà en file. Avant l’appel GitHub, le job passe en `publishing`. Un refus explicite de GitHub (voir [les réserves](#avant-dactiver-la-publication)) l’en fait sortir, car rien n’a été publié. Si l’issue reste incertaine, le worker bloque toute autre publication de la même révision. Contrôlez les commentaires sur GitHub avant de traiter manuellement ces jobs. La vue « File » du dashboard les signale. Sans dashboard, ouvrez la base de la file en lecture seule et lancez la requête suivante.
 
 ```sql
 SELECT id, delivery_id, status, attempts, last_error, last_error_detail, publication_key

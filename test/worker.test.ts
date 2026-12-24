@@ -95,7 +95,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
   }) as typeof fetch;
 
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const push = async (delivery: string, headSha: string, jobTimeoutMs?: number) => {
+  const push = async (delivery: string, headSha: string, jobTimeoutMs?: number, publishRepos?: string[]) => {
     current = headSha;
     git(repo, "update-ref", "refs/pull/1/head", headSha);
     const queue = new WebhookQueue(join(cacheDir, "queue.db"));
@@ -106,6 +106,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
     const server = createWebhookServer({
       secret: "s", appId: "1", privateKeyPem: privateKey.export({ type: "pkcs1", format: "pem" }) as string,
       cacheDir, statePath: join(dir, "state.json"), publish, port: 0, host: "127.0.0.1", jobTimeoutMs,
+      publishRepos: publishRepos && new Set(publishRepos),
     }, { queue, log: (text) => text.startsWith("job ") && finished.resolve(text) });
     server.listen(0, "127.0.0.1");
     const log = await finished.promise;
@@ -182,6 +183,16 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   });
   expect(reviews).toHaveLength(5); // never sent twice
   expect(await state.pendingPublication("octo/demo", 1)).toEqual({ headSha: next, lines: ["a.ts:1", "b.ts:1"] });
+});
+
+test("a repository outside NTREVIEW_PUBLISH_REPOS is reviewed in dry-run", async () => {
+  const finding = { file: "a.ts", line: 1, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b" };
+  const { head, push, reviews } = await setup(true, finding);
+  const dry = await push("d1", head, undefined, ["octo/other"]);
+  expect(dry.job).toMatchObject({ status: "done", result: "dry-run" });
+  expect(dry.report).toMatchObject({ status: "ok" });
+  expect(dry.report!.findings).toHaveLength(1);
+  expect(reviews).toHaveLength(0);
 });
 
 test("a session whose only finding has no added line completes with nothing found", async () => {

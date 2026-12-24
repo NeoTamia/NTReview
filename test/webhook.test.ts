@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
-import { configFromEnv, createWebhookServer, type WebhookConfig } from "../src/github/server.ts";
+import { configFromEnv, createWebhookServer, publishesTo, type WebhookConfig } from "../src/github/server.ts";
 import { WebhookQueue } from "../src/github/queue.ts";
 import {
   parseDeepComment,
@@ -349,4 +349,56 @@ test("shutdown drains the current job before releasing the SQLite lock", async (
   expect(inspect.counts().done).toBe(1);
   inspect.acquireWorker()();
   inspect.close();
+});
+
+describe("publication allowlist", () => {
+  const env = { NTREVIEW_GITHUB_APP_ID: "1", NTREVIEW_WEBHOOK_SECRET: SECRET, NTREVIEW_GITHUB_PRIVATE_KEY: "unused" };
+
+  test("NTREVIEW_PUBLISH_REPOS is parsed case-insensitively and validated", async () => {
+    expect((await configFromEnv(env)).publishRepos).toBeUndefined();
+    expect((await configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: " " })).publishRepos).toBeUndefined();
+    const repos = (await configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: "Octo/Demo, octo/other" })).publishRepos;
+    expect([...repos!]).toEqual(["octo/demo", "octo/other"]);
+    await expect(configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: "octo/demo,demo" })).rejects.toThrow(
+      'invalid repository "demo"',
+    );
+    await expect(configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: "octo/demo," })).rejects.toThrow("invalid repository");
+  });
+
+  test("publishesTo needs NTREVIEW_PUBLISH=1 and, when set, a listed repository", () => {
+    expect(publishesTo({ publish: false }, "octo/demo")).toBe(false);
+    expect(publishesTo({ publish: false, publishRepos: new Set(["octo/demo"]) }, "octo/demo")).toBe(false);
+    expect(publishesTo({ publish: true }, "octo/demo")).toBe(true);
+    expect(publishesTo({ publish: true, publishRepos: new Set(["octo/demo"]) }, "Octo/Demo")).toBe(true);
+    expect(publishesTo({ publish: true, publishRepos: new Set(["octo/other"]) }, "octo/demo")).toBe(false);
+  });
+
+  test("a delivery for an unlisted repository is queued in dry-run", async () => {
+    const seen: boolean[] = [];
+    for (const repos of [["octo/other"], ["octo/demo"]]) {
+      const done = Promise.withResolvers<void>();
+      const server = createWebhookServer(
+        { ...config, publish: true, publishRepos: new Set(repos) },
+        { handleJob: async (job) => (seen.push(job.publish), done.resolve(), "done") },
+      );
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as AddressInfo).port;
+      const body = fixture("webhook-opened.json");
+      const res = await fetch(`http://127.0.0.1:${port}/webhook`, {
+        method: "POST",
+        body,
+        headers: {
+          "x-github-event": "pull_request",
+          "x-hub-signature-256": sign(body),
+          "x-github-delivery": `allow-${repos[0]!.replace("/", "-")}`,
+        },
+      });
+      expect(res.status).toBe(202);
+      await done.promise;
+      const drained = new Promise((resolve) => server.once("drained", resolve));
+      server.close();
+      await drained;
+    }
+    expect(seen).toEqual([false, true]);
+  });
 });
