@@ -24,7 +24,9 @@
   },
   "devDependencies": {
     "@types/bun": "^1.2.0",
+    "@types/markdown-it": "14.1.2",
     "@types/node": "^26.0.0",
+    "markdown-it": "15.2.1",
     "typescript": "^5.9.0"
   },
   "engines": {

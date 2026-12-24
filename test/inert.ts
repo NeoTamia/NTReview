@@ -1,56 +1,79 @@
-// Checks that text sent to GitHub holds nothing active outside code. Written
-// for the tests only, independently of src/github/model-text.ts: it reads the
-// restricted Markdown that module writes, not Markdown in general.
-import { expect } from "bun:test";
+// Checks that text sent to GitHub holds nothing active outside code, by
+// rendering it with a real CommonMark parser (markdown-it, with raw HTML and
+// URL autolinks on, as GitHub has them) instead of re-reading the restricted
+// Markdown of src/github/model-text.ts. Written for the tests only.
+import MarkdownIt from "markdown-it";
+
+const md = new MarkdownIt({ html: true, linkify: true });
+
+const BLOCKS = new Set([
+  "paragraph_open", "paragraph_close", "heading_open", "heading_close", "bullet_list_open", "bullet_list_close",
+  "ordered_list_open", "ordered_list_close", "list_item_open", "list_item_close", "blockquote_open",
+  "blockquote_close", "table_open", "table_close", "thead_open", "thead_close", "tbody_open", "tbody_close",
+  "tr_open", "tr_close", "th_open", "th_close", "td_open", "td_close", "hr", "code_block", "fence", "inline",
+]);
+const INLINE = new Set([
+  "text", "softbreak", "hardbreak", "code_inline", "em_open", "em_close", "strong_open", "strong_close",
+  "s_open", "s_close", "link_open", "link_close",
+]);
+/** Fence labels GitHub renders as something else than code, and their aliases. */
+const RENDERED = /^(suggestion|math|mermaid|geojson|topojson|stl|stla|asciistl)$/;
 
 /**
- * The prose of an inert text, read the way GitHub reads it, written for these
- * tests only: fenced blocks and code spans become a space, an escaped
- * character becomes a space. It throws on a backtick that opens nothing, on a
- * code span GitHub could read differently (after a $, or holding a pipe),
- * and on a fence left open unless `open` allows it (a cut text).
+ * What GitHub could act on in `markdown`, outside code. GitHub mentions and
+ * links in text nodes of the rendered HTML: adjacent text tokens form one
+ * node, any element (emphasis, code, link) ends it.
  */
-export function prose(markdown: string, open = false): string {
-  let fence: string | null = null;
-  const kept: string[] = [];
-  for (const line of markdown.split("\n")) {
-    if (fence) {
-      if (line === fence) fence = null;
-      continue;
+export function problems(markdown: string): string[] {
+  const found: string[] = [];
+  const nodes: string[] = [];
+  for (const token of md.parse(markdown, {})) {
+    if (!BLOCKS.has(token.type)) found.push(`block ${token.type}`);
+    if (token.type === "fence") {
+      const label = token.info.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (RENDERED.test(label)) found.push(`fence label ${JSON.stringify(token.info)}`);
     }
-    const opening = /^(`{3,})[\w+#.-]*$/.exec(line);
-    if (opening) fence = opening[1]!;
-    else kept.push(line);
-  }
-  if (fence && !open) throw new Error("fence left open");
-  return kept.map((line) => {
-    let out = "";
-    for (let i = 0; i < line.length;) {
-      if (line[i] === "\\") {
-        out += " ";
-        i += 2;
-      } else if (line[i] === "`") {
-        const run = /^`+/.exec(line.slice(i))![0];
-        const close = line.indexOf(run, i + run.length);
-        if (close < 0) throw new Error(`backtick opening nothing in ${JSON.stringify(line)}`);
-        // A table cell would split the span at the pipe.
-        if (line.slice(i, close).includes("|")) throw new Error("pipe in a code span");
-        if (line[i - 1] === "$") throw new Error("code span after $, read as math");
-        out += " ";
-        i = close + run.length;
-      } else {
-        out += line[i++];
+    if (token.type !== "inline") continue;
+    let node = "";
+    let link = false;
+    const children = token.children ?? [];
+    children.forEach((child, i) => {
+      if (!INLINE.has(child.type)) found.push(`inline ${child.type} ${JSON.stringify(child.content)}`);
+      if (child.type === "text" || child.type === "softbreak" || child.type === "hardbreak") {
+        node += child.type === "text" ? child.content : "\n";
+        return;
       }
-    }
-    return out;
-  }).join("\n");
+      if (child.type === "code_inline" && /\$$/.test(children[i - 1]?.content ?? "")) {
+        found.push("code span after $, read as math");
+      }
+      // GitHub reads no mention in the text of a link.
+      if (node && !link) nodes.push(node);
+      node = "";
+      if (child.type === "link_open") {
+        const href = String(child.attrGet("href") ?? "");
+        if (!href.startsWith("mailto:")) found.push(`link ${href}`);
+        link = true;
+      }
+      if (child.type === "link_close") link = false;
+    });
+    if (node) nodes.push(node);
+  }
+  for (const node of nodes) {
+    const show = JSON.stringify(node);
+    // A mention after anything but a letter or digit: GitHub's \W counts _ as
+    // a word character, but emphasis can remove the _ first.
+    if (/(^|[^a-z0-9])[@\uff20\ufe6b][a-z0-9]/im.test(node)) found.push(`mention ${show}`);
+    // GitHub may link a commit SHA or an email first, and then read the rest.
+    if (/(^|[^a-z0-9])[0-9a-f]{7,40}[@\uff20\ufe6b][a-z0-9]/im.test(node)) found.push(`mention after SHA ${show}`);
+    if (/[@\uff20\ufe6b][\w.+-]*[a-z0-9][@\uff20\ufe6b][a-z0-9]/i.test(node)) found.push(`mention after email ${show}`);
+    if (/#\d/.test(node)) found.push(`reference ${show}`);
+    if (/(^|[^a-z0-9])gh-\d/im.test(node)) found.push(`GH reference ${show}`);
+    if (/:\/\/|www\.|github\.com\//i.test(node)) found.push(`URL ${show}`);
+  }
+  return found;
 }
 
-/** Everything the output must not hold outside code. */
-export function expectInert(markdown: string, open = false) {
-  const text = prose(markdown, open);
-  expect(text).not.toMatch(/(^|[^a-z0-9])[@\uff20\ufe6b][a-z0-9]/im); // mention
-  expect(text).not.toMatch(/#\d|\bgh-\d/i); // reference
-  expect(text).not.toMatch(/:\/\/|www\.|github\.com/i); // link
-  expect(text).not.toMatch(/[\\`<&[~$]/); // code, HTML, entity, link, image, fence, math
+export function expectInert(markdown: string): void {
+  const found = problems(markdown);
+  if (found.length) throw new Error(`${JSON.stringify(markdown)}: ${found.join("; ")}`);
 }

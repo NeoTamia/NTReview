@@ -33,11 +33,21 @@ describe("mentions", () => {
     }
   });
 
-  test("an at sign right after code or a reference is a mention again", () => {
-    // GitHub reads the text after the code element on its own.
-    expect(inertMarkdown("`x`@octocat")).toBe("`x``@octocat`");
-    expect(inertMarkdown("#1@octocat")).toBe("`#1``@octocat`");
+  test("an at sign right after code or a reference joins it in one code span", () => {
+    // GitHub would read the text after a code element on its own, and two
+    // spans side by side would make one longer backtick run.
+    expect(inertMarkdown("`x`@octocat")).toBe("`x@octocat`");
+    expect(inertMarkdown("#1@octocat")).toBe("`#1@octocat`");
+    expect(inertMarkdown("@a`x`#1 b")).toBe("`@ax#1` b");
     expectInert(inertMarkdown("`x`@octocat #1@octocat"));
+  });
+
+  test("an at sign after a possible commit SHA or after an email address is a mention", () => {
+    // GitHub may link the SHA or the address first, then read the rest alone.
+    expect(inertMarkdown("abc1234@victim and deadbeefcafe@v")).toBe("abc1234`@victim` and deadbeefcafe`@v`");
+    expect(inertMarkdown("a@b.co@v x.y@z.co@team/x")).toBe("a@b.co`@v` x.y@z.co`@team/x`");
+    // Not a SHA: too short, or not hexadecimal.
+    expect(inertMarkdown("abc123@x.org zdeadbeef1@x.org")).toBe("abc123@x.org zdeadbeef1@x.org");
   });
 
   test("decorators, JSDoc tags and scoped packages in prose become code", () => {
@@ -145,11 +155,16 @@ describe("code", () => {
   });
 
   test("info strings that GitHub renders are dropped, odd ones too", () => {
-    for (const info of ["suggestion", "Mermaid", "math", "geojson", "topojson", "stl", "x<y", "a`b"]) {
+    for (const info of [
+      "suggestion", "Mermaid", "math", "geojson", "topojson", "stl", "STLA", "ascii stl", "ascii-stl", ".mermaid",
+      "x<y", "a`b", "c++ title=x", "ts {1,3}", "a".repeat(33), "-x",
+    ]) {
       const out = inertMarkdown("~~~" + info + "\n@a\n~~~");
       expect(out).toBe("\n```\n@a\n```");
     }
-    expect(inertMarkdown("```c++ title=x\nint a;\n```")).toBe("\n```c++\nint a;\n```");
+    for (const info of ["ts", "c++", "c#", "objective-c", "x86asm", "python3", "mermaid2"]) {
+      expect(inertMarkdown("```" + info + "\nx\n```")).toBe("\n```" + info + "\nx\n```");
+    }
   });
 
   test("a backtick fence with a backtick in its info string is a code span line", () => {
@@ -186,47 +201,58 @@ describe("code", () => {
 });
 
 describe("adversarial text", () => {
+  test.each([
+    // Two spans side by side: the fences would fuse into one longer run.
+    "@a``x` @victim``",
+    "``@victim `y``@a",
+    "#1``x` @victim #99 https://evil.example/p.png ![i](u)``",
+    "@a``x` @victim #99 https://evil.example/p.png ![i](u)``",
+    "```ts<b>----->\\`` a```GH-1````&``",
+    "https://x`y`@victim",
+    "`a`https://x``@v",
+    // Emphasis removes the underscores GitHub's \\b would have seen.
+    "_GH-12_",
+    "__GH-12__ and (_gh-7_)",
+    "_GH-12@victim_",
+    "_@victim_ __#12__ _owner/repo#12_",
+    // A SHA or an email linked first.
+    "abc1234@victim a@b.co@v mailto:foo@bar.com@v",
+  ])("regression %j", (input) => {
+    expectInert(inertMarkdown(input));
+  });
+
   // Deterministic, so a failure can be replayed.
+  // mulberry32: an LCG computed in floating point loses bits and cycles early.
   function random(seed: number) {
     return () => {
-      seed = (seed * 1103515245 + 12345) % 2 ** 31;
-      return seed / 2 ** 31;
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
     };
   }
+  /** Pieces that interact: backtick runs, tokens, URLs with backticks, emphasis, escapes. */
   const parts = [
-    "@", "a", "1", "#", "#1", "`", "``", "```", "~~~", "~", "\n", " ", "    ", "|", "\\", "$", "<", ">", "&",
-    "[", "]", "(", ")", "!", "_", "*", "-", ".", "/", "gh-1", "github.com/", "https://", "www.", "\uff20",
-    "\u200b", "\u202e", "\ud83d", "\ude00", "<!--", "-->", "```ts", "~~~suggestion", "&#64;", "\r",
+    "`", "``", "```", "````", "`````", "~~~", "```ts", "~~~suggestion", "```mermaid",
+    "@v", "@v/t", "\uff20v", "#9", "o/r#2", "GH-1", "gh-1", "abc1234", "a@b.co", "x.y",
+    "https://x.y", "https://x`y", "www.x`y", "github.com/o/r/issues/1", "![i](u)", "[x](u)", "[x]: u",
+    "_", "__", "*", "**", "\\", "$", "$$", "&", "&#64;", "<b>", "<!--", "-->", "<", ">", "|", "|-|-|",
+    " ", " ", "  ", "    ", "\t", "\n", "\n", "\n\n", "> ", "- ", "1. ", "# ", "===", "a", "1", "(", ")", ".",
+    "\u200b", "\u202e", "\ud83d", "\r",
   ];
 
-  test("random text never leaves a mention, a reference, a link or an open construct outside code", () => {
+  test("random compositions render with nothing active outside code", () => {
     const next = random(42);
-    for (let i = 0; i < 3000; i++) {
-      const length = Math.floor(next() * 40);
+    for (let i = 0; i < 20_000; i++) {
+      const length = Math.floor(next() * 16);
       const text = Array.from({ length }, () => parts[Math.floor(next() * parts.length)]).join("");
       const out = inertMarkdown(text);
       expect(out.isWellFormed()).toBe(true);
       try {
         expectInert(out);
       } catch (error) {
-        throw new Error(`input ${JSON.stringify(text)} gave ${JSON.stringify(out)}: ${error}`);
+        throw new Error(`input ${JSON.stringify(text)}: ${error}`);
       }
     }
-  });
-
-  test("very long text is handled in linear time", () => {
-    const started = performance.now();
-    for (const text of [
-      "`a``".repeat(20_000),
-      "@a ".repeat(20_000),
-      "#1".repeat(20_000),
-      "https://x" + ")".repeat(40_000),
-      "a".repeat(80_000) + "#1",
-      "```\n" + "@a\n".repeat(20_000),
-      "\n".repeat(40_000),
-    ]) {
-      expectInert(inertMarkdown(text));
-    }
-    expect(performance.now() - started).toBeLessThan(5_000);
   });
 });

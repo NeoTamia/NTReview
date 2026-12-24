@@ -10,7 +10,8 @@
 //   start of a line and closed. GitHub notifies nobody and links nothing from
 //   code, so code is kept byte for byte: a suggestion can be copied as is.
 // - Tokens. Outside code, a mention, a reference or a word holding a URL
-//   becomes a code span of its own: readable and exact, but inert.
+//   becomes a code span of its own: readable and exact, but inert. A span
+//   right after another joins it, since their fences would fuse otherwise.
 // - Prose. The rest, where every character that could open code, HTML, an
 //   HTML comment, an entity, a link, an image, a tilde fence or math is
 //   escaped with a backslash: \ ` < & [ ~ $. GitHub shows them unchanged.
@@ -27,6 +28,8 @@
 export interface Piece {
   text: string;
   atomic: boolean;
+  /** Text of a code span, so that a span written right after it joins it. */
+  code?: string;
 }
 
 /**
@@ -39,8 +42,13 @@ const ESCAPED = /[\\`<&[~$]/g;
 /** A fence line, at any indentation: the output puts every block at the start of a line. */
 const OPENING = /^(\s*)(`{3,}|~{3,})(.*)$/;
 const CLOSING = /^\s*(`{3,}|~{3,})\s*$/;
-/** Info strings GitHub renders as something else than code. */
-const RENDERED = new Set(["suggestion", "math", "mermaid", "geojson", "topojson", "stl"]);
+/**
+ * Fence labels GitHub renders as something else than code, with their
+ * aliases, compared without case and without anything but letters and digits.
+ */
+const RENDERED = new Set(["suggestion", "math", "mermaid", "geojson", "topojson", "stl", "stla", "asciistl"]);
+/** A label kept on a fence: a plain language name, nothing GitHub could read otherwise. */
+const LABEL = /^[a-z0-9][\w+#.-]{0,31}$/i;
 /** Words, in prose: a URL never spans a space, `<`, `>` or `|`. */
 const WORD = /[^\s<>|]+/g;
 const LINK = /:\/\/|www\.|github\.com/i;
@@ -48,8 +56,9 @@ const LINK = /:\/\/|www\.|github\.com/i;
  * A mention (an at sign, also full width or small, and a user, team or
  * package name), an issue reference, or a GH- reference. A reference is taken
  * with the letters after it, "#12ab" whole, whether GitHub links it or not.
+ * GH- counts after `_`, which emphasis can remove.
  */
-const TOKEN = /[@\uff20\ufe6b][a-z0-9][\w-]*(?:[./][\w-]+)*|#\d\w*|\bgh-\d\w*/gi;
+const TOKEN = /[@\uff20\ufe6b][a-z0-9][\w-]*(?:[./][\w-]+)*|#\d\w*|(?<![a-z0-9])gh-\d\w*/gi;
 
 /** Model text as inert GitHub Markdown. Applied once, to the raw text of the report. */
 export function inertMarkdown(text: string): string {
@@ -79,6 +88,7 @@ export function inertPieces(text: string): Piece[] {
     if (i > 0) out.push(plain("\n"));
     proseLine(lines[i]!, out);
   }
+  for (const piece of out) if (piece.code !== undefined) piece.text += literalSpan(piece.code);
   return out;
 }
 
@@ -109,8 +119,10 @@ function codeBlock(body: string[], info: string): [string, string] {
   const content = body.join("\n");
   const longest = Math.max(0, ...(content.match(/`+/g) ?? []).map((run) => run.length));
   const fence = "`".repeat(Math.max(3, longest + 1));
-  const language = info.trim().split(/\s+/)[0] ?? "";
-  const kept = /^[\w+#.-]{1,32}$/.test(language) && !RENDERED.has(language.toLowerCase()) ? language : "";
+  // A label with a space is dropped whole: how GitHub reads it is not known.
+  const label = info.trim();
+  const rendered = RENDERED.has(label.toLowerCase().replace(/[^a-z0-9]/g, ""));
+  const kept = LABEL.test(label) && !rendered ? label : "";
   return [fence + kept, "\n" + (body.length ? content + "\n" : "") + fence];
 }
 
@@ -174,9 +186,8 @@ function prose(text: string, out: Piece[]): void {
       if (token[0] === "#") {
         // owner/repo#12 is one reference.
         while (start > last && /[\w./-]/.test(word[start - 1]!)) start--;
-      } else if (/^[@\uff20\ufe6b]/.test(token) && start > last && /[a-z0-9]/i.test(word[start - 1]!)) {
-        // user@example.com: GitHub only mentions after a character that is
-        // not a letter or digit. What follows the at sign is read again.
+      } else if (/^[@\uff20\ufe6b]/.test(token) && emailAt(word, index, last, at === 0 || /\s/.test(text[at - 1]!))) {
+        // What follows the at sign of an email address is read again.
         tokens.lastIndex = index + 1;
         continue;
       }
@@ -185,6 +196,22 @@ function prose(text: string, out: Piece[]): void {
     }
   }
   if (done < text.length) out.push(plain(text.slice(done).replace(ESCAPED, "\\$&")));
+}
+
+/**
+ * True when the at sign at `at` starts the domain of an email address: GitHub
+ * only mentions after a character that is not a letter or digit. The address
+ * must start the word, after a space, or follow a code span (`from`, before
+ * which `word` is code), so that no link GitHub finds before it can take its
+ * first letters and leave the at sign at the start of a text. Not after a
+ * possible commit SHA (abc1234@x) nor after another address (a@b.co@x).
+ */
+function emailAt(word: string, at: number, from: number, spaced: boolean): boolean {
+  let start = at;
+  while (start > from && /[a-z0-9]/i.test(word[start - 1]!)) start--;
+  if (start === at || /^[0-9a-f]{7,}$/i.test(word.slice(start, at))) return false;
+  while (start > from && /[\w.%+-]/.test(word[start - 1]!)) start--;
+  return start === from && (from > 0 || spaced);
 }
 
 /**
@@ -208,8 +235,18 @@ function linkBounds(word: string): [number, number] {
   }
 }
 
-function span(text: string, out: Piece[]): void {
+/**
+ * A code span. Right after another one, both become one span: side by side,
+ * the closing fence of the first and the opening fence of the second would
+ * make one longer backtick run, and GitHub would pair the runs otherwise. Its
+ * text is written once the line is done, see inertPieces.
+ */
+function span(code: string, out: Piece[]): void {
+  const last = out.at(-1);
+  if (last?.code !== undefined) {
+    last.code += code;
+    return;
+  }
   // $` opens math on GitHub, which would no longer be code.
-  const gap = out.at(-1)?.text.endsWith("$") ? " " : "";
-  out.push({ text: gap + literalSpan(text), atomic: true });
+  out.push({ text: last?.text.endsWith("$") ? " " : "", atomic: true, code });
 }

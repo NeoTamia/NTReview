@@ -147,7 +147,7 @@ describe("model text sent to GitHub", () => {
       expect(cut.length).toBeLessThanOrEqual(max);
       expect(full.startsWith(cut)).toBe(true);
       // A cut fence stays open to the end, which keeps its text code.
-      expectInert(cut, true);
+      expectInert(cut);
     }
     expect(cutPieces(pieces, full.length)).toBe(full);
   });
@@ -163,7 +163,7 @@ describe("model text sent to GitHub", () => {
       const body = reviewBody(report({}), [finding], { inline: false });
       expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
       expect(body).toContain("They are cut to fit GitHub's limit");
-      expectInert(body, true);
+      expectInert(body);
     }
   });
 
