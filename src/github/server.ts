@@ -44,6 +44,11 @@ export interface WebhookConfig {
   cacheDir: string;
   statePath: string;
   publish: boolean;
+  /**
+   * Lowercased owner/repo names allowed to publish when publish is on.
+   * Undefined: every repository the App is installed on.
+   */
+  publishRepos?: ReadonlySet<string>;
   port: number;
   host: string;
   /** False when Nook exposes a public tunnel: only POST /webhook remains. */
@@ -102,6 +107,27 @@ export function jobTimeoutFromEnv(env: NodeJS.ProcessEnv): number {
   return minutes * 60_000;
 }
 
+/** Comma-separated owner/repo list of NTREVIEW_PUBLISH_REPOS; unset or empty: no restriction. */
+export function publishReposFromEnv(env: NodeJS.ProcessEnv): ReadonlySet<string> | undefined {
+  const raw = env.NTREVIEW_PUBLISH_REPOS?.trim();
+  if (!raw) return undefined;
+  const repos = new Set<string>();
+  for (const entry of raw.split(",")) {
+    const name = entry.trim();
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name)) {
+      throw new Error(`NTREVIEW_PUBLISH_REPOS: invalid repository "${name}", expected owner/repo`);
+    }
+    repos.add(name.toLowerCase());
+  }
+  return repos;
+}
+
+/** Whether a job for this repository may publish under the current config. */
+export function publishesTo(config: Pick<WebhookConfig, "publish" | "publishRepos">, repoFullName: string): boolean {
+  if (!config.publish) return false;
+  return !config.publishRepos || config.publishRepos.has(repoFullName.toLowerCase());
+}
+
 export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<WebhookConfig> {
   const secret = env.NTREVIEW_WEBHOOK_SECRET;
   const appId = env.NTREVIEW_GITHUB_APP_ID;
@@ -124,6 +150,7 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     cacheDir,
     statePath: env.NTREVIEW_STATE_PATH ?? join(process.cwd(), ".ntreview", "reviewed.json"),
     publish: env.NTREVIEW_PUBLISH === "1",
+    publishRepos: publishReposFromEnv(env),
     port: Number(env.NTREVIEW_PORT ?? 8787),
     host: env.NTREVIEW_HOST ?? "127.0.0.1",
     healthEndpoint: env.NOOK_TUNNEL_URL ? false : undefined,
@@ -241,8 +268,9 @@ async function defaultHandleJob(
 
   // Publication requires BOTH the job's captured publish mode AND the
   // current config. A dry-run job enqueued before NTREVIEW_PUBLISH=1 was set
-  // must not suddenly publish on retry.
-  const effectivePublish = job.publish && config.publish;
+  // must not suddenly publish on retry. A repository taken out of
+  // NTREVIEW_PUBLISH_REPOS stops publishing, even for queued jobs.
+  const effectivePublish = job.publish && publishesTo(config, event.repoFullName);
 
   const result = await reviewPullRequest(
     {
@@ -514,7 +542,7 @@ export function createWebhookServer(
         res.end("missing or invalid delivery id");
         return;
       }
-      const enqueued = queue.enqueue(deliveryId, event, config.publish);
+      const enqueued = queue.enqueue(deliveryId, event, publishesTo(config, event.repoFullName));
       if (!enqueued) {
         res.writeHead(202);
         res.end("duplicate");
