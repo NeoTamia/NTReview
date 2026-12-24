@@ -81,7 +81,7 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | `NTREVIEW_QUEUE_ADMIN_PATH` | Canal des demandes du dashboard, `queue-admin.db` dans `NTREVIEW_DASHBOARD_DATA` par défaut |
 | `NTREVIEW_PUBLISH` | Seule la valeur `1` active la publication, voir [les réserves](#avant-dactiver-la-publication) |
 
-**Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR.
+**Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR. Son texte nomme les fichiers non relus, voir [les réserves](#avant-dactiver-la-publication).
 
 Le serveur vérifie la signature HMAC-SHA256 et accepte les actions `opened`, `synchronize` et `ready_for_review`. Il relit la PR via Octokit avant et après l’analyse, ignore les brouillons, les PR fermées et les révisions périmées, puis mémorise les analyses réussies. Le jeton d’installation sert à lire les références GitHub, y compris pour les dépôts privés. Git ne le stocke pas dans l’URL du dépôt. Le diff commence à l’ancêtre commun des deux branches.
 
@@ -163,9 +163,9 @@ Un diff de plus de 400 000 caractères est réparti par fichiers entiers en **tr
 
 - Les fichiers sont placés du plus grand au plus petit pour remplir les lots, puis relus dans l’ordre du diff.
 - Le nombre de sessions reste borné : trois par modèle, donc six avec DeepSeek, plus une vérification par alerte retenue. `max_findings` et le dédoublonnage par ligne s’appliquent à l’ensemble des lots. Les quotas et le forfait sont contrôlés avant chaque session.
-- Dans une review automatique, quand toutes les places de vérification sont prises, les lots suivants ne sont pas lancés. Leurs fichiers figurent dans `diff.deferred` et sont relus au push suivant. Les alertes sans verdict figurent dans `review.dropped` et repassent en vérification au push suivant.
+- Dans une review automatique, quand toutes les places de vérification sont prises, les lots suivants ne sont pas lancés. Leurs fichiers figurent dans `diff.deferred`, dans la review publiée, et sont relus au push suivant. Les alertes sans verdict figurent dans `review.dropped` et repassent en vérification au push suivant.
 - `/review deep` et `--deep` n’appliquent pas cet arrêt : les deux modèles lisent tous les lots. Le plafond `max_findings` reste commun. Si le premier modèle le remplit, les propositions supplémentaires de DeepSeek ne sont pas vérifiées et figurent dans `review.dropped`.
-- Les fichiers de verrouillage des dépendances (`*.lock`, `bun.lockb`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `gradle.lockfile`, `go.sum`, `packages.lock.json`) sont retirés d’un diff trop grand. **Aucun modèle ne les relit alors.** Ils figurent dans `diff.omitted`, dans le résumé de la CLI et dans le dashboard. Un diff de taille normale les conserve.
+- Les fichiers de verrouillage des dépendances (`*.lock`, `bun.lockb`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `gradle.lockfile`, `go.sum`, `packages.lock.json`) sont retirés d’un diff trop grand. **Aucun modèle ne les relit alors.** Ils figurent dans `diff.omitted`, dans le résumé de la CLI, dans le dashboard et dans la review publiée. Un diff de taille normale les conserve.
 - Si un fichier dépasse seul la limite, s’il faut plus de trois lots ou s’il ne reste que des fichiers de verrouillage dans une review complète, la review échoue sans appeler de modèle, avec `errorCode: "diff_too_large"`. Le job passe en `dead` avec cette catégorie, sans nouvel essai. Un motif `ignore` dans [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml) permet d’exclure des fichiers générés.
 
 ## Reviews incrémentales
@@ -209,11 +209,20 @@ La review est **complète** si aucun rapport n’est disponible ou dans l’un d
 
 ### Avant d’activer la publication
 
-`NTREVIEW_PUBLISH=1` n’est **pas recommandé en l’état**. Points à traiter d’abord :
+Les trois points bloquants relevés jusqu’ici sont traités :
 
-- La review publiée sur GitHub ne mentionne pas les fichiers non relus (`diff.omitted`, `diff.deferred`). Seuls le rapport, la CLI et le dashboard les indiquent. Ils doivent figurer dans le texte de la review ou dans un commentaire de synthèse.
-- Après un refus 4xx, les lignes sont libérées mais le job reste en `publishing` et demande un contrôle manuel.
-- Le fichier de suivi est remplacé de façon atomique, sans `fsync`. Un arrêt brutal de la machine peut perdre la dernière écriture, donc la protection contre les doublons.
+- **Fichiers non relus.** Le texte de la review publiée nomme les fichiers qu’aucun modèle n’a lus : fichiers de verrouillage omis (`diff.omitted`), lots reportés (`diff.deferred`) et fichiers sans ligne ajoutée d’une review incrémentale (`incremental.unanchoredFiles`). Dix noms au plus par cause, puis leur nombre. Les noms viennent de la PR : ils sont affichés comme du code, caractères de contrôle et d’inversion bidirectionnelle remplacés, et ne peuvent ni mettre en forme la review ni mentionner quelqu’un.
+- **Review sans nouvelle alerte.** Rien n’est publié, comme avant, sauf si des fichiers ont été reportés faute de place en vérification : une review sans commentaire en ligne les liste alors, car le silence laisserait croire que toute la PR a été relue. Des fichiers de verrouillage omis ou des suppressions seules ne déclenchent pas de review, puisque chaque push les répéterait. Ils figurent dans toute review publiée.
+- **Refus de GitHub.** Un refus 4xx garantit que rien n’a été publié : le job quitte `publishing` et perd sa clé de publication. Avec 401, 403, 404 ou 422, il passe en `dead` avec `publication_refused:<catégorie>:<code>`, et peut être relancé depuis le dashboard. Une limitation de débit (429, limite secondaire) suit le délai demandé par GitHub, puis **relance toute la review**, au prix de nouvelles sessions.
+- **422 sur les commentaires en ligne.** GitHub refuse une review entière quand il ne peut pas placer un commentaire, par exemple sur une ligne sortie du diff. Les alertes sont alors envoyées une seule fois de plus, dans le texte d’une review sans commentaire en ligne, coupé sous la limite de GitHub. Le job se termine avec `published:body`. Un second refus suit la règle précédente, sans troisième envoi.
+- **Issue inconnue.** Erreur réseau, 5xx ou arrêt du processus pendant l’appel : le job reste en `publishing` avec `publishing_uncertain:<catégorie>` et demande un contrôle manuel. Il n’est jamais renvoyé.
+- **Écritures durables.** `reviewed.json`, ainsi que les fichiers du dashboard, passent par un fichier temporaire synchronisé (`fsync`) avant le renommage, puis le répertoire est synchronisé. `queue.db` fixe `PRAGMA synchronous = FULL` : le statut `publishing` est sur le disque avant l’appel à GitHub.
+
+Reste à savoir avant d’activer `NTREVIEW_PUBLISH=1` :
+
+- Le texte des alertes vient des modèles et n’est pas filtré. Une PR malveillante pourrait leur faire écrire une mention `@utilisateur`, que GitHub notifierait.
+- Les lignes d’une publication à l’issue inconnue comptent comme publiées : un commentaire peut manquer, jamais être répété.
+- Les alertes reportées dans le texte après un 422 ne forment pas de fils de discussion sur les lignes.
 
 ## Nouveaux essais après une coupure
 
@@ -237,7 +246,7 @@ Après vérification de la signature et filtrage, le webhook enregistre la livra
 
 Un seul worker détient le verrou SQLite `queue.db.worker` et traite les jobs dans l’ordre de disponibilité. À l’arrêt, il termine le job en cours. Après un incident, les jobs `running` reprennent au démarrage dans la limite de cinq tentatives. Les erreurs réseau, les limitations de débit et les erreurs HTTP 5xx déclenchent un délai exponentiel aléatoire. Le worker respecte aussi les délais indiqués par GitHub. Les échecs définitifs passent en `dead`. La file conserve la catégorie d’erreur et le code HTTP éventuel.
 
-Une publication nécessite `NTREVIEW_PUBLISH=1` à la réception **et** au traitement. Avant l’appel GitHub, le job passe en `publishing`. Si l’issue reste incertaine, le worker bloque toute autre publication de la même révision. Contrôlez les commentaires sur GitHub avant de traiter manuellement ces jobs. La vue « File » du dashboard les signale. Sans dashboard, ouvrez la base de la file en lecture seule et lancez la requête suivante.
+Une publication nécessite `NTREVIEW_PUBLISH=1` à la réception **et** au traitement. Avant l’appel GitHub, le job passe en `publishing`. Un refus 4xx de GitHub l’en fait sortir, car rien n’a été publié. Si l’issue reste incertaine, le worker bloque toute autre publication de la même révision. Contrôlez les commentaires sur GitHub avant de traiter manuellement ces jobs. La vue « File » du dashboard les signale. Sans dashboard, ouvrez la base de la file en lecture seule et lancez la requête suivante.
 
 ```sql
 SELECT id, delivery_id, status, attempts, last_error, publication_key
@@ -252,7 +261,7 @@ La vue « File » (`#/file`) liste au plus 200 jobs, les plus récents en premie
 
 - **Annuler** concerne les jobs en attente, reportés ou en cours. Le worker interrompt alors la session Vibe en cours. Il refuse ensuite de passer le job en `publishing`, et aucun résultat ne remplace l’annulation.
 - **Relancer** concerne les jobs en échec (`dead`) ou annulés. Les tentatives repartent de zéro, dans la limite de dix relances par job. Le mode de publication capturé à la réception est conservé. Une publication exige donc toujours aussi `NTREVIEW_PUBLISH=1` au traitement.
-- Un job en `publishing` ou ayant déjà commencé une publication n’est jamais annulé ni relancé. Vérifiez GitHub.
+- Un job en `publishing` ou ayant déjà commencé une publication n’est jamais annulé ni relancé. Vérifiez GitHub. Seule exception : un job dont GitHub a refusé la publication (`publication_refused:…`) peut être relancé, puisque rien n’a été publié.
 
 Le dashboard n’écrit jamais `queue.db`. Il dépose chaque demande dans `queue-admin.db`, dans son propre répertoire de données. Le webhook, seul propriétaire de la file, applique la demande en une seconde environ et indique son résultat : appliquée, refusée ou expirée. Une demande non traitée dans les 10 minutes expire, par exemple quand le webhook est arrêté. Le service du dashboard garde ainsi ses droits limités.
 
