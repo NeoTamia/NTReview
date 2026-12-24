@@ -9,6 +9,15 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const MAX_BUFFER = 64 * 1024 * 1024;
 
+/**
+ * Environment of every Git command: the process environment with the C locale,
+ * so that stderr stays in English for the queue categories (queue.ts) whatever
+ * the host language. Built per call: tests change PATH.
+ */
+export function gitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return { ...process.env, ...extra, LC_ALL: "C", LANG: "C" };
+}
+
 function gitArgs(repo: string, args: string[]): string[] {
   return ["-C", repo, ...args];
 }
@@ -27,7 +36,7 @@ export async function resolveRevision(repo: string, rev: string): Promise<string
     const result = await execFileAsync(
       "git",
       gitArgs(repo, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]),
-      { maxBuffer: 1024 * 1024 },
+      { maxBuffer: 1024 * 1024, env: gitEnv() },
     );
     stdout = result.stdout;
   } catch {
@@ -99,7 +108,7 @@ export async function diffRevisions(
       "--",
       ...pathspecs,
     ]),
-    { maxBuffer: MAX_BUFFER },
+    { maxBuffer: MAX_BUFFER, env: gitEnv() },
   ).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
     throw new DiffTooLargeError(`Diff exceeds the ${MAX_BUFFER} byte read limit`);
@@ -233,7 +242,7 @@ export async function changedPaths(
   const { stdout } = await execFileAsync(
     "git",
     gitArgs(repo, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to, "--", ...pathspecs]),
-    { maxBuffer: MAX_BUFFER },
+    { maxBuffer: MAX_BUFFER, env: gitEnv() },
   );
   return new Set(stdout.split("\0").filter(Boolean));
 }
@@ -263,7 +272,7 @@ export async function survivingLines(
       ["--literal-pathspecs", ...gitArgs(repo, [
         "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", from, to, "--", file,
       ])],
-      { maxBuffer: MAX_BUFFER },
+      { maxBuffer: MAX_BUFFER, env: gitEnv() },
     );
     const hunks = [...stdout.matchAll(/(?<![^\n])@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/g)].map((m) => ({
       start: Number(m[1]),
@@ -294,6 +303,7 @@ export async function listTree(repo: string, sha: string): Promise<TreeEntry[]> 
   const { stdout } = await execFileAsync("git", gitArgs(repo, ["ls-tree", "-r", "-l", "-z", sha]), {
     encoding: "buffer",
     maxBuffer: MAX_BUFFER,
+    env: gitEnv(),
   });
   const entries: TreeEntry[] = [];
   for (const record of stdout.toString("utf8").split("\0")) {
@@ -423,6 +433,7 @@ export async function readSnapshot(
 
   const child = spawn("git", gitArgs(repo, ["cat-file", "--batch"]), {
     stdio: ["pipe", "pipe", "inherit"],
+    env: gitEnv(),
   });
   const reader = createReader(child.stdout!);
   const stdin = child.stdin!;

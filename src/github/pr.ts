@@ -10,7 +10,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Octokit } from "@octokit/rest";
-import { survivingLines } from "../git.ts";
+import { gitEnv, survivingLines } from "../git.ts";
 import { runReview, type ReviewErrorCode, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
 import { formatComment, reviewBody } from "./review-text.ts";
 import type { ReviewStore } from "./store.ts";
@@ -74,14 +74,14 @@ export interface PullRequestResult {
 async function defaultEnsureMirror(cacheDir: string, fullName: string): Promise<string> {
   const dir = join(cacheDir, fullName + ".git");
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  await execFileAsync("git", ["init", "--bare", "--quiet", dir]);
+  await execFileAsync("git", ["init", "--bare", "--quiet", dir], { env: gitEnv() });
   return dir;
 }
 
 async function defaultFetchRefs(mirror: string, refspecs: string[], url: string, token?: string) {
   // Scope the installation credential to this fetch only. Never persist it in a remote URL.
-  const env = {
-    ...process.env,
+  // gitEnv: English stderr, read by the queue to tell a lost link from a refusal.
+  const env = gitEnv({
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "credential.helper",
@@ -90,7 +90,7 @@ async function defaultFetchRefs(mirror: string, refspecs: string[], url: string,
     GIT_CONFIG_VALUE_1: token
       ? "Authorization: Basic " + Buffer.from("x-access-token:" + token).toString("base64")
       : "",
-  };
+  });
   await execFileAsync("git", ["-C", mirror, "fetch", "--no-tags", url, ...refspecs], {
     env,
     timeout: 180_000,
@@ -98,13 +98,13 @@ async function defaultFetchRefs(mirror: string, refspecs: string[], url: string,
 }
 
 async function defaultMergeBase(mirror: string, base: string, head: string) {
-  const { stdout } = await execFileAsync("git", ["-C", mirror, "merge-base", base, head]);
+  const { stdout } = await execFileAsync("git", ["-C", mirror, "merge-base", base, head], { env: gitEnv() });
   return stdout.trim();
 }
 
 async function defaultHasObject(mirror: string, sha: string): Promise<boolean> {
   try {
-    await execFileAsync("git", ["-C", mirror, "cat-file", "-e", sha]);
+    await execFileAsync("git", ["-C", mirror, "cat-file", "-e", sha], { env: gitEnv() });
     return true;
   } catch {
     return false;

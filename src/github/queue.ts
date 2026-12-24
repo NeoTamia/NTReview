@@ -129,16 +129,19 @@ function gitStderr(error: Error): string {
 }
 
 /**
- * Failed Git command outside the review (fetch, merge-base): a lost link is
- * transient, a refused access or a missing repository is not. Only stderr is read.
+ * Failed Git command outside the review (fetch, merge-base): a lost link or a
+ * rate limit is transient, a refused access or a missing repository is not.
+ * Only stderr is read, in English: Git runs with LC_ALL=C (gitEnv).
  */
 function gitCategory(error: Error): ErrorCategory {
   const stderr = gitStderr(error).toLowerCase();
+  // A rate limit comes with a 403: it is tested before the refused access.
+  if (/rate limit/.test(stderr)) return "rate_limit";
+  if (/returned error: 429/.test(stderr)) return "http_429";
   if (/returned error: 40[13]|authentication failed|could not read username/.test(stderr)) return "github_auth";
   if (/returned error: 404|repository '[^']*' not found|repository not found/.test(stderr)) return "github_not_found";
-  if (/rate limit/.test(stderr)) return "rate_limit";
   if ((error as { killed?: unknown }).killed === true) return "timeout";
-  if (/could not resolve host|unable to access|failed to connect|connection (timed out|refused|reset)|operation timed out|early eof|remote end hung up|\b(tls|ssl|gnutls)\b|returned error: 5\d\d/.test(stderr)) {
+  if (/could not resolve host|unable to access|failed to connect|connection (timed out|refused|reset)|operation timed out|early eof|remote end hung up|unexpected disconnect|network is unreachable|rpc failed|\b(tls|ssl|gnutls)\b|returned error: (408|5\d\d)/.test(stderr)) {
     return "network";
   }
   if (/no space left on device|read-only file system|disk quota exceeded/.test(stderr)) return "filesystem";
