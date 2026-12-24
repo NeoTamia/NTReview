@@ -135,7 +135,10 @@ désactive toutes les actions.
 
 Le garde-fou du forfait se règle dans `.env` avec `NTREVIEW_PLAN_*` (voir
 [env.example](env.example)) puis `systemctl --user restart ntreview-webhook`.
-Il reste désactivé tant qu’aucun seuil n’est défini. Le webhook enregistre sa
+Le modèle active les valeurs conseillées : 30 % du forfait en réserve, plus de
+passe DeepSeek à partir de 60 % consommés et pause sans relevé récent. Un `.env`
+créé auparavant ne change pas tout seul : y recopier ces quatre lignes. Sans
+seuil défini, le garde-fou reste désactivé. Le webhook enregistre sa
 politique dans `usage.db` et le dashboard l’affiche.
 
 Chaque dépôt peut fournir un `.ntreview.yml` sur sa branche de base.

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -82,6 +82,72 @@ describe("decisions", () => {
     expect(decidePlan(policy, budget(10, { snapshotsAt: new Date(NOW + 3_600_000).toISOString() }), NOW).reason).toBe("budget_stale");
     // The plan renewed after the snapshot: the old percentage no longer applies.
     expect(decidePlan(policy, budget(95, { resetAt: new Date(NOW - 30_000).toISOString() }), NOW).reason).toBe("budget_pre_reset");
+  });
+});
+
+describe("operator values of deploy/env.example", () => {
+  const env = Object.fromEntries(
+    readFileSync(new URL("../deploy/env.example", import.meta.url), "utf8")
+      .split("\n")
+      .filter((line) => /^[A-Z_]+=/.test(line))
+      .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+  );
+  const config = quotaConfigFromEnv(env);
+
+  test("reserve 30 %, no deep pass from 60 %, pause on unknown data, dry-run, no token cap", () => {
+    expect(config).toEqual({
+      dailyTokens: undefined,
+      prTokens: undefined,
+      plan: { reservePercent: 30, deepCutoffPercent: 60, maxAgeSeconds: 900, onUnknown: "pause" },
+    });
+    expect(env.NTREVIEW_PUBLISH).toBe("0");
+    for (const [used, action, reason] of [
+      [59.9, "allow", "ok"],
+      [60, "no_deep", "deep_cutoff"],
+      [69.9, "no_deep", "deep_cutoff"],
+      [70, "pause", "reserve"],
+      [100, "pause", "plan_exhausted"],
+    ] as const) {
+      expect(decidePlan(config.plan, budget(used), NOW)).toMatchObject({ action, reason });
+    }
+    // One second past the maximum age, or no measurement at all.
+    for (const [value, reason] of [
+      [budget(10, { snapshotsAt: new Date(NOW - 901_000).toISOString() }), "budget_stale"],
+      [null, "budget_missing"],
+    ] as const) {
+      expect(decidePlan(config.plan, value, NOW)).toMatchObject({ action: "pause", reason, resumeAt: NOW + UNKNOWN_RETRY_MS });
+    }
+    expect(decidePlan(config.plan, budget(10, { snapshotsAt: new Date(NOW - 900_000).toISOString() }), NOW).action).toBe("allow");
+  });
+
+  test("after the renewal the old percentage is dropped and reviews resume", async () => {
+    const usage = new UsageMonitor(join(dir, "usage.db"), config);
+    const now = Date.now();
+    // 70 % used, then the plan renews 30 seconds ago, after the snapshot.
+    usage.recordBudget({
+      usagePercentage: 70, paygEnabled: false,
+      resetAt: new Date(now - 30_000).toISOString(), snapshotsAt: new Date(now - 60_000).toISOString(),
+    });
+    let fresh: AccountBudget | null = null;
+    const gate = new PlanGate(usage.planPolicy, usage, "webhook", async () => fresh);
+    try {
+      expect(await gate.evaluate(now)).toMatchObject({ action: "pause", reason: "budget_pre_reset" });
+      fresh = { usagePercentage: 1, paygEnabled: false, resetAt: null, snapshotsAt: new Date(now).toISOString() };
+      expect(await gate.evaluate(now + 61_000)).toMatchObject({ action: "allow", reason: "ok", usagePercentage: 1 });
+    } finally {
+      usage.close();
+    }
+  });
+
+  test("token caps still apply next to the plan guard", () => {
+    const both = quotaConfigFromEnv({ ...env, NTREVIEW_QUOTA_DAILY_TOKENS: "50" });
+    const usage = new UsageMonitor(join(dir, "usage.db"), both);
+    usage.recordSession("s", "o/r#1", "m", "review", {
+      totalTokens: 50, inputTokens: 50, outputTokens: 0, cachedReadTokens: 0, outsideCacheTokens: 50,
+    });
+    expect(usage.planPolicy).toEqual(config.plan);
+    expect(usage.checkQuotas("o/r#1").map((q) => q.kind)).toEqual(["day"]);
+    usage.close();
   });
 });
 
