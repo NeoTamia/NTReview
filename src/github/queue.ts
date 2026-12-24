@@ -122,8 +122,8 @@ const FS_CODES = new Set([
  */
 function gitStderr(error: Error): string {
   const stderr = (error as { stderr?: unknown }).stderr;
-  if (typeof stderr === "string") return stderr;
-  if (Buffer.isBuffer(stderr)) return stderr.toString("utf8");
+  if (typeof stderr === "string" && stderr.trim()) return stderr;
+  if (Buffer.isBuffer(stderr) && stderr.length) return stderr.toString("utf8");
   // execFile puts "Command failed: <command line>" on the first line, then stderr.
   return /^Command failed: /.test(error.message) ? error.message.split("\n").slice(1).join("\n") : "";
 }
@@ -140,7 +140,8 @@ function gitCategory(error: Error): ErrorCategory {
   if (/returned error: 429/.test(stderr)) return "http_429";
   if (/returned error: 40[13]|authentication failed|could not read username/.test(stderr)) return "github_auth";
   if (/returned error: 404|repository '[^']*' not found|repository not found/.test(stderr)) return "github_not_found";
-  if ((error as { killed?: unknown }).killed === true) return "timeout";
+  const { killed, code } = error as { killed?: unknown; code?: unknown };
+  if (killed === true || error.name === "AbortError" || code === "ABORT_ERR") return "timeout";
   if (/could not resolve host|unable to access|failed to connect|connection (timed out|refused|reset)|operation timed out|early eof|remote end hung up|unexpected disconnect|network is unreachable|rpc failed|\b(tls|ssl|gnutls)\b|returned error: (408|5\d\d)/.test(stderr)) {
     return "network";
   }
