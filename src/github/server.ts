@@ -385,7 +385,7 @@ export function createWebhookServer(
               queue.parkUntilUtcMidnight(job.id, "quota:day", error.consumed);
               log(`job ${job.id}: daily quota exhausted`);
             } else {
-              // PR quota covers all revisions — it does not reset daily.
+              // PR quota covers all revisions - it does not reset daily.
               // Mark terminal (dead) rather than looping forever.
               queue.fail(job.id, error);
               log(`job ${job.id}: PR quota exhausted (${error.key}), terminal`);
@@ -513,7 +513,7 @@ export function createWebhookServer(
       const recovered = queue.recover();
       if (recovered.running > 0) log(`recovered ${recovered.running} interrupted job(s)`);
       if (recovered.publishing > 0)
-        log(`${recovered.publishing} job(s) interrupted during publication — manual review needed`);
+        log(`${recovered.publishing} job(s) interrupted during publication - manual review needed`);
       pollTimer = setInterval(wake, WORKER_POLL_MS);
       pollTimer.unref?.();
       applyAdminCommands();

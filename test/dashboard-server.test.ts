@@ -434,7 +434,7 @@ describe("dashboard server", () => {
   });
 
   test("stats aggregates tokensByModel via resolveTokensByModel", async () => {
-    // Entry with family aggregates only (no byModel) — resolution crosses
+    // Entry with family aggregates only (no byModel) - resolution crosses
     // families with declared model IDs.
     const report = makeReport();
     const entry = entryFromReport(report, {

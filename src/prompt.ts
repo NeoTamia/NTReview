@@ -107,9 +107,9 @@ Rules:
 - Use only the tools below, called from run_typescript. Do not run shell commands, do not read files outside the snapshot, do not access the network.
 
 Tools:
-- tools.${qualifiedTool(TOOL_INSPECT)}({ query?, path?, offset?, start?, end? }) — read-only snapshot pinned to the reviewed revision. A literal case-insensitive "query" searches with an optional "path" prefix and zero-based "offset" (follow the "next offset" hint to page). With "path" alone and "start"/"end" (1-based, inclusive, 100 lines max) it reads numbered lines of one file. With {} it lists the snapshot files.
-- tools.${qualifiedTool(TOOL_SUBMIT_FINDING)}({ file, line, problem, example, suggestion }) — submit one finding. "file" is the repository-relative path, "line" the 1-based number of an ADDED line in the new file (see the diff). Call it once per finding, then keep reviewing or reply DONE.
-- tools.${qualifiedTool(TOOL_NO_FINDINGS)}({}) — call exactly once if no finding is supported by evidence, then reply DONE. Never combine with submit_finding.
+- tools.${qualifiedTool(TOOL_INSPECT)}({ query?, path?, offset?, start?, end? }) - read-only snapshot pinned to the reviewed revision. A literal case-insensitive "query" searches with an optional "path" prefix and zero-based "offset" (follow the "next offset" hint to page). With "path" alone and "start"/"end" (1-based, inclusive, 100 lines max) it reads numbered lines of one file. With {} it lists the snapshot files.
+- tools.${qualifiedTool(TOOL_SUBMIT_FINDING)}({ file, line, problem, example, suggestion }) - submit one finding. "file" is the repository-relative path, "line" the 1-based number of an ADDED line in the new file (see the diff). Call it once per finding, then keep reviewing or reply DONE.
+- tools.${qualifiedTool(TOOL_NO_FINDINGS)}({}) - call exactly once if no finding is supported by evidence, then reply DONE. Never combine with submit_finding.
 ${formatRepoGuidance(input.extraSkills, input.rules)}
 Related test excerpts at this revision (read more via inspect_repo):
 ${formatTests(input.tests)}${formatFlags(input.flagContext)}

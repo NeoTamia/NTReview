@@ -289,7 +289,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       return;
     }
 
-    // --- GET /api/csrf — issue a session + CSRF token ---------------------
+    // --- GET /api/csrf - issue a session + CSRF token ---------------------
     if (req.method === "GET" && path === "/api/csrf") {
       const sid = sessionId(req);
       let session: Session;
@@ -316,7 +316,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       return;
     }
 
-    // --- GET /api/reviews — list all review entries -----------------------
+    // --- GET /api/reviews - list all review entries -----------------------
     if (req.method === "GET" && path === "/api/reviews") {
       const reviews = await store.listReviews();
       const annotations = await store.listAnnotations();
@@ -331,7 +331,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       return;
     }
 
-    // --- GET /api/reviews/:id — full detail (includes report) -------------
+    // --- GET /api/reviews/:id - full detail (includes report) -------------
     const detailMatch = path.match(/^\/api\/reviews\/(.+)$/);
     if (req.method === "GET" && detailMatch) {
       const id = decodeURIComponent(detailMatch[1]!);
@@ -347,7 +347,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       return;
     }
 
-    // --- POST /api/annotations — create or update an annotation -----------
+    // --- POST /api/annotations - create or update an annotation -----------
     if (req.method === "POST" && path === "/api/annotations") {
       if (!checkCsrf(req)) {
         sendError(res, 403, "invalid CSRF token");
@@ -396,7 +396,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       return;
     }
 
-    // --- DELETE /api/annotations/:id — cancel an annotation ---------------
+    // --- DELETE /api/annotations/:id - cancel an annotation ---------------
     const cancelMatch = path.match(/^\/api\/annotations\/(.+)$/);
     if (req.method === "DELETE" && cancelMatch) {
       if (!checkCsrf(req)) {
@@ -413,7 +413,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       return;
     }
 
-    // --- GET /api/stats — aggregate metrics -------------------------------
+    // --- GET /api/stats - aggregate metrics -------------------------------
     if (req.method === "GET" && path === "/api/stats") {
       const reviews = await store.listReviews();
       const annotations = await store.listAnnotations();
@@ -484,7 +484,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       return;
     }
 
-    // --- GET /api/quotas — quota state, budget, usage (READ-ONLY) ---------
+    // --- GET /api/quotas - quota state, budget, usage (READ-ONLY) ---------
     if (req.method === "GET" && path === "/api/quotas") {
       // Read-only: never creates files, never writes. The dashboard service
       // may not load .env; the persisted quota config is read from the DB.

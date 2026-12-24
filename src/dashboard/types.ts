@@ -57,7 +57,7 @@ export function modelFamily(modelId: string): "mistral" | "deepseek" | "glm" | "
  *
  * This works on historical index entries that predate the byModel field,
  * without requiring re-import. No assumption is made about which model ran
- * which pass — classification is purely by model ID string.
+ * which pass - classification is purely by model ID string.
  */
 export function resolveTokensByModel(entry: ReviewEntry): TokensByModelResult {
   const byModel = new Map<string, number>();

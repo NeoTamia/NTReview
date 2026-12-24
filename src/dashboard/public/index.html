@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>NTReview — Tableau de bord</title>
+<title>NTReview - Tableau de bord</title>
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
 <style>
   :root {
@@ -644,7 +644,7 @@
 <div class="modal-overlay" id="annotation-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal">
     <h3 id="modal-title">Annoter</h3>
-    <textarea id="modal-note" placeholder="Note (optionnel) — pourquoi ce faux positif ?" maxlength="2000" aria-label="Note d'annotation"></textarea>
+    <textarea id="modal-note" placeholder="Note (optionnel) - pourquoi ce faux positif ?" maxlength="2000" aria-label="Note d'annotation"></textarea>
     <div class="modal-actions">
       <button class="btn" id="modal-cancel">Annuler</button>
       <button class="btn btn-primary" id="modal-submit">Confirmer</button>
@@ -719,7 +719,7 @@ function esc(text) {
 }
 
 function fmtNum(n) {
-  if (n == null) return "—";
+  if (n == null) return "-";
   return n.toLocaleString("fr-FR");
 }
 
@@ -744,18 +744,18 @@ function fmtDuration(seconds) {
 }
 
 function fmtDate(iso) {
-  if (!iso) return "—";
+  if (!iso) return "-";
   try {
     const d = new Date(iso);
     return d.toLocaleDateString("fr-FR", {
       day: "2-digit", month: "2-digit", year: "numeric",
       hour: "2-digit", minute: "2-digit",
     });
-  } catch { return "—"; }
+  } catch { return "-"; }
 }
 
 function shortSha(sha) {
-  if (!sha) return "—";
+  if (!sha) return "-";
   return sha.slice(0, 12);
 }
 
@@ -1056,7 +1056,7 @@ async function renderSynthesis(epoch) {
       durationAvailable ? stats.reviewsWithDuration + "/" + stats.totalReviews + " analyses" : "non mesuré");
     html += "</div>";
 
-    // Quota state and Vibe plan budget (only when data exists — no fake measures).
+    // Quota state and Vibe plan budget (only when data exists - no fake measures).
     html += renderQuotas(quotas);
 
     // Per-model token breakdown.
@@ -1088,7 +1088,7 @@ async function renderSynthesis(epoch) {
 }
 
 /**
- * Render quota state and Vibe plan budget. Only displays data that exists —
+ * Render quota state and Vibe plan budget. Only displays data that exists -
  * no fabricated measurements. All output is escaped.
  * @param quotas Response from /api/quotas (or null on failure).
  * @param reviewKey Optional PR key for per-PR quota display (detail page).
@@ -1109,7 +1109,7 @@ function renderQuotas(quotas, reviewKey) {
     const pctClass = pct >= 90 ? "red" : pct >= 70 ? "yellow" : "green";
     html += '<div class="stats-grid" style="margin-bottom:12px">';
     html += statCard("Forfait Vibe", pct + " %", pctClass,
-      "utilisé — observé le " + fmtDate(b.snapshotsAt));
+      "utilisé - observé le " + fmtDate(b.snapshotsAt));
     if (b.resetAt) {
       html += statCard("Renouvellement", fmtDate(b.resetAt), "dim",
         b.paygEnabled ? "dépassement payant activé" : "pas de dépassement payant");
@@ -1219,7 +1219,7 @@ function renderTokensByModel(stats) {
   if (resolvedCount < totalCount) {
     html += '<div class="stat-sub" style="margin-top:8px">' +
       esc(resolvedCount + "/" + totalCount + " analyses avec ventilation complète") +
-      (partial ? " — le reste n'a pas pu être attribué à un modèle unique" : "") +
+      (partial ? " - le reste n'a pas pu être attribué à un modèle unique" : "") +
       "</div>";
   } else if (partial) {
     html += '<div class="stat-sub" style="margin-top:8px">Part des tokens non attribuable à un modèle unique.</div>';
@@ -1377,8 +1377,8 @@ function renderReviewTable(reviews) {
     const fpBadge = r.falsePositives > 0 ? ' <span class="badge badge-gray">' + r.falsePositives + " FP</span>" : "";
 
     const models = r.passes.map(function(p) { return modelName(p.model); }).join(", ");
-    const tokensStr = r.tokens ? fmtNum(r.tokens.total) : '<span class="text-faint">—</span>';
-    const durationStr = r.durationSeconds != null ? fmtDuration(r.durationSeconds) : '<span class="text-faint">—</span>';
+    const tokensStr = r.tokens ? fmtNum(r.tokens.total) : '<span class="text-faint">-</span>';
+    const durationStr = r.durationSeconds != null ? fmtDuration(r.durationSeconds) : '<span class="text-faint">-</span>';
 
     const prLabel = r.prNumber ? "#" + r.prNumber : "";
     const title = r.title?.replace(/^Merge pull request #\d+ from [^/]+\//, "") || shortSha(r.head);
@@ -1418,7 +1418,7 @@ function buildQueueHash() {
 }
 
 function fmtEpoch(ms) {
-  return ms ? fmtDate(new Date(ms).toISOString()) : "—";
+  return ms ? fmtDate(new Date(ms).toISOString()) : "-";
 }
 
 function queueErrorLabel(code) {
@@ -1496,10 +1496,10 @@ async function renderQueue(epoch) {
     html += '<th class="hide-mobile">Créé</th><th class="hide-mobile">Terminé / prochain essai</th><th>Erreur</th><th>Actions</th></tr></thead><tbody>';
     for (const job of data.jobs) {
       const st = QUEUE_STATUS_LABELS[job.status] || [job.status, "gray"];
-      const pr = job.repo ? job.repo + (job.number ? " #" + job.number : "") : "—";
+      const pr = job.repo ? job.repo + (job.number ? " #" + job.number : "") : "-";
       const kind = job.action === "deep" ? ' <span class="badge badge-blue">deep</span>' : "";
       const mode = job.publish ? ' <span class="badge badge-orange">publication</span>' : "";
-      let when = job.finishedAt ? fmtEpoch(job.finishedAt) : "—";
+      let when = job.finishedAt ? fmtEpoch(job.finishedAt) : "-";
       if (job.nextAttemptAt) when = "prochain essai " + fmtEpoch(job.nextAttemptAt);
       let actions = "";
       if (job.publicationUncertain) {
@@ -1793,7 +1793,7 @@ function renderFinding(f, type, reviewId, annMap) {
   if (ann) {
     const noteClass = ann.kind === "confirmed" ? "confirmed" : "";
     const label = ann.kind === "false-positive" ? "Faux positif" : "Confirmé manuellement";
-    html += '<div class="annotation-note ' + noteClass + '"><strong>' + label + "</strong> — " + esc(ann.note || "(sans note)") + ' <span class="text-faint">' + esc(fmtDate(ann.createdAt)) + "</span></div>";
+    html += '<div class="annotation-note ' + noteClass + '"><strong>' + label + "</strong> - " + esc(ann.note || "(sans note)") + ' <span class="text-faint">' + esc(fmtDate(ann.createdAt)) + "</span></div>";
   }
   html += "</div>";
   return html;

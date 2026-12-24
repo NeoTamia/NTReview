@@ -81,7 +81,7 @@ export type ErrorCategory =
 /**
  * Classify an error into a compact category. Reads error.status (Octokit
  * errors carry it) before falling back to message heuristics. The raw message
- * is never persisted — only the category and optional HTTP status code.
+ * is never persisted - only the category and optional HTTP status code.
  */
 export function categorizeError(error: unknown): { category: ErrorCategory; status?: number } {
   // Octokit / RequestError carries a numeric status.
@@ -297,7 +297,7 @@ export class WebhookQueue {
   /**
    * Persist the 'publishing' status immediately before the GitHub
    * createReview call. On recovery, jobs in 'publishing' are NOT automatically
-   * re-run — the publication outcome is uncertain and a blind repost could
+   * re-run - the publication outcome is uncertain and a blind repost could
    * duplicate comments. They are surfaced for manual resolution.
    */
   markPublishing(jobId: number, revision?: string): void {
@@ -401,7 +401,7 @@ export class WebhookQueue {
     const label = errorLabel(category, status);
     const now = Date.now();
 
-    // Publishing jobs are never retried — the publication outcome is uncertain.
+    // Publishing jobs are never retried - the publication outcome is uncertain.
     if (currentStatus === "publishing") {
       this.db
         .query("UPDATE jobs SET finished_at = ?, last_error = ? WHERE id = ?")

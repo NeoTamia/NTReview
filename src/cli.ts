@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 // NTReview command line entry point.
-//   review    — local review of a Git repository between two revisions
-//   serve     — GitHub App webhook server (see README for the required env)
-//   dashboard — local dashboard: review history, webhook queue administration
-//   import    — import historical reports into the dashboard store
+//   review    - local review of a Git repository between two revisions
+//   serve     - GitHub App webhook server (see README for the required env)
+//   dashboard - local dashboard: review history, webhook queue administration
+//   import    - import historical reports into the dashboard store
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { configFromEnv, createWebhookServer } from "./github/server.ts";
@@ -31,7 +31,7 @@ export interface CliDeps {
   env?: NodeJS.ProcessEnv;
 }
 
-const USAGE = `NTReview — self-hosted pull request reviewer (models via your Vibe subscription)
+const USAGE = `NTReview - self-hosted pull request reviewer (models via your Vibe subscription)
 
 Usage:
   ntreview review --repo PATH --base REV --head REV [options]
@@ -141,10 +141,10 @@ function summarize(report: ReviewReport): string {
     `verification (${report.verifyModel}): ${report.verification.confirmed} confirmed, ${report.compatibilityRisks.length} compatibility risk(s), ${report.verification.rejected} rejected, ${unverified} unverified, ${report.verification.errors.length} error(s)`,
   ];
   for (const finding of report.findings) {
-    lines.push(`finding: ${finding.file}:${finding.line} — ${finding.problem}`);
+    lines.push(`finding: ${finding.file}:${finding.line} - ${finding.problem}`);
   }
   for (const risk of report.compatibilityRisks)
-    lines.push(`compatibility: ${risk.file}:${risk.line} — ${risk.verification}`);
+    lines.push(`compatibility: ${risk.file}:${risk.line} - ${risk.verification}`);
   if (report.error) lines.push(`error: ${report.error}`);
   return lines.join("\n") + "\n";
 }
@@ -346,8 +346,8 @@ async function importCommand(args: string[], deps: CliDeps): Promise<number> {
 
   const printResult = (label: string, result: { imported: number; skipped: { path: string; reason: string }[]; errors: { path: string; reason: string }[] }) => {
     out(`${label}: ${result.imported} imported, ${result.skipped.length} skipped, ${result.errors.length} error(s)\n`);
-    for (const s of result.skipped) err(`  skip: ${s.path} — ${s.reason}\n`);
-    for (const e of result.errors) err(`  error: ${e.path} — ${e.reason}\n`);
+    for (const s of result.skipped) err(`  skip: ${s.path} - ${s.reason}\n`);
+    for (const e of result.errors) err(`  error: ${e.path} - ${e.reason}\n`);
     totalImported += result.imported;
     totalErrors += result.errors.length;
   };

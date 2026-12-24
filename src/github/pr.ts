@@ -101,7 +101,7 @@ async function defaultHasObject(mirror: string, sha: string): Promise<boolean> {
 
 function formatComment(finding: ReviewReport["findings"][number]): string {
   return [
-    "**NTReview** — finding confirmed by an independent verification session.",
+    "**NTReview** - finding confirmed by an independent verification session.",
     "",
     finding.problem,
     "",

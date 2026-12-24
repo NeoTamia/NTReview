@@ -61,7 +61,7 @@ export interface RunReviewOptions {
   onUsage?: (sessionId: string, usage: import("./usage.ts").SessionUsage, model: string, mode: SessionMode) => void;
   /**
    * Called BEFORE each provider session (review passes and verification).
-   * Throw to abort the review — e.g. QuotaExceededError when a budget is
+   * Throw to abort the review - e.g. QuotaExceededError when a budget is
    * exhausted. The error propagates to the caller unmodified.
    */
   checkQuota?: () => void;
@@ -659,7 +659,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     report.findings = findings;
     return report;
   } catch (error) {
-    // Quota errors propagate to the caller unmodified — the worker needs to
+    // Quota errors propagate to the caller unmodified - the worker needs to
     // distinguish them from review failures to park until the daily reset.
     if (error instanceof QuotaExceededError) throw error;
     if (error instanceof DiffTooLargeError) {
