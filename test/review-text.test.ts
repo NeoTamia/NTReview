@@ -33,6 +33,23 @@ describe("codeSpan", () => {
     }
   });
 
+  test("replaces invisible characters that could hide part of a name", () => {
+    expect(codeSpan("a\u061cb\u200bc\u200cd\u200de\u2060f\ufeffg")).toBe(
+      "`a\ufffdb\ufffdc\ufffdd\ufffde\ufffdf\ufffdg`",
+    );
+  });
+
+  test("a long name is cut on whole characters", () => {
+    const emoji = "\u{1f600}";
+    // 199 units leave half an emoji at the cut: it is dropped, not split.
+    for (const [units, end] of [[199, "a...`"], [198, emoji + "...`"]] as const) {
+      const span = codeSpan("a".repeat(units) + emoji.repeat(5));
+      expect(span.isWellFormed()).toBe(true);
+      expect(span).toEndWith(end);
+    }
+    expect(codeSpan("a\udc00b")).toBe("`a\ufffdb`");
+  });
+
   test("cuts very long names and never returns an empty span", () => {
     expect(codeSpan("a".repeat(500))).toBe("`" + "a".repeat(200) + "...`");
     expect(codeSpan("")).toBe("`\ufffd`");

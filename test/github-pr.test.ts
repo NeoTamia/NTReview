@@ -348,8 +348,37 @@ describe("reviewPullRequest", () => {
       const report = cannedReport({ diff: { ...cannedReport().diff, omitted: ["bun.lock"] } });
       const body = reviewBody(report, [long, { ...long, line: 3 }], { inline: false });
       expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
-      expect(body).toContain("_(cut: the full text is in the NTReview report)_");
-      expect(body).toEndWith("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
+      expect(body).toContain("They are cut to fit GitHub's limit");
+      expect(body).toEndWith("x");
+    });
+
+    test("model text in the body cannot hide the unreviewed files", () => {
+      const hostile = {
+        ...cannedReport().findings[0]!, problem: "<!-- start", example: "```ts\nunclosed", suggestion: "<details>",
+      };
+      const report = cannedReport({ diff: { ...cannedReport().diff, omitted: ["bun.lock"] } });
+      const body = reviewBody(report, [hostile], { inline: false });
+      const list = body.indexOf("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
+      expect(list).toBeGreaterThan(0);
+      for (const marker of ["<!--", "```ts", "<details>", "GitHub refused the inline comments"]) {
+        expect(body.indexOf(marker)).toBeGreaterThan(list);
+      }
+    });
+
+    test("a cut never splits a character, so GitHub never gets invalid UTF-8", () => {
+      const emoji = "\u{1f600}";
+      const report = cannedReport();
+      // One of the two shifts puts the cut in the middle of an emoji.
+      const filler = (n: number) => ({ ...cannedReport().findings[0]!, problem: "x".repeat(n) + emoji.repeat(2000) });
+      for (const shift of [0, 1]) {
+        const body = reviewBody(report, [filler(MAX_BODY_LENGTH - 2000 + shift)], { inline: false });
+        expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+        expect(body.isWellFormed()).toBe(true);
+        expect(body).toEndWith(emoji);
+      }
+      // Lone surrogates written by a model are replaced too.
+      expect(reviewBody(report, [{ ...cannedReport().findings[0]!, problem: "a\ud800b" }], { inline: false }))
+        .toContain("a\ufffdb");
     });
   });
 

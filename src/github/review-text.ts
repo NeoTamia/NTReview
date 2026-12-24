@@ -1,8 +1,9 @@
 // Text of the review published on GitHub: the summary body, the inline
 // comments, and the list of files that no model read. File names come from
 // the pull request and are untrusted: they are always shown as inline code,
-// with control and bidirectional characters replaced, so that a name can
-// neither format the review, nor mention someone, nor break out of its line.
+// with control, bidirectional and invisible characters replaced, so that a
+// name can neither format the review, nor mention someone, nor break out of
+// its line. Every text is cut on whole characters and kept well formed.
 import type { ReviewReport } from "../pipeline.ts";
 
 type Finding = ReviewReport["findings"][number];
@@ -15,13 +16,34 @@ const MAX_NAME_LENGTH = 200;
 export const MAX_BODY_LENGTH = 60_000;
 
 /**
+ * Characters replaced in a name: controls, line separators, bidirectional
+ * marks and overrides, and invisible characters (zero width, word joiner,
+ * byte order mark) that could hide part of a name.
+ */
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+
+/**
+ * At most `max` UTF-16 units of `text`, never half of a surrogate pair: GitHub
+ * refuses a body that is not valid UTF-8 (HTTP 400). Lone surrogates already
+ * in the text become U+FFFD.
+ */
+export function cutText(text: string, max: number): string {
+  const well = text.toWellFormed();
+  if (well.length <= max) return well;
+  const cut = well.slice(0, max);
+  // The text is well formed: a high surrogate at the end lost its pair.
+  return /[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut;
+}
+
+/**
  * Untrusted text as a Markdown code span. Line breaks, other control
- * characters and bidirectional overrides become U+FFFD; the fence is longer
- * than any run of backticks inside. Mentions, links and HTML stay inert.
+ * characters, bidirectional and invisible characters become U+FFFD; the fence
+ * is longer than any run of backticks inside. Mentions, links and HTML stay
+ * inert.
  */
 export function codeSpan(text: string): string {
-  let safe = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "\ufffd");
-  if (safe.length > MAX_NAME_LENGTH) safe = safe.slice(0, MAX_NAME_LENGTH) + "...";
+  let safe = text.toWellFormed().replace(UNSAFE, "\ufffd");
+  if (safe.length > MAX_NAME_LENGTH) safe = cutText(safe, MAX_NAME_LENGTH) + "...";
   if (safe === "") safe = "\ufffd";
   const longest = Math.max(0, ...(safe.match(/`+/g) ?? []).map((run) => run.length));
   const fence = "`".repeat(longest + 1);
@@ -68,7 +90,7 @@ export function formatComment(finding: Finding): string {
     "**NTReview** - finding confirmed by an independent verification session.",
     "",
     findingText(finding),
-  ].join("\n");
+  ].join("\n").toWellFormed();
 }
 
 function findingText(finding: Finding): string {
@@ -86,30 +108,25 @@ function findingText(finding: Finding): string {
 /**
  * Body of the published review: the count, then the unreviewed files. With
  * `inline: false`, GitHub refused the inline comments and the findings are
- * written in the body instead, cut to fit GitHub's limit.
+ * written in the body instead. They come last, after the list of unreviewed
+ * files, because their model text is not filtered: an HTML comment or an
+ * unclosed code fence there can only hide what follows it. Only the findings
+ * are cut to fit GitHub's limit.
  */
 export function reviewBody(report: ReviewReport, findings: Finding[], options = { inline: true }): string {
-  const parts = [
-    findings.length
-      ? `NTReview · ${findings.length} confirmed finding(s)`
-      : "NTReview · no new confirmed finding",
-  ];
-  if (!options.inline && findings.length) {
-    parts.push(
-      "GitHub refused the inline comments (HTTP 422), for example because a line is no longer " +
-        "part of the diff. The findings follow.",
-    );
-    for (const finding of findings) {
-      parts.push(`#### ${codeSpan(`${finding.file}:${finding.line}`)}\n\n${findingText(finding)}`);
-    }
-  }
+  const header = findings.length
+    ? `NTReview · ${findings.length} confirmed finding(s)`
+    : "NTReview · no new confirmed finding";
   const unreviewed = unreviewedSection(report);
-  let body = parts.join("\n\n");
-  // The list of unreviewed files is short and always kept whole, at the end.
-  const tail = unreviewed ? "\n\n" + unreviewed : "";
-  if (body.length + tail.length > MAX_BODY_LENGTH) {
-    const cut = "\n\n_(cut: the full text is in the NTReview report)_";
-    body = body.slice(0, MAX_BODY_LENGTH - cut.length - tail.length) + cut;
+  const head = [header, ...(unreviewed ? [unreviewed] : [])];
+  if (options.inline || !findings.length) return head.join("\n\n").toWellFormed();
+  const texts = findings.map((f) => `#### ${codeSpan(`${f.file}:${f.line}`)}\n\n${findingText(f)}`);
+  let notice = "GitHub refused the inline comments (HTTP 422), for example because a line is no longer " +
+    "part of the diff. The findings follow.";
+  let rest = texts.join("\n\n").toWellFormed();
+  if ([...head, notice, rest].join("\n\n").length > MAX_BODY_LENGTH) {
+    notice += " They are cut to fit GitHub's limit: the full text is in the NTReview report.";
+    rest = cutText(rest, MAX_BODY_LENGTH - [...head, notice, ""].join("\n\n").length);
   }
-  return body + tail;
+  return [...head, notice, rest].join("\n\n");
 }
