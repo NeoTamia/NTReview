@@ -3,8 +3,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VibeAcpProvider } from "../src/acp.ts";
+import { isTransportFailure } from "../src/provider.ts";
 
-// Offline fake agents: how a session ends must reach the queue as a stable code.
+// Offline fake agents: how a session ends must reach the queue as a stable code
+// or, for a lost child, as an explained but still transient connection error.
 const agent = (stopReason: string, submissions: string) => `#!/usr/bin/env bun
 const model = process.env.VIBE_ACTIVE_MODEL;
 for await (const line of console) {
@@ -51,4 +53,15 @@ test("session outcomes carry the review error code, a cancelled turn stays trans
   const cancelled = await session(agent("cancelled", "null\n"));
   expect(cancelled.message).toBe("Session stopped: cancelled");
   expect((cancelled as { code?: unknown }).code).toBeUndefined();
+});
+
+test("a lost vibe-acp says how it ended and stays a transport failure", async () => {
+  const exited = await session("#!/bin/sh\nexit 3\n");
+  expect(exited.message).toBe("ACP connection closed (vibe-acp exited with code 3)");
+  expect(isTransportFailure(exited)).toBe(true);
+  const missing = new VibeAcpProvider({ command: join(workDir, "absent") });
+  const error = await missing.runSession({
+    model: "mistral-5-0-flash", mode: "review", prompt: "p", workDir, signal: AbortSignal.timeout(5000),
+  }).catch((e: Error) => e);
+  expect((error as Error).message).toContain("(vibe-acp could not start (ENOENT))");
 });
