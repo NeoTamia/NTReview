@@ -135,6 +135,9 @@ désactive toutes les actions.
 
 Le garde-fou du forfait se règle dans `.env` avec `NTREVIEW_PLAN_*` (voir
 [env.example](env.example)) puis `systemctl --user restart ntreview-webhook`.
+`NTREVIEW_JOB_TIMEOUT_MINUTES` borne la durée d’un job, 90 minutes par défaut.
+Un job arrêté pour cette raison ou par la limite d’une session n’est pas relancé
+automatiquement : utiliser « Relancer » dans la vue « File » du dashboard.
 Le modèle active les valeurs conseillées : 30 % du forfait en réserve, plus de
 passe DeepSeek à partir de 60 % consommés et pause sans relevé récent. Un `.env`
 créé auparavant ne change pas tout seul : y recopier ces quatre lignes. Sans

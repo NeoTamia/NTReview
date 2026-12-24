@@ -43,7 +43,7 @@ Les autres modèles autorisés sont `deepseek-v4-1-flash-1017`, `zai-glm-5-3-fla
 
 ## Quand DeepSeek intervient
 
-En mode automatique, une première passe valide et vide déclenche DeepSeek à partir de **300 lignes ajoutées et supprimées au total**. Un remplacement compte pour deux lignes. Ce seuil est une heuristique de taille. Le calcul exclut les fichiers de tests reconnus, les répertoires `doc/` et `docs/`, les fichiers Markdown et reStructuredText, les fichiers `*.lock`, `bun.lockb`, `package-lock.json` et `pnpm-lock.yaml`. Les tests intégrés à un fichier source restent comptés. Ces exclusions ne réduisent pas le diff fourni aux modèles. Un dépôt peut changer ce seuil avec `deepseek.threshold` dans son [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml).
+En mode automatique, une première passe valide et vide déclenche DeepSeek à partir de **300 lignes ajoutées et supprimées au total**. Un remplacement compte pour deux lignes. Ce seuil est une heuristique de taille. Le calcul exclut les fichiers de tests reconnus, les répertoires `doc/` et `docs/`, les fichiers Markdown et reStructuredText, les [fichiers de verrouillage](#diffs-volumineux). Les tests intégrés à un fichier source restent comptés. Ces exclusions ne réduisent pas le diff fourni aux modèles. Un dépôt peut changer ce seuil avec `deepseek.threshold` dans son [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml).
 
 Pour demander les deux avis indépendamment de la taille et des premières alertes, ajoutez `--deep` à la commande locale ou envoyez `/review deep` sur GitHub. Les propositions visant la même ligne du même fichier sont regroupées avant la vérification. La première est conservée. Le plafond de vérification reste commun aux deux passes.
 
@@ -77,6 +77,7 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | `NTREVIEW_MODEL` et `NTREVIEW_VERIFY_MODEL` | Mêmes modèles par défaut que la CLI |
 | `NTREVIEW_ALLOWED_MODELS` | Modèles Vibe qu’un `.ntreview.yml` peut choisir, séparés par des virgules, facultatif |
 | `NTREVIEW_PLAN_RESERVE_PERCENT` et `NTREVIEW_PLAN_DEEP_CUTOFF_PERCENT` | [Garde-fou du forfait](#garde-fou-du-forfait-vibe), inactif sans valeur, réglé à 30 et 60 dans [env.example](deploy/env.example) |
+| `NTREVIEW_JOB_TIMEOUT_MINUTES` | [Durée maximale d’un job](#durée-maximale-dun-job), 90 par défaut |
 | `NTREVIEW_QUEUE_ADMIN_PATH` | Canal des demandes du dashboard, `queue-admin.db` dans `NTREVIEW_DASHBOARD_DATA` par défaut |
 | `NTREVIEW_PUBLISH` | Seule la valeur `1` active la publication |
 
@@ -159,9 +160,11 @@ Voir [deploy/README.md](deploy/README.md) pour la procédure de déploiement sys
 
 Un diff de plus de 400 000 caractères est réparti par fichiers entiers en **trois lots au maximum**, soit 1,2 million de caractères par passe. Un fichier n’est jamais coupé : les numéros de ligne restent ceux de la révision. Chaque lot a sa session, avec la liste des autres fichiers modifiés et l’accès à toute la copie de travail.
 
-- Le nombre de sessions reste borné : trois par modèle, donc six avec DeepSeek, plus une vérification par alerte retenue. `max_findings` et le dédoublonnage par ligne s’appliquent à l’ensemble des lots. Les quotas sont contrôlés avant chaque session.
-- Les fichiers de verrouillage des dépendances (`*.lock`, `bun.lockb`, `package-lock.json`, `pnpm-lock.yaml`) sont retirés d’un diff trop grand. **Aucun modèle ne les relit alors.** Ils figurent dans `diff.omitted`, dans le résumé de la CLI et dans le dashboard. Un diff de taille normale les conserve.
-- Si un fichier dépasse seul la limite, s’il faut plus de trois lots ou s’il ne reste que des fichiers de verrouillage, la review échoue sans appeler de modèle, avec `errorCode: "diff_too_large"`. Le job passe en `dead` avec cette catégorie, sans nouvel essai. Un motif `ignore` dans [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml) permet d’exclure des fichiers générés.
+- Les fichiers sont placés du plus grand au plus petit pour remplir les lots, puis relus dans l’ordre du diff.
+- Le nombre de sessions reste borné : trois par modèle, donc six avec DeepSeek, plus une vérification par alerte retenue. `max_findings` et le dédoublonnage par ligne s’appliquent à l’ensemble des lots. Les quotas et le forfait sont contrôlés avant chaque session.
+- Quand toutes les places de vérification sont prises, les lots suivants ne sont pas lancés, ni la passe DeepSeek d’une review approfondie (`secondPassSkipped: "candidate_cap"`). Leurs fichiers figurent dans `diff.deferred` et sont relus au push suivant. Les alertes sans verdict figurent dans `review.dropped` et repassent en vérification au push suivant.
+- Les fichiers de verrouillage des dépendances (`*.lock`, `bun.lockb`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `gradle.lockfile`, `go.sum`, `packages.lock.json`) sont retirés d’un diff trop grand. **Aucun modèle ne les relit alors.** Ils figurent dans `diff.omitted`, dans le résumé de la CLI et dans le dashboard. Un diff de taille normale les conserve.
+- Si un fichier dépasse seul la limite, s’il faut plus de trois lots ou s’il ne reste que des fichiers de verrouillage dans une review complète, la review échoue sans appeler de modèle, avec `errorCode: "diff_too_large"`. Le job passe en `dead` avec cette catégorie, sans nouvel essai. Un motif `ignore` dans [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml) permet d’exclure des fichiers générés.
 
 ## Reviews incrémentales
 
@@ -171,32 +174,44 @@ Un diff de plus de 400 000 caractères est réparti par fichiers entiers en **tr
 | --- | --- |
 | Fichier inchangé déjà relu | Non renvoyé. Son nom est signalé au modèle, qui peut le consulter |
 | Fichier modifié, ajouté ou jamais relu | Tout son diff `base..head` est relu |
-| Alerte ou risque dont la ligne existe encore | Repris au nouveau numéro de ligne et **revérifié par GLM**, car un autre fichier a pu le corriger |
+| Alerte, risque, proposition non vérifiée ou rejetée dont la ligne existe encore | Repris au nouveau numéro de ligne et **revérifié par GLM**, car un autre fichier a pu corriger le problème ou le rendre atteignable |
 | Alerte dont la ligne a changé | Abandonnée, son fichier étant relu |
-| Verdicts, rejets, tokens | Jamais repris |
+| Verdicts et tokens | Jamais repris |
+| Suppression ou fichier binaire, sans autre ligne ajoutée à relire | Pas de session. Noms dans `incremental.unanchoredFiles`, contenu joint à la prochaine session |
+| Fichier de verrouillage trop volumineux, seul | Omis (`diff.omitted`), sans session de review |
+
+Un fichier est réutilisé si son contenu est identique dans les deux ancêtres communs **et** dans les deux révisions, et si les modèles verraient exactement le même diff. Un rebase ou une fusion de la branche cible ne provoque donc plus une review complète. En contrepartie, une interaction entre un fichier inchangé de la PR et un changement venu de la branche cible n’est contrôlée que pour les propositions déjà faites. `/review deep` relit tout.
+
+`max_findings` borne aussi les vérifications d’une review incrémentale. Les alertes confirmées passent en premier, mais la moitié des places, une au minimum, reste disponible pour les nouvelles alertes. Les places inutilisées reviennent aux anciennes propositions.
 
 Le rapport produit décrit toujours la PR entière et sert de référence au push suivant. Le champ `incremental` indique les fichiers réutilisés. Les alertes reprises portent `carriedFrom` et ne comptent qu’une fois dans les totaux du dashboard. Le seuil DeepSeek ne considère que les fichiers renvoyés.
 
 La review est **complète** si aucun rapport n’est disponible ou dans l’un de ces cas, indiqué dans `incremental.reason` :
 
-- `settings_changed` : modèle, prompt, skill, règle, exclusion ou plafond différent, ou rapport antérieur à cette fonction.
-- `base_changed` : l’ancêtre commun a changé, par exemple après une fusion de la branche cible.
-- `candidates_dropped` : le rapport précédent avait écarté des alertes à cause de `max_findings`.
-- `change_reverted` : un fichier est revenu à son contenu de base, donc sort du diff.
-- `no_added_line` : le push ne contient aucune ligne ajoutée à commenter.
-- `previous_head_unavailable`, `previous_failed` ou `invalid_report` : rapport ou révision inutilisable.
+- `settings_changed` : modèle, prompt, skill, règle, exclusion ou plafond différent, ou rapport écrit avec d’anciennes règles de réutilisation.
+- `second_pass_skipped` : DeepSeek devait relire la révision précédente et ne l’a pas fait. Tant que le seuil DeepSeek du forfait est dépassé, chaque push d’une grande PR est donc relu en entier par le premier modèle.
+- `change_reverted` : la PR ne modifie plus un fichier qu’elle modifiait.
+- `finding_affected` : le push n’ajoute aucune ligne mais touche un fichier portant une proposition.
+- `too_many_candidates` : plus de 20 propositions à revérifier.
+- `previous_revision_unavailable`, `previous_failed` ou `invalid_report` : rapport ou révision inutilisable.
 
-`/review deep`, les autres événements et la CLI font toujours une review complète. En publication, les lignes déjà commentées sont suivies d’un push à l’autre et ne sont pas commentées à nouveau tant que leur contenu ne change pas.
+`/review deep`, les autres événements et la CLI font toujours une review complète. En publication, les lignes déjà commentées sont suivies d’un push à l’autre et ne sont pas commentées à nouveau tant que leur contenu ne change pas. Les lignes sont enregistrées **avant** l’appel à GitHub. Si le processus s’arrête ou si l’issue de l’appel est inconnue, elles comptent comme publiées : un commentaire peut manquer, jamais apparaître deux fois sur une ligne inchangée. Seul un refus explicite de GitHub (4xx) les libère.
 
 ## Nouveaux essais après une coupure
 
 Si la connexion à `vibe-acp` se ferme ou si le transport échoue, seule la session interrompue recommence, après 2 puis 10 secondes, soit trois tentatives au maximum. Chaque tentative contrôle les quotas, dispose de son propre délai et part d’un répertoire vide : les propositions de la session perdue ne sont pas reprises, mais ses tokens mesurés sont comptés. `review.sessionRetries` indique le nombre de reprises. Une annulation interrompt aussi l’attente.
 
-Une session arrêtée par `--review-timeout` ou `--verify-timeout` ferme également la connexion. Elle est signalée comme un dépassement de délai (`timeout`) et n’est pas relancée sur place. Les erreurs de modèle, de protocole ou de contenu ne le sont pas non plus. La file applique ensuite sa propre politique, avec cinq tentatives au maximum par job, chacune reprenant la review au début.
+Une session arrêtée par `--review-timeout` ou `--verify-timeout` ferme également la connexion. Elle est signalée par `errorCode: "session_timeout"`. **Ni la session ni le job ne sont relancés**, car la review repartirait du début au même prix. Le job passe en `dead` et peut être relancé depuis le dashboard ou par un nouveau push. Les erreurs de modèle, de protocole ou de contenu ne sont pas relancées non plus. Si les trois tentatives perdent la connexion, la file applique sa propre politique, avec cinq tentatives au maximum par job, chacune reprenant la review au début.
+
+Avec un plafond de tokens actif, une session coupée avant toute mesure est aussi remplacée. Sa consommation reste inconnue : la review en cours se termine, puis les autres appels soumis à ce plafond sont suspendus, comme pour toute mesure manquante.
+
+## Durée maximale d’un job
+
+`NTREVIEW_JOB_TIMEOUT_MINUTES` borne un job du webhook, 90 minutes par défaut, de 10 à 1 440. La plus longue review sans coupure prend 56 minutes avec les réglages par défaut : six sessions de review de 6 minutes et cinq vérifications de 4 minutes. À l’échéance, la session ou l’attente en cours s’arrête et le job passe en `dead` avec `review_deadline`, sans nouvel essai. Une publication commencée n’est jamais interrompue. La CLI n’a pas cette limite. Une valeur invalide bloque le démarrage.
 
 ## Intégration continue
 
-Le workflow [CI](.github/workflows/ci.yml) installe les dépendances avec Bun, puis lance `bun run check` et `bun test` à chaque push et pull request. Il n’utilise aucun secret, aucun modèle et ne déploie rien.
+Le workflow [CI](.github/workflows/ci.yml) installe les dépendances avec Bun, puis lance `bun run check` et `bun test` sur chaque pull request et chaque push vers `main`. Il n’utilise aucun secret, aucun modèle et ne déploie rien.
 
 ## File durable du webhook
 
@@ -258,7 +273,9 @@ Les **limites locales** portent sur les sessions NTReview enregistrées dans la 
 
 - `NTREVIEW_QUOTA_DAILY_TOKENS` couvre le webhook et les reviews CLI de la journée UTC. Le webhook reporte les jobs à minuit UTC. Une tentative sans appel modèle est restituée. Une tentative déjà entamée compte et la review reprend depuis le début. La CLI s’arrête immédiatement si la limite est atteinte.
 - `NTREVIEW_QUOTA_PR_TOKENS` couvre toutes les révisions d’une même PR GitHub. À épuisement, le job passe en `dead` même si le quota quotidien est également épuisé.
-- Le contrôle précède chaque session de review et de vérification. La session en cours peut dépasser la limite. Les plafonds locaux sont indépendants du pourcentage Vibe. Sans [garde-fou](#garde-fou-du-forfait-vibe), le relevé du forfait reste informatif.
+- Avant le premier appel, NTReview estime les sessions déjà prévues : lots, seconde passe attendue et anciennes propositions à revérifier. Il compte un token pour 4 caractères de diff, plus 40 000 par review et 10 000 par vérification, sauf pour la dernière session. Si le solde ne suffit pas, **aucun modèle n’est appelé** : le job attend minuit UTC, ou passe en `dead` si même une journée entière ou le solde de la PR ne suffit pas. Les vérifications de nouvelles alertes ne sont pas prévisibles et ne sont pas comptées.
+- Une review qui épuise à elle seule une journée entière passe en `dead` au lieu de recommencer chaque jour depuis le premier lot.
+- Le contrôle précède aussi chaque session de review et de vérification. La session en cours peut dépasser la limite. Les plafonds locaux sont indépendants du pourcentage Vibe. Sans [garde-fou](#garde-fou-du-forfait-vibe), le relevé du forfait reste informatif.
 - Chaque session compte une fois, y compris les tentatives échouées dont les mesures sont disponibles. Les tokens hors cache valent `totalTokens - cachedReadTokens`. À défaut de réponse chiffrée, NTReview utilise la dernière notification cumulative de la session à prompt unique. Une mesure manquante rend le total inconnu et suspend les appels soumis à la limite concernée. Un arrêt brutal avant réception des compteurs peut empêcher l’enregistrement de cette session.
 
 ## Garde-fou du forfait Vibe
@@ -283,7 +300,8 @@ Il s’active dès qu’un des deux seuils est défini, côté webhook comme cô
 
 - Avant chaque job, NTReview consulte le dernier relevé du compte. S’il manque, s’il dépasse l’âge maximal ou s’il précède un renouvellement déjà passé, NTReview relit le forfait via `_account/read` **sans envoyer de prompt**. La relecture a lieu au plus une fois par minute.
 - À partir de `100 − réserve` %, ou à 100 % même sans réserve, le webhook reporte le job en `quota_wait` jusqu’à la date de renouvellement annoncée plus une minute. À défaut de date, il retente après 15 minutes. La tentative non consommée est restituée. La CLI s’arrête avec le code 1 sans appeler de modèle.
-- Au-delà du seuil DeepSeek, la seconde passe est sautée et le rapport l’indique dans `review.routing.secondPassSkipped`. Une demande `/review deep` est reportée jusqu’au renouvellement au lieu de produire une review simple en double. Le contrôle est refait juste avant chaque session DeepSeek. **La vérification GLM n’est jamais désactivée** une fois la review commencée.
+- Au-delà du seuil DeepSeek, la seconde passe est sautée et le rapport l’indique dans `review.routing.secondPassSkipped`. Une demande `/review deep` est reportée jusqu’au renouvellement au lieu de produire une review simple en double. Ce seuil ne concerne jamais la vérification GLM.
+- Le contrôle est refait **avant chaque session**, reprises et vérifications comprises, avec le dernier relevé. Si la réserve est atteinte en cours de review, aucune session de plus n’est lancée et le job est reporté en `quota_wait` jusqu’au renouvellement. La review reprendra du début et la tentative est comptée. La CLI s’arrête avec le code 1.
 - Si DeepSeek est configuré comme modèle principal et que le seuil est atteint, la review échoue explicitement avant tout appel modèle (`DeepSeek pass disabled`) au lieu de tourner à vide ou de changer silencieusement de modèle. Le job passe en `dead` et pourra être relancé après renouvellement ou sur un nouveau push.
 - Les limites locales (`NTREVIEW_QUOTA_*`) restent appliquées indépendamment. Quand la CLI et le webhook ont chacun une politique, la CLI retient la valeur la plus stricte de chaque réglage.
 - Chaque décision est enregistrée dans `usage.db` avec son motif, le pourcentage, la date du relevé et la reprise prévue. Les 200 dernières décisions et les 200 derniers relevés du forfait sont conservés. La synthèse du dashboard affiche la politique et la dernière décision. La vue « File » affiche les jobs reportés et leur prochain essai.
