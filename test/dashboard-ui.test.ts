@@ -6,9 +6,12 @@ import type { ReviewReport } from "../src/pipeline.ts";
 
 type RenderDetail = (detail: ReviewDetail, quotas: null) => void;
 
+type QueueErrorCell = (job: Record<string, unknown>, openIds?: Set<string>) => string;
+
 async function loadRenderDetail(): Promise<{
   renderDetail: RenderDetail;
   queueErrorLabel: (code: string) => string;
+  queueErrorCell: QueueErrorCell;
   main: { innerHTML: string };
 }> {
   const html = await readFile(new URL("../src/dashboard/public/index.html", import.meta.url), "utf8");
@@ -21,16 +24,16 @@ async function loadRenderDetail(): Promise<{
   const windowStub = { addEventListener: () => {}, confirm: () => true };
   const factory = new Function(
     "document", "window", "location", "history", "fetch",
-    `${script.slice(0, boot)}\nreturn { renderDetail, queueErrorLabel };`,
+    `${script.slice(0, boot)}\nreturn { renderDetail, queueErrorLabel, queueErrorCell };`,
   );
-  const { renderDetail, queueErrorLabel } = factory(
+  const { renderDetail, queueErrorLabel, queueErrorCell } = factory(
     documentStub,
     windowStub,
     { hash: "" },
     { replaceState: () => {} },
     () => { throw new Error("Unexpected fetch"); },
-  ) as { renderDetail: RenderDetail; queueErrorLabel: (code: string) => string };
-  return { renderDetail, queueErrorLabel, main };
+  ) as { renderDetail: RenderDetail; queueErrorLabel: (code: string) => string; queueErrorCell: QueueErrorCell };
+  return { renderDetail, queueErrorLabel, queueErrorCell, main };
 }
 
 function makeReport(): ReviewReport {
@@ -145,5 +148,44 @@ describe("queue error labels", () => {
     expect(queueErrorLabel("publication_refused:rate_limit:403"))
       .toBe("publication refusée par GitHub, rien n’a été publié (limitation de débit)");
     expect(queueErrorLabel("publishing_uncertain:http_5xx:502")).toBe("publication incertaine (erreur serveur)");
+  });
+});
+
+describe("queue error detail", () => {
+  test("names the new categories", async () => {
+    const { queueErrorLabel } = await loadRenderDetail();
+    expect(queueErrorLabel("invalid_submission")).toBe("propositions du modèle invalides");
+    expect(queueErrorLabel("git")).toBe("erreur Git");
+    expect(queueErrorLabel("review_failed")).toBe("review en échec (voir le rapport)");
+    expect(queueErrorLabel("publication_refused:acp_protocol")).toContain("erreur du protocole Vibe");
+  });
+
+  test("shows the detail of the last failure as escaped text only", async () => {
+    const { queueErrorCell } = await loadRenderDetail();
+    const html = queueErrorCell({
+      id: 9,
+      error: "review_failed",
+      errorDetail: {
+        name: "ReviewFailedError",
+        message: '<img src=x onerror="alert(1)"> & </details><script>alert(2)</script>',
+        code: "x\"><b>",
+        status: 502,
+        cause: "RequestError (-32603)",
+      },
+    });
+    expect(html).toContain("review en échec (voir le rapport)");
+    expect(html).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &lt;/details&gt;&lt;script&gt;");
+    expect(html).toContain("code x&quot;&gt;&lt;b&gt;, HTTP 502");
+    expect(html).toContain("cause : RequestError (-32603)");
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<b>");
+    expect(html.match(/<\/details>/g)).toHaveLength(1);
+    expect(html).not.toContain(" open>");
+    expect(queueErrorCell({ id: 9, error: "git", errorDetail: { name: "Error", message: "m" } }, new Set(["9"])))
+      .toContain('data-job-id="9" open>');
+    // Nothing to show: the category alone, no empty disclosure.
+    expect(queueErrorCell({ id: 1, error: "unknown", errorDetail: null })).toBe("erreur inconnue");
+    expect(queueErrorCell({ id: 2, error: null, result: "dry-run" })).toBe("résultat : dry-run");
   });
 });

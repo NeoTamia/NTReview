@@ -123,6 +123,12 @@ describe("queue view", () => {
       ]);
       expect(data.admin.actor).toBe(route === "direct" ? "local" : null);
     }
+    const res = await fetch(`${base}/api/queue`);
+    const data = (await res.json()) as { jobs: { id: number; error: string | null; errorDetail: unknown }[] };
+    expect(data.jobs.find((j) => j.id === 1)).toMatchObject({
+      error: "network", errorDetail: { name: "Error", message: "ECONNREFUSED" },
+    });
+    expect(data.jobs.find((j) => j.id === 3)?.errorDetail).toBeNull();
     expect((await fetch(`${base}/api/queue?status=evil`)).status).toBe(400);
   });
 });
