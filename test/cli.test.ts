@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { main, summarize } from "../src/cli.ts";
+import { dashboardListenHost, main, summarize } from "../src/cli.ts";
 import { runReview } from "../src/pipeline.ts";
 import { FakeProvider, LIMITS_BASE, LIMITS_HEAD, makeRepo, VALID_FINDING } from "./helpers.ts";
 
@@ -138,4 +138,21 @@ test("the summary says that the base branch moved, and whether that was reviewed
     .toContain("base branch: 3 other file(s) changed since aaaaaaaaaaaa, reused files not read again against them");
   expect(summarize({ ...report, incremental: { ...incremental, mode: "full", reason: "base_moved" } }))
     .toContain("base branch: 3 other file(s) changed since aaaaaaaaaaaa, full review");
+});
+
+describe("dashboard listen address", () => {
+  test("stays on loopback outside a container", () => {
+    expect(dashboardListenHost({}, {})).toEqual({ host: "127.0.0.1" });
+    expect(dashboardListenHost({ host: "::1" }, {})).toEqual({ host: "::1" });
+  });
+
+  test("refuses a non-loopback host, even in a container", () => {
+    expect(dashboardListenHost({ host: "0.0.0.0" }, {})).toHaveProperty("error");
+    expect(dashboardListenHost({ host: "0.0.0.0" }, { NTREVIEW_CONTAINER: "1" })).toHaveProperty("error");
+  });
+
+  test("listens on every interface of the container network namespace only when NTREVIEW_CONTAINER=1", () => {
+    expect(dashboardListenHost({}, { NTREVIEW_CONTAINER: "1" })).toEqual({ host: "0.0.0.0" });
+    expect(dashboardListenHost({}, { NTREVIEW_CONTAINER: "true" })).toEqual({ host: "127.0.0.1" });
+  });
 });

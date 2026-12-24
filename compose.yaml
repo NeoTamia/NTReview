@@ -1,0 +1,102 @@
+# NTReview with Docker Compose, routed by Nook:
+#   bun run compose:up     -> nook compose -p ntreview up -d --build
+#   bun run compose:down   -> nook compose -p ntreview down (volumes and images kept)
+# The dashboard gets https://dashboard.ntreview.localhost. The webhook has no
+# host port: GitHub reaches it only through the optional `tunnel` profile.
+# See deploy/README.md, section "Docker Compose".
+name: ntreview
+
+x-ntreview: &ntreview
+  image: ntreview:local
+  build: .
+  init: true
+  restart: unless-stopped
+  # Runs as the owner of ./.ntreview on the host (uid 1000 by default).
+  user: "${NTREVIEW_UID:-1000}:${NTREVIEW_GID:-1000}"
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  webhook:
+    <<: *ntreview
+    command: ["serve"]
+    # Same .env as the systemd service. The values below win over it.
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      NTREVIEW_HOST: 0.0.0.0
+      NTREVIEW_PORT: "8787"
+      # Vibe reads its credential from ~/.vibe/.env: there is no keyring here.
+      HOME: /home/bun
+    volumes:
+      - ./.ntreview:/app/.ntreview
+      - ./.ntreview/vibe:/home/bun/.vibe
+      - vibe-cache:/home/bun/.cache
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:8787/health'); process.exit(r.ok ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  dashboard:
+    <<: *ntreview
+    command: ["dashboard"]
+    # No env_file: the dashboard never loads the GitHub or Vibe secrets.
+    environment:
+      NTREVIEW_DASHBOARD_PORT: "8788"
+      NTREVIEW_DASHBOARD_DATA: .ntreview/dashboard
+      NTREVIEW_DASHBOARD_GITHUB_CACHE: .ntreview/cache
+      NTREVIEW_QUEUE_PATH: .ntreview/cache/queue.db
+      NTREVIEW_USAGE_PATH: .ntreview/cache/usage.db
+      # Origin accepted behind Caddy. Change it if Nook announces another hostname.
+      NOOK_URL: ${NTREVIEW_DASHBOARD_URL:-https://dashboard.ntreview.localhost}
+      # Behind Docker no request is ever loopback, so "local" means read-only.
+      # Queue actions need NTREVIEW_DASHBOARD_ADMIN=token and a 0600 token file
+      # under .ntreview/dashboard (deploy/README.md).
+      NTREVIEW_DASHBOARD_ADMIN: ${NTREVIEW_DASHBOARD_ADMIN:-local}
+      NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE: ${NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE:-}
+    volumes:
+      # Only the reports and databases, never .env, the App key or ~/.vibe.
+      - ./.ntreview/cache:/app/.ntreview/cache:ro
+      - ./.ntreview/dashboard:/app/.ntreview/dashboard
+    ports:
+      # Loopback only, port chosen by Docker; Nook routes to it through Caddy.
+      - target: 8788
+        host_ip: "127.0.0.1"
+        protocol: tcp
+    labels:
+      re.neotamia.nook.route.web.port: "8788"
+      re.neotamia.nook.route.web.name: "dashboard"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:8788/'); process.exit(r.ok ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # Permanent public ingress for GitHub:
+  #   nook compose -p ntreview --profile tunnel up -d --build
+  # Needs .ntreview/cloudflared/config.yml and credentials.json
+  # (template: deploy/cloudflared.example.yml). Only POST /webhook is forwarded.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    profiles: [tunnel]
+    restart: unless-stopped
+    user: "${NTREVIEW_UID:-1000}:${NTREVIEW_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["tunnel", "--no-autoupdate", "--config", "/etc/cloudflared/config.yml", "run"]
+    volumes:
+      - ./.ntreview/cloudflared:/etc/cloudflared:ro
+    depends_on:
+      webhook:
+        condition: service_healthy
+
+volumes:
+  vibe-cache:

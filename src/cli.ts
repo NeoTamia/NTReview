@@ -269,6 +269,25 @@ async function serveCommand(args: string[], deps: CliDeps): Promise<number> {
   return 0;
 }
 
+/**
+ * Address the dashboard listens on. It has no authentication for reading, so
+ * it stays on loopback. In the container image (NTREVIEW_CONTAINER=1, set by
+ * the Dockerfile) loopback is unreachable from the host: it then listens on the
+ * container's own network namespace, and the Compose port publication on
+ * 127.0.0.1 is what keeps it off the network. Remote addresses are then never
+ * loopback, so "local" queue administration is off and only the secret works.
+ */
+export function dashboardListenHost(
+  flags: Record<string, string>,
+  env: NodeJS.ProcessEnv,
+): { host: string } | { error: string } {
+  if (flags.host && flags.host !== "127.0.0.1" && flags.host !== "localhost" && flags.host !== "::1") {
+    return { error: "refusing non-loopback host (the dashboard has no authentication)" };
+  }
+  if (env.NTREVIEW_CONTAINER === "1") return { host: "0.0.0.0" };
+  return { host: flags.host ?? "127.0.0.1" };
+}
+
 async function dashboardCommand(args: string[], deps: CliDeps): Promise<number> {
   const err = deps.stderr ?? ((text: string) => process.stderr.write(text));
   let flags: Record<string, string>;
@@ -280,17 +299,15 @@ async function dashboardCommand(args: string[], deps: CliDeps): Promise<number> 
   }
 
   const dataDir = resolve(flags.data ?? process.env.NTREVIEW_DASHBOARD_DATA ?? defaultDataDir());
-  // Force loopback: the dashboard has no authentication and must never be
-  // exposed on a non-loopback interface.
-  const host = "127.0.0.1";
+  const listen = dashboardListenHost(flags, process.env);
+  if ("error" in listen) {
+    err(`dashboard: ${listen.error}\n`);
+    return 2;
+  }
+  const { host } = listen;
   const port = Number(flags.port ?? process.env.NTREVIEW_DASHBOARD_PORT ?? 8788);
   const githubCacheDir = flags["github-cache"] ?? process.env.NTREVIEW_DASHBOARD_GITHUB_CACHE
     ?? process.env.NTREVIEW_CACHE_DIR ?? ".ntreview/cache";
-
-  if (flags.host && flags.host !== "127.0.0.1" && flags.host !== "localhost" && flags.host !== "::1") {
-    err("dashboard: refusing non-loopback host (the dashboard has no authentication)\n");
-    return 2;
-  }
 
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     err("dashboard: invalid port\n");

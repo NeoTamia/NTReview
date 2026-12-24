@@ -1,0 +1,14 @@
+# Copy to .ntreview/cloudflared/config.yml for the Compose `tunnel` profile.
+# Create the tunnel once on the host (needs ~/.cloudflared/cert.pem):
+#   cloudflared tunnel create ntreview
+#   install -m 600 ~/.cloudflared/<TUNNEL-UUID>.json .ntreview/cloudflared/credentials.json
+#   cloudflared tunnel route dns ntreview ntreview-webhook.example.com
+tunnel: <TUNNEL-UUID>
+credentials-file: /etc/cloudflared/credentials.json
+no-autoupdate: true
+ingress:
+  # Only the signed GitHub endpoint is public. /health stays internal.
+  - hostname: ntreview-webhook.example.com
+    path: ^/webhook$
+    service: http://webhook:8787
+  - service: http_status:404

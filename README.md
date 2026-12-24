@@ -147,6 +147,7 @@ Les annotations (faux positifs) sont stockées dans `.ntreview/dashboard/annotat
 | `NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE` | Fichier `0600` contenant le secret administrateur dédié, facultatif |
 
 Voir [deploy/README.md](deploy/README.md) pour la procédure de déploiement systemd --user + Caddy.
+Pour une installation conteneurisée, routée par Nook, voir la [variante Docker Compose](deploy/README.md#variante-docker-compose-avec-nook).
 
 ## Fonctionnement et limites
 

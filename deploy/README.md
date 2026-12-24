@@ -174,6 +174,10 @@ Pour arrêter le webhook et retirer le tunnel :
 nook stop ntreview-webhook.localhost
 ```
 
+Cette commande reste au premier plan : le webhook et le tunnel s’arrêtent avec
+le terminal ou la session qui l’a lancée. Pour un essai qui dure, utiliser les
+services systemd ou la [variante Docker Compose](#variante-docker-compose-avec-nook).
+
 ## 6. Raccorder Caddy et vérifier le routage
 
 Intégrer le bloc de [Caddyfile](Caddyfile) dans la configuration existante en
@@ -197,10 +201,101 @@ Vérifier la livraison signée dans GitHub, puis contrôler le rapport de la
 première PR dans le dashboard après actualisation. En dry-run, aucun commentaire
 ne doit apparaître sur GitHub.
 
+## Variante Docker Compose avec Nook
+
+Le [Dockerfile](../Dockerfile) construit une seule image avec Bun, Git et
+Mistral Vibe. [compose.yaml](../compose.yaml) lance le webhook et le dashboard
+avec `restart: unless-stopped`, système de fichiers en lecture seule et aucune
+capacité Linux. Nook publie le dashboard sur `https://dashboard.ntreview.localhost`.
+Le webhook n’a aucun port sur l’hôte. Il ne reçoit GitHub qu’à travers le
+profil `tunnel`.
+
+**Ne jamais lancer en même temps les services systemd et Compose** : ils
+partagent `.ntreview` et la même file.
+
+### Préparer les dossiers et la clé Vibe
+
+```sh
+install -d -m 700 .ntreview .ntreview/vibe .ntreview/dashboard .ntreview/cloudflared
+```
+
+Les montages appartiennent à l’utilisateur 1000. Si `id -u` donne une autre
+valeur, définir `NTREVIEW_UID` et `NTREVIEW_GID` dans `.env`. Sans ces dossiers,
+Docker les crée au nom de root et les services ne peuvent plus écrire.
+
+Le conteneur n’a pas accès au trousseau de la session. Vibe lit alors sa clé
+dans `~/.vibe/.env`, monté depuis `.ntreview/vibe`. Pour l’enregistrer avec la
+commande interactive de Vibe :
+
+```sh
+docker compose build webhook
+docker run --rm -it -v "$PWD/.ntreview/vibe:/home/bun/.vibe" \
+  --entrypoint vibe ntreview:local --setup
+```
+
+Le fichier `.ntreview/vibe/.env` doit rester en `0600`. Seul le webhook le
+monte. NTReview continue de retirer `MISTRAL_API_KEY` de l’environnement transmis
+à `vibe-acp` : c’est Vibe lui-même qui lit ce fichier. Vérifier ensuite la
+connexion sans envoyer de prompt :
+
+```sh
+bun run compose:up -- webhook
+docker compose exec webhook bun scripts/acp-handshake.ts
+```
+
+### Lancer, consulter et arrêter
+
+```sh
+bun run compose:up       # nook compose -p ntreview --no-worktree up -d --build
+bun run compose:logs
+bun run compose:down     # retire conteneurs et route, garde volumes et images
+```
+
+Le nom de projet `ntreview` et `--no-worktree` donnent un nom d’hôte fixe. Il
+doit correspondre à `NOOK_URL` dans `compose.yaml`, sinon le dashboard répond
+403. Pour un autre nom, définir `NTREVIEW_DASHBOARD_URL` dans `.env`.
+
+Le dashboard ne reçoit ni `.env`, ni la clé GitHub, ni `~/.vibe`. Il monte le
+cache en lecture seule. Derrière Docker, aucune requête n’arrive en loopback :
+le mode `local` laisse donc la file en lecture seule. Pour annuler ou relancer
+des jobs depuis le dashboard, placer un secret dédié dans
+`.ntreview/dashboard/admin.token` en `0600`, puis ajouter à `.env` :
+
+```sh
+NTREVIEW_DASHBOARD_ADMIN=token
+NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE=.ntreview/dashboard/admin.token
+```
+
+Seul le dashboard écoute sur toutes les interfaces du conteneur, et seulement
+avec `NTREVIEW_CONTAINER=1`, défini par l’image. Le port publié sur l’hôte
+reste limité à `127.0.0.1`.
+
+### Tunnel Cloudflare permanent
+
+Le profil `tunnel` ajoute `cloudflared`, relancé automatiquement comme les
+autres services. Il transmet uniquement `POST /webhook`. `/health` et les autres
+chemins renvoient 404. Créer le tunnel une fois sur l’hôte, avec
+`~/.cloudflared/cert.pem` :
+
+```sh
+cloudflared tunnel create ntreview
+install -m 600 ~/.cloudflared/<UUID>.json .ntreview/cloudflared/credentials.json
+install -m 600 deploy/cloudflared.example.yml .ntreview/cloudflared/config.yml
+# Remplacer <TUNNEL-UUID> et le nom d’hôte dans config.yml
+cloudflared tunnel route dns ntreview ntreview-webhook.example.com
+nook compose -p ntreview --no-worktree --profile tunnel up -d --build
+```
+
+Si le nom d’hôte pointe déjà vers un autre tunnel, par exemple celui de
+`nook run --tunnel`, `route dns` refuse de le remplacer. Supprimer d’abord
+l’ancien enregistrement dans Cloudflare ou ajouter `--overwrite-dns`.
+
 ## Arrêter les services
 
 ```sh
 systemctl --user disable --now ntreview-dashboard ntreview-webhook
+# ou, pour la variante Compose
+bun run compose:down
 ```
 
 Retirer également le bloc du domaine de Caddy et valider avant de recharger.

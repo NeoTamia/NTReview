@@ -1,0 +1,16 @@
+# Keep secrets, local state and dev-only files out of the build context.
+.env
+.env.*
+*.pem
+*.key
+.ntreview/
+node_modules/
+coverage/
+dist/
+test/
+fixtures/
+.git/
+.github/
+.idea/
+nook.local.toml
+*.log
