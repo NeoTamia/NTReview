@@ -205,6 +205,7 @@ describe("hidden failure details", () => {
     expect(queueDetailsHint({ mode: "local", tokenConfigured: false })).toContain("Docker Compose");
     expect(queueDetailsHint({ mode: "token", tokenConfigured: true, tokenLogin: true })).toContain("secret administrateur ci-dessus");
     expect(queueDetailsHint({ mode: "token", tokenConfigured: true, tokenLogin: false })).toContain("HTTPS");
+    expect(queueDetailsHint({ mode: "off", tokenConfigured: true })).toContain("NTREVIEW_DASHBOARD_ADMIN=off");
   });
 });
 

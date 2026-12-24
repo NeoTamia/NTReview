@@ -1456,6 +1456,9 @@ function queueErrorDetailText(detail) {
  */
 function queueDetailsHint(admin) {
   const base = "Le détail des échecs est réservé à la machine locale et aux administrateurs.";
+  if (admin && admin.mode === "off") {
+    return base + " Le mode administrateur est désactivé (NTREVIEW_DASHBOARD_ADMIN=off) : réglez-le sur local ou token pour l’afficher.";
+  }
   if (!admin || !admin.tokenConfigured) {
     return base + " Pour l’afficher ici, notamment avec Docker Compose, configurez NTREVIEW_DASHBOARD_ADMIN_TOKEN_FILE " +
       "(fichier 0600 d’au moins 32 caractères, voir deploy/README.md), redémarrez le dashboard puis connectez-vous.";

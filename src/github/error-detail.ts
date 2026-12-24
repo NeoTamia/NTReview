@@ -69,7 +69,7 @@ const GITHUB_TOKEN_BODY: Record<string, number> = { github_pat_: 82 };
  * else is redacted, "token: hunter2" included.
  */
 function keyValue(match: string, key: string, sep: string, value: string, offset: number, text: string): string {
-  if (/token/i.test(key) && /^\d+$/.test(value)) return match;
+  if (/tokens$|tokens?_?(?:count|limit|usage|used)$/i.test(key) && /^\d+$/.test(value)) return match;
   const parser = /\b(unexpected|invalid|unknown|expected|unterminated)\s+$/i.test(text.slice(Math.max(0, offset - 20), offset));
   if (parser && /^token$/i.test(key) && /^:\s+$/.test(sep) && !(value.length >= 8 && /\d/.test(value))) return match;
   return `${key}${sep}${REDACTED}`;
@@ -105,7 +105,7 @@ export function redactSecrets(input: string): string {
     .replace(/-----BEGIN [A-Z0-9 ]{1,40}-----[\s\S]*?(?:-----END [A-Z0-9 ]{1,40}-----|$)/g, "[redacted key]")
     // Credentials in URLs: https://x-access-token:TOKEN@github.com/..., a password may hold a /.
     // A port with a path (host:8080/a/b@c) is not a password.
-    .replace(/\b([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@:]{1,256}:(?!\d{1,5}(?:[/?#]|$))[^\s@?#]{0,256}@/gi, `$1${REDACTED}@`)
+    .replace(/\b([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@:]{1,256}:(?!\d{1,5}(?:[/?#]|$))[^\s@]{0,256}@/gi, `$1${REDACTED}@`)
     .replace(/\b([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@]+@/gi, `$1${REDACTED}@`)
     // Authorization headers, whatever the scheme.
     .replace(

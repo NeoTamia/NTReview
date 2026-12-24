@@ -26,6 +26,7 @@ describe("redactSecrets", () => {
         "https://[redacted]@github.com/octo/demo.git",
       ],
       ["user https://alice:hunter2@example.com/x", "hunter2", "https://[redacted]@example.com/x"],
+      ["https://user:pa/ss?x@host/y", "pa/ss", "https://[redacted]@host/y"],
     ];
     for (const [input, secret, expected] of cases) {
       const out = redactSecrets(input);
@@ -130,6 +131,8 @@ describe("redactSecrets", () => {
       ["token: hunter2", "token: "],
       ["token: abcdefghijkl", "token: "],
       ['"token": "abc"', '"token": "'],
+      ["token=12345678", "token="],
+      ["access_token: 9876543210", "access_token: "],
     ]) {
       const out = redactSecrets(input);
       expect(out).toContain(`${key}[redacted]`);
