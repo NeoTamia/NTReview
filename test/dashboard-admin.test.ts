@@ -133,6 +133,47 @@ describe("queue view", () => {
   });
 });
 
+describe("error detail exposure", () => {
+  type Queue = { detailsHidden: boolean; jobs: { id: number; error: string | null; errorDetail: unknown }[] };
+  const job1 = (data: Queue) => data.jobs.find((j) => j.id === 1)!;
+  const read = async (route: Route, xff?: string, cookie?: string) =>
+    (await (await fetch(`${base}/api/queue`, {
+      headers: { ...routeHeaders(route, xff), ...(cookie ? { Cookie: cookie } : {}) },
+    })).json()) as Queue;
+  const DETAIL = { name: "Error", message: "ECONNREFUSED" };
+
+  test("an anonymous reader on the LAN or Tailscale gets the category, never the detail", async () => {
+    await listen({ mode: "local", tokenDigest: digestToken(TOKEN) });
+    for (const [route, xff] of [["lan", "192.168.1.20"], ["tailscale", undefined], ["localhost", "192.168.1.20"]] as const) {
+      const data = await read(route, xff);
+      expect(data.detailsHidden).toBe(true);
+      expect(job1(data)).toMatchObject({ error: "network", errorDetail: null });
+      expect(JSON.stringify(data)).not.toContain("ECONNREFUSED");
+    }
+  });
+
+  test("the machine itself and an administrator read it", async () => {
+    await listen({ mode: "local", tokenDigest: digestToken(TOKEN) });
+    for (const [route, xff] of [["direct", undefined], ["localhost", "127.0.0.1"]] as const) {
+      const data = await read(route, xff);
+      expect(data.detailsHidden).toBe(false);
+      expect(job1(data).errorDetail).toEqual(DETAIL);
+    }
+    const s = await session("tailscale");
+    const login = await postWith("/api/admin/login", "tailscale", s, { body: { token: TOKEN } });
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const data = await read("tailscale", undefined, cookie);
+    expect(data.detailsHidden).toBe(false);
+    expect(job1(data).errorDetail).toEqual(DETAIL);
+  });
+
+  test("a local request still reads it when administration is off", async () => {
+    await listen({ mode: "off" });
+    expect(job1(await read("direct")).errorDetail).toEqual(DETAIL);
+    expect(job1(await read("lan", "192.168.1.20")).errorDetail).toBeNull();
+  });
+});
+
 describe("queue mutations", () => {
   test("a local administrator can cancel with CSRF and an exact Origin", async () => {
     await listen({ mode: "local" });
