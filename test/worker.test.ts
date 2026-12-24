@@ -76,10 +76,13 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
   /** Installation token of each GitHub call, by call. */
   const tokens: string[] = [];
   let minted = 0;
+  /** Body of each installation token request. */
+  const mints: Record<string, unknown>[] = [];
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const { pathname } = new URL(input instanceof Request ? input.url : input);
     requests.push(`${init?.method ?? "GET"} ${pathname}`);
     if (pathname === "/app/installations/7/access_tokens") {
+      mints.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
       return Response.json({ token: `t${++minted}` }, { status: 201 });
     }
     tokens.push(`${init?.method ?? "GET"} ${new Headers(init?.headers).get("authorization")}`);
@@ -118,7 +121,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
     const job = readQueueView(join(cacheDir, "queue.db")).jobs[0]!;
     return { log, job, report: existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as ReviewReport) : null };
   };
-  return { repo, head, hang, requests, reviews, replies, tokens, push, cacheDir };
+  return { repo, head, hang, requests, reviews, replies, tokens, mints, push, cacheDir };
 }
 
 test("a dry-run job reuses the saved report, and the job deadline stops a stuck one", async () => {
@@ -149,7 +152,7 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   const finding = {
     file: "a.ts", line: 1, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b",
   };
-  const { repo, head, reviews, replies, tokens, push } = await setup(true, finding);
+  const { repo, head, reviews, replies, tokens, mints, push } = await setup(true, finding);
   const state = new ReviewStore(join(dir, "state.json"));
   const unprocessable: Reply = [422, { message: "Unprocessable Entity", errors: ["Line could not be resolved"] }];
 
@@ -161,6 +164,8 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   expect(reviews.map((r) => "comments" in r)).toEqual([true, false]);
   // A token lasts one hour: the calls after the review use a second one.
   expect(tokens).toEqual(["GET token t1", "GET token t2", "POST token t2", "POST token t2"]);
+  // A publishing job keeps the App's permissions, on this repository only.
+  expect(mints).toEqual([{ repositories: ["demo"] }, { repositories: ["demo"] }]);
   expect(await state.pendingPublication("octo/demo", 1)).toBeUndefined();
 
   // The revision stays free: a new delivery publishes it, findings in the body.
@@ -187,8 +192,11 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
 
 test("a repository outside NTREVIEW_PUBLISH_REPOS is reviewed in dry-run", async () => {
   const finding = { file: "a.ts", line: 1, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b" };
-  const { head, push, reviews } = await setup(true, finding);
+  const { head, push, reviews, mints } = await setup(true, finding);
   const dry = await push("d1", head, undefined, ["octo/other"]);
+  // GitHub itself would refuse a write: both tokens are read-only and limited to the repository.
+  const readOnly = { repositories: ["demo"], permissions: { contents: "read", metadata: "read", pull_requests: "read" } };
+  expect(mints).toEqual([readOnly, readOnly]);
   expect(dry.job).toMatchObject({ status: "done", result: "dry-run" });
   expect(dry.report).toMatchObject({ status: "ok" });
   expect(dry.report!.findings).toHaveLength(1);

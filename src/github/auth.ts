@@ -24,14 +24,32 @@ export function createAppJwt(appId: string, privateKeyPem: string, now = Date.no
   return `${header}.${payload}.${base64url(sign.sign(privateKeyPem))}`;
 }
 
+/** Read-only permissions of a token for a job that will not publish. */
+export const READ_ONLY_PERMISSIONS = { contents: "read", metadata: "read", pull_requests: "read" } as const;
+
+/**
+ * Body of the token request. With a scope, the token only reaches that
+ * repository, and a job that will not publish gets read-only permissions:
+ * GitHub itself then refuses any write, whatever the code does.
+ */
+export function tokenRequestBody(scope?: { repository: string; publish: boolean }): Record<string, unknown> {
+  if (!scope) return {};
+  return {
+    repositories: [scope.repository],
+    ...(scope.publish ? {} : { permissions: READ_ONLY_PERMISSIONS }),
+  };
+}
+
 export async function installationOctokit(
   appId: string,
   privateKeyPem: string,
   installationId: number,
+  scope?: { repository: string; publish: boolean },
 ): Promise<{ octokit: Octokit; gitToken: string }> {
   const app = new Octokit({ auth: createAppJwt(appId, privateKeyPem) });
   const response = await app.request("POST /app/installations/{installation_id}/access_tokens", {
     installation_id: installationId,
+    ...tokenRequestBody(scope),
   });
   const gitToken = response.data.token;
   return { octokit: new Octokit({ auth: gitToken }), gitToken };

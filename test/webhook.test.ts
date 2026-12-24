@@ -355,8 +355,16 @@ describe("publication allowlist", () => {
   const env = { NTREVIEW_GITHUB_APP_ID: "1", NTREVIEW_WEBHOOK_SECRET: SECRET, NTREVIEW_GITHUB_PRIVATE_KEY: "unused" };
 
   test("NTREVIEW_PUBLISH_REPOS is parsed case-insensitively and validated", async () => {
-    expect((await configFromEnv(env)).publishRepos).toBeUndefined();
-    expect((await configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: " " })).publishRepos).toBeUndefined();
+    // Dry-run: no list needed, and none allowed to publish.
+    expect([...(await configFromEnv(env)).publishRepos!]).toEqual([]);
+    expect([...(await configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: " " })).publishRepos!]).toEqual([]);
+    // Publishing without a list fails closed: a lost or misspelt line never publishes everywhere.
+    await expect(configFromEnv({ ...env, NTREVIEW_PUBLISH: "1" })).rejects.toThrow("requires NTREVIEW_PUBLISH_REPOS");
+    await expect(configFromEnv({ ...env, NTREVIEW_PUBLISH: "1", NTREVIEW_PUBLISH_REPO: "octo/demo" })).rejects.toThrow(
+      "requires NTREVIEW_PUBLISH_REPOS",
+    );
+    expect((await configFromEnv({ ...env, NTREVIEW_PUBLISH: "1", NTREVIEW_PUBLISH_REPOS: "*" })).publishRepos).toBeUndefined();
+    await expect(configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: "*,octo/demo" })).rejects.toThrow("invalid repository");
     const repos = (await configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: "Octo/Demo, octo/other" })).publishRepos;
     expect([...repos!]).toEqual(["octo/demo", "octo/other"]);
     await expect(configFromEnv({ ...env, NTREVIEW_PUBLISH_REPOS: "octo/demo,demo" })).rejects.toThrow(
