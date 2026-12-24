@@ -73,6 +73,48 @@ describe("redactSecrets", () => {
     expect(redactSecrets("one\ntwo\r\n\tthree\u0000\u202e\u200bfour")).toBe("one two three four");
   });
 
+  test("anchors home directories at the start of a path", () => {
+    expect(redactSecrets("invalid verdict for app/home/page.tsx:12")).toBe("invalid verdict for app/home/page.tsx:12");
+    expect(redactSecrets("invalid verdict for src/api/Users/controller.cs:4")).toBe("invalid verdict for src/api/Users/controller.cs:4");
+    expect(redactSecrets("lib/root/x.ts and src/home/alice.ts")).toBe("lib/root/x.ts and src/home/alice.ts");
+    expect(redactSecrets(`app${homedir()}/x`)).toBe(`app${homedir()}/x`);
+    expect(redactSecrets("ENOENT (/home/alice/x) file:/Users/bob/y cwd=/root/z")).toBe("ENOENT (~/x) file:~/y cwd=~/z");
+  });
+
+  test("drops the whole word cut at the input limit, whatever its length", () => {
+    const key = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0xL";
+    for (const pad of [7_890, 7_910, 7_930, 7_969, 7_990]) {
+      const out = redactSecrets("x ".repeat(pad / 2) + key.repeat(4));
+      expect(out).not.toMatch(/aB3/);
+    }
+    expect(redactSecrets("y".repeat(9_000))).toBe("[truncated]");
+  });
+
+  test("catches tokens split by invisible characters or a line break", () => {
+    expect(redactSecrets("ghs_A1b2C3\u200bd4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 end")).toBe("ghs_[redacted] end");
+    expect(redactSecrets("ghs_A1b2C3d4E5f6\nG7h8I9j0K1l2M3n4O5p6Q7r8\nfatal: x")).toBe("ghs_[redacted] fatal: x");
+    // A whole token followed by another line keeps that line.
+    expect(redactSecrets("ghs_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8\nfatal")).toBe("ghs_[redacted] fatal");
+  });
+
+  test("leaves counters, parser messages and readable names alone", () => {
+    for (const text of [
+      "limit max_tokens: 4096 reached, totalTokens=12345",
+      "Unexpected token: foo",
+      "file feature-flag-rollout-percentage-v2-migration.sql",
+      "Session stopped: max_tokens",
+    ]) {
+      expect(redactSecrets(text)).toBe(text);
+    }
+    expect(redactSecrets('{"token":"abc"} access_token=abc token: s3cr3tv4lue'))
+      .toBe('{"token":"[redacted]"} access_token=[redacted] token: [redacted]');
+  });
+
+  test("redacts a URL password holding a slash", () => {
+    expect(redactSecrets("https://user:pa/ss@host/x")).toBe("https://[redacted]@host/x");
+    expect(redactSecrets("https://github.com/octo/demo.git/ not found")).toBe("https://github.com/octo/demo.git/ not found");
+  });
+
   test("changes nothing when run again on its own output", () => {
     for (const text of [
       "ghs_AbCdEf0123456789 Bearer abc123 https://x-access-token:t0k3n@github.com Authorization: Basic eC1h==",
