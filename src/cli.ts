@@ -470,7 +470,7 @@ async function runnerCommand(args: string[], deps: CliDeps): Promise<number> {
   const backend = kind === "sbx"
     ? new SbxBackend({ template: flags.template ?? env.NTREVIEW_RUNNER_TEMPLATE })
     // gVisor by default: runc shares the host kernel with untrusted code.
-    : new DockerBackend({ runtime: flags.runtime ?? env.NTREVIEW_RUNNER_RUNTIME ?? "runsc" });
+    : new DockerBackend({ runtime: flags.runtime ?? (env.NTREVIEW_RUNNER_RUNTIME || undefined) });
   const runner = await startRunner({ socket, token, backend, log: (line) => err(line + "\n") });
   await new Promise<void>((done) => {
     for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => done());

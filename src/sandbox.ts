@@ -11,7 +11,7 @@
 // same pull request, and a new job never sees what an earlier one left.
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 
@@ -206,7 +206,8 @@ export class SbxBackend implements SandboxBackend {
       const ran = await execFileCapped(this.sbx, [
         "exec", "-w", dir, name, ...SBX_ENV, "timeout", "-k", "5", String(RUN_LIMITS.seconds), ...interpreter(request.language),
       ], { timeoutMs: (RUN_LIMITS.seconds + 30) * 1000 });
-      void execFileCapped(this.sbx, ["exec", name, "rm", "-rf", dir], { timeoutMs: 30_000 }).catch(() => {});
+      // Awaited: the runs of a long job must not pile up in the microVM.
+      await execFileCapped(this.sbx, ["exec", name, "rm", "-rf", dir], { timeoutMs: 30_000 }).catch(() => {});
       return {
         exitCode: ran.code,
         stdout: ran.stdout,
@@ -237,8 +238,9 @@ export class SbxBackend implements SandboxBackend {
 
 /**
  * Docker: a new container per run, from an image per language, with no
- * network, a read-only file system, no capability and an unprivileged user.
- * With the default runc runtime the kernel is shared: use runsc (gVisor).
+ * network, a read-only file system, no capability and an unprivileged user,
+ * on the runsc runtime (gVisor) unless another is named: runc would share the
+ * host kernel with the script. Without gVisor installed, every run fails.
  */
 export class DockerBackend implements SandboxBackend {
   readonly name = "docker";
@@ -251,7 +253,11 @@ export class DockerBackend implements SandboxBackend {
       cpus?: number;
       command?: string;
     } = {},
-  ) {}
+  ) {
+    if (options.runtime !== undefined && !/^[a-z0-9][a-z0-9_.-]*$/i.test(options.runtime)) {
+      throw new Error("the Docker runtime must be a runtime name, such as runsc");
+    }
+  }
 
   async run(request: RunRequest): Promise<RunResult> {
     const started = Date.now();
@@ -268,7 +274,7 @@ export class DockerBackend implements SandboxBackend {
         "--tmpfs", "/tmp:rw,exec,size=256m", "--env", "HOME=/tmp",
         "--memory", this.options.memory ?? "1g", "--cpus", String(this.options.cpus ?? 1), "--pids-limit", "256",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
-        ...(this.options.runtime ? ["--runtime", this.options.runtime] : []),
+        "--runtime", this.options.runtime ?? "runsc",
         "-v", `${staged}:/work:ro`, "-w", "/work",
         image, "timeout", "-k", "5", String(RUN_LIMITS.seconds), ...interpreter(request.language),
       ], {
@@ -311,6 +317,8 @@ export interface RunnerOptions {
   socket: string;
   token: string;
   backend: SandboxBackend;
+  /** Review jobs holding a sandbox at once; a run for one more is refused. */
+  maxKeys?: number;
   /** Runs at the same time, across keys. */
   concurrency?: number;
   /** A key unused for this long loses its sandbox. */
@@ -345,6 +353,10 @@ export async function startRunner(options: RunnerOptions): Promise<{ stop(): Pro
   };
 
   await options.backend.cleanStale?.();
+  // Copies left by a runner that stopped mid-run.
+  for (const entry of await readdir(tmpdir()).catch(() => [] as string[])) {
+    if (entry.startsWith("ntreview-run-")) await rm(join(tmpdir(), entry), { recursive: true, force: true });
+  }
   await mkdir(dirname(options.socket), { recursive: true, mode: 0o700 });
   await rm(options.socket, { force: true });
   const server = Bun.serve({
@@ -370,6 +382,9 @@ export async function startRunner(options: RunnerOptions): Promise<{ stop(): Pro
       const error = checkRunRequest(body);
       if (error) return new Response(error, { status: 400 });
       const request = body as RunRequest;
+      if (!lastUsed.has(request.key) && lastUsed.size >= (options.maxKeys ?? 4)) {
+        return new Response("too many review jobs hold a sandbox, try again later", { status: 503 });
+      }
       lastUsed.set(request.key, Date.now());
       const previous = queues.get(request.key) ?? Promise.resolve();
       const result = previous.catch(() => {}).then(async () => {
