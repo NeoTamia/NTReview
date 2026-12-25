@@ -250,8 +250,11 @@ export async function reviewPullRequest(
   const previousReport = previous && !command && !sameRevision
     ? await deps.loadReport?.(previous.headSha)
     : undefined;
+  // Code from a fork never runs: its author has no write access to the repository.
+  const fork = pr.data.head.repo?.full_name?.toLowerCase() !== fullName.toLowerCase();
   const report = await runReviewFn({
     ...deps.reviewOptions,
+    execution: fork ? undefined : deps.reviewOptions?.execution,
     ...(previousReport ? { previousReport } : {}),
     repoConfig,
     deep,

@@ -33,6 +33,8 @@ export interface ProviderSessionResult {
   model: string;
   submissions: unknown[];
   trace: TraceEntry[];
+  /** Sandboxed runs of the session (verify mode), one record each. */
+  runs?: unknown[];
   /** ACP session ID, when the provider exposes one. */
   sessionId?: string;
   /** Measured token usage, when the provider reports it. */

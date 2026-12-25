@@ -41,6 +41,8 @@ export interface RepoConfig {
   skills: SafeSkill[];
   deepseekThreshold?: number;
   maxFindings?: number;
+  /** The verifier may run code in a sandbox, when the operator set a runner up. */
+  execution?: boolean;
 }
 
 export class RepoConfigError extends Error {
@@ -284,7 +286,7 @@ export function validateRepoConfig(data: Node, limits: ConfigLimits = {}): RepoC
   const config: RepoConfig = { models: {}, rules: [], ignore: [], skills: [] };
   if (!isMap(data)) throw new RepoConfigError(["the root must be a mapping"]);
   const allowed = new Set<string>(limits.allowedModels ?? VIBE_MODEL_IDS);
-  const known = new Set(["version", "models", "rules", "ignore", "skills", "deepseek", "max_findings"]);
+  const known = new Set(["version", "models", "rules", "ignore", "skills", "deepseek", "max_findings", "execution"]);
   for (const key of Object.keys(data)) if (!known.has(key)) errors.push(`unknown key "${key}"`);
   if (data.version !== 1) errors.push('"version" must be 1');
 
@@ -365,6 +367,11 @@ export function validateRepoConfig(data: Node, limits: ConfigLimits = {}): RepoC
     if (typeof mf !== "number" || !Number.isInteger(mf) || mf < 1 || mf > 20) {
       errors.push('"max_findings" must be an integer between 1 and 20');
     } else config.maxFindings = limits.maxFindings !== undefined ? Math.min(mf, limits.maxFindings) : mf;
+  }
+
+  if (data.execution !== undefined && data.execution !== null) {
+    if (typeof data.execution !== "boolean") errors.push('"execution" must be true or false');
+    else config.execution = data.execution;
   }
 
   if (errors.length) throw new RepoConfigError(errors.slice(0, 20));

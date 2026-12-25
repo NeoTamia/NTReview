@@ -4,8 +4,9 @@
 //   serve     - GitHub App webhook server (see README for the required env)
 //   dashboard - local dashboard: review history, webhook queue administration
 //   import    - import historical reports into the dashboard store
-import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { configFromEnv, createWebhookServer } from "./github/server.ts";
 import { metering } from "./metering.ts";
 import { quotaConfigFromEnv, UsageMonitor } from "./usage.ts";
@@ -19,6 +20,7 @@ import { PlanGate, planHooks } from "./plan.ts";
 import { readBudgetWithoutPrompt } from "./acp.ts";
 import { allowedModelsFromEnv } from "./repo-config.ts";
 import type { AccountBudget } from "./usage.ts";
+import { DockerBackend, releaseRemote, SbxBackend, startRunner, type RunnerAccess } from "./sandbox.ts";
 
 export interface CliDeps {
   providerFactory?: (mode: SessionMode, model: string) => ReviewProvider;
@@ -38,6 +40,7 @@ Usage:
   ntreview serve [--port N] [--host H]
   ntreview dashboard [--port N] [--host H] [--data DIR] [--github-cache DIR]
   ntreview import (--from DIR | --github-cache DIR | --report FILE) [--data DIR]
+  ntreview runner [--socket PATH] [--backend sbx|docker]
 
 Review options:
   --goal TEXT           goal of the change, given to the reviewer
@@ -50,6 +53,7 @@ Review options:
   --config-rev REV      trusted revision holding .ntreview.yml (default: --base)
   --no-repo-config      ignore the repository .ntreview.yml
   --out FILE            write the JSON report to FILE instead of stdout
+  --execute             let the verifier run scripts through the runner (NTREVIEW_RUNNER_SOCKET)
 
 Dashboard options:
   --port N              listen port (default: 8788)
@@ -62,6 +66,14 @@ Import options:
   --github-cache DIR    import from a GitHub App cache directory
   --report FILE         import a single report JSON file
   --data DIR            dashboard data directory (default: ./.ntreview/dashboard)
+
+Runner options (host side of sandboxed execution):
+  ntreview runner [--socket PATH] [--token-file FILE] [--backend sbx|docker] [--template IMAGE] [--runtime RUNTIME]
+  --socket PATH         Unix socket (default ./.ntreview/runner/runner.sock, or NTREVIEW_RUNNER_SOCKET)
+  --token-file FILE     bearer token, created when missing (default ./.ntreview/runner/token)
+  --backend sbx|docker  Docker Sandboxes microVMs (default), or Docker containers
+  --template IMAGE      sbx template with Bun and libraries (NTREVIEW_RUNNER_TEMPLATE)
+  --runtime RUNTIME     Docker runtime, runsc (gVisor) by default (NTREVIEW_RUNNER_RUNTIME)
 
 Serve environment:
   NTREVIEW_WEBHOOK_SECRET            HMAC secret of the GitHub webhook (required)
@@ -76,6 +88,7 @@ Serve environment:
   NTREVIEW_ALLOWED_MODELS            models a .ntreview.yml may select (comma list)
   NTREVIEW_PLAN_RESERVE_PERCENT      Vibe plan reserve, pause above 100 - N % (off by default)
   NTREVIEW_PLAN_DEEP_CUTOFF_PERCENT  disable DeepSeek passes from N % of the plan
+  NTREVIEW_RUNNER_SOCKET / NTREVIEW_RUNNER_TOKEN_FILE  runner of sandboxed scripts (execution: true repos)
 
 Dashboard environment:
   NTREVIEW_DASHBOARD_PORT            listen port (default: 8788)
@@ -90,11 +103,11 @@ function parseFlags(args: string[]): Record<string, string> {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (!arg.startsWith("--")) throw new Error(`Unexpected argument: ${arg}`);
-    if (arg === "--deep" || arg === "--no-repo-config") {
+    if (arg === "--deep" || arg === "--no-repo-config" || arg === "--execute") {
       flags[arg.slice(2)] = "true";
       continue;
     }
-    if (arg.startsWith("--deep=") || arg.startsWith("--no-repo-config=")) {
+    if (arg.startsWith("--deep=") || arg.startsWith("--no-repo-config=") || arg.startsWith("--execute=")) {
       throw new Error(`${arg.split("=")[0]} takes no value`);
     }
     const eq = arg.indexOf("=");
@@ -173,8 +186,15 @@ async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
     return 2;
   }
   let options: RunReviewOptions;
+  let access: RunnerAccess | undefined;
   try {
+    if (flags.execute === "true") {
+      const runner = await runnerAccessFromEnv(env);
+      if (!runner) throw new Error("--execute needs NTREVIEW_RUNNER_SOCKET and NTREVIEW_RUNNER_TOKEN_FILE");
+      access = { ...runner, key: `cli:${randomUUID()}` };
+    }
     options = {
+      ...(access ? { execution: { access, force: true } } : {}),
       repo,
       base,
       head,
@@ -226,6 +246,7 @@ async function reviewCommand(args: string[], deps: CliDeps): Promise<number> {
     return 1;
   } finally {
     usage?.close();
+    if (access) await releaseRemote(access);
   }
   const json = JSON.stringify(report, null, 2) + "\n";
   if (flags.out) await writeFile(flags.out, json, { mode: 0o600 });
@@ -408,6 +429,56 @@ async function importCommand(args: string[], deps: CliDeps): Promise<number> {
   return totalErrors > 0 ? 1 : 0;
 }
 
+/** Socket and token of the runner, from the environment; null when unset. */
+async function runnerAccessFromEnv(env: NodeJS.ProcessEnv): Promise<{ socket: string; token: string } | null> {
+  const socket = env.NTREVIEW_RUNNER_SOCKET;
+  const tokenFile = env.NTREVIEW_RUNNER_TOKEN_FILE;
+  if (!socket || !tokenFile) return null;
+  return { socket, token: (await readFile(tokenFile, "utf8")).trim() };
+}
+
+/**
+ * Serve sandboxed runs for the webhook on the host (src/sandbox.ts). The token
+ * file is created with a random token when missing.
+ */
+async function runnerCommand(args: string[], deps: CliDeps): Promise<number> {
+  const env = deps.env ?? process.env;
+  const err = deps.stderr ?? ((text: string) => process.stderr.write(text));
+  let flags: Record<string, string>;
+  try {
+    flags = parseFlags(args);
+  } catch (error) {
+    err(`${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`);
+    return 2;
+  }
+  const dir = resolve(".ntreview", "runner");
+  const socket = flags.socket ?? env.NTREVIEW_RUNNER_SOCKET ?? join(dir, "runner.sock");
+  const tokenFile = flags["token-file"] ?? env.NTREVIEW_RUNNER_TOKEN_FILE ?? join(dir, "token");
+  const kind = flags.backend ?? env.NTREVIEW_RUNNER_BACKEND ?? "sbx";
+  if (kind !== "sbx" && kind !== "docker") {
+    err("--backend must be sbx or docker\n");
+    return 2;
+  }
+  let token: string;
+  try {
+    token = (await readFile(tokenFile, "utf8")).trim();
+  } catch {
+    await mkdir(dirname(tokenFile), { recursive: true, mode: 0o700 });
+    token = randomBytes(32).toString("hex");
+    await writeFile(tokenFile, token + "\n", { mode: 0o600 });
+  }
+  const backend = kind === "sbx"
+    ? new SbxBackend({ template: flags.template ?? env.NTREVIEW_RUNNER_TEMPLATE })
+    // gVisor by default: runc shares the host kernel with untrusted code.
+    : new DockerBackend({ runtime: flags.runtime ?? env.NTREVIEW_RUNNER_RUNTIME ?? "runsc" });
+  const runner = await startRunner({ socket, token, backend, log: (line) => err(line + "\n") });
+  await new Promise<void>((done) => {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => done());
+  });
+  await runner.stop();
+  return 0;
+}
+
 export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
   const err = deps.stderr ?? ((text: string) => process.stderr.write(text));
   const [command, ...rest] = argv;
@@ -419,6 +490,7 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   if (command === "serve") return serveCommand(rest, deps);
   if (command === "dashboard") return dashboardCommand(rest, deps);
   if (command === "import") return importCommand(rest, deps);
+  if (command === "runner") return runnerCommand(rest, deps);
   err(USAGE);
   return command === undefined || command === "--help" || command === "-h" ? 0 : 2;
 }

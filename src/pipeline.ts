@@ -30,6 +30,7 @@ import {
   type SessionMode,
 } from "./provider.ts";
 import { isDocFile, isTestFile, type TraceEntry } from "./snapshot.ts";
+import type { RunnerAccess } from "./sandbox.ts";
 import {
   compileIgnore,
   ignorePathspecs,
@@ -80,6 +81,12 @@ export interface RunReviewOptions {
    * onMissingUsage threw, so that a replacement session may start.
    */
   onLostSession?: (sessionId: string) => void;
+  /**
+   * A runner the verifier may run code through (src/sandbox.ts). Used when the
+   * repository's .ntreview.yml sets execution: true, or always with `force`
+   * (the local CLI). The caller releases the sandbox when the job ends.
+   */
+  execution?: { access: RunnerAccess; force?: boolean };
   /** Aborts every running and future session (administrative cancellation). */
   signal?: AbortSignal;
   /** Aborted when the whole job has run for too long. Never retried. */
@@ -182,6 +189,8 @@ export interface ReviewReport {
     confirmed: number;
     rejected: number;
     errors: string[];
+    /** Scripts the verifier ran in the sandbox, when execution was on. */
+    runs?: number;
   };
   findings: ConfirmedFinding[];
   /** Repository configuration applied to this review (.ntreview.yml from the base side). */
@@ -364,6 +373,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
   let cached = 0;
   let incomplete = false;
   let started = false;
+  /** The runner of this review, once .ntreview.yml allows it. */
+  let execution: RunnerAccess | undefined;
   async function runAttempt(req: ProviderSessionRequest) {
     const { model, mode } = req;
     let accounted = false;
@@ -429,6 +440,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       await options.checkPlan?.();
       const workDir = await mkdtemp(join(work, `${req.mode}-`));
       await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
+      if (req.mode === "verify" && execution) {
+        await writeFile(join(workDir, "execution.json"), JSON.stringify(execution), { mode: 0o600 });
+      }
       const timeout = AbortSignal.timeout(timeoutMs);
       const stops = [options.signal, options.deadline].filter((s) => s !== undefined);
       started = true;
@@ -503,6 +517,10 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         ...(repoConfig.deepseekThreshold !== undefined ? { deepseekThreshold: repoConfig.deepseekThreshold } : {}),
         ...(repoConfig.maxFindings !== undefined ? { maxFindings } : {}),
       };
+    }
+    if (options.execution && (options.execution.force || repoConfig?.execution)) {
+      execution = options.execution.access;
+      report.verification.runs = 0;
     }
     const threshold = repoConfig?.deepseekThreshold ?? COMPLEX_CHANGE_LINES;
     const ignored = compileIgnore(repoConfig?.ignore ?? []);
@@ -809,6 +827,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         excerpt: excerptAround(snapshot.files, finding.file, finding.line),
         head: headSha,
         rules: repoConfig?.rules,
+        execution: execution !== undefined,
       });
       let verifySession;
       try {
@@ -817,6 +836,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           options.verifyTimeoutMs ?? 240_000,
           snapshotJson,
         );
+        if (execution) report.verification.runs = (report.verification.runs ?? 0) + (verifySession.runs?.length ?? 0);
       } catch (error) {
         if (isPause(error)) throw error;
         report.verification.errors.push(`${finding.file}:${finding.line}: ${message(error)}`);

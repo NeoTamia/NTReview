@@ -679,6 +679,24 @@ describe("requested changes over successive heads", () => {
   });
 });
 
+describe("sandboxed execution", () => {
+  const execution = { access: { socket: "/r.sock", token: "t".repeat(40), key: "k" } };
+
+  test("code from a fork never runs, code from the repository may", async () => {
+    for (const [repo, allowed] of [["octo/demo", true], ["Octo/Demo", true], ["mallory/demo", false], [null, false]] as const) {
+      const prData = {
+        head: { sha: HEAD, repo: repo ? { full_name: repo } : null },
+        base: { sha: BASE, ref: "main", repo: { clone_url: "https://example.com/octo/demo.git" } },
+        draft: false,
+      };
+      const { deps, reviewCalls } = await harness({ prData });
+      deps.reviewOptions = { execution };
+      await reviewPullRequest(deps, REF);
+      expect(reviewCalls[0]!.execution).toEqual(allowed ? execution : undefined);
+    }
+  });
+});
+
 describe("ReviewStore", () => {
   test("persists entries across instances", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ntreview-store-"));

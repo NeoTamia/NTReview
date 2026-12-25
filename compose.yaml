@@ -32,6 +32,10 @@ services:
       NTREVIEW_PORT: "8787"
       # Vibe reads its credential from ~/.vibe/.env: there is no keyring here.
       HOME: /home/bun
+      # Sandboxed execution (README, "Exécution en bac à sable"): the runner
+      # runs on the host and listens on .ntreview/runner/runner.sock. Empty: off.
+      NTREVIEW_RUNNER_SOCKET: ${NTREVIEW_RUNNER_SOCKET:-}
+      NTREVIEW_RUNNER_TOKEN_FILE: ${NTREVIEW_RUNNER_TOKEN_FILE:-}
     volumes:
       - ./.ntreview:/app/.ntreview
       - ./.ntreview/vibe:/home/bun/.vibe

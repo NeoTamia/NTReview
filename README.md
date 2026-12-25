@@ -369,6 +369,32 @@ Les écritures exigent un jeton CSRF, une en-tête `Origin` identique à l’adr
 
 Un accès anonyme par le réseau local reste donc en lecture seule. Tout processus local du même poste peut en revanche administrer la file en mode `local`.
 
+## Exécution en bac à sable
+
+Pour trancher une alerte, GLM peut écrire un court script et l’exécuter sur la révision relue, au lieu de raisonner sur le code. Le script est doublement non fiable : une PR peut orienter le modèle qui l’écrit, et il s’exécute sur les fichiers de cette PR. Il ne tourne donc jamais dans NTReview ni dans son conteneur.
+
+- **Activation :** un dépôt l’active avec `execution: true` dans son [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml), lu sur la branche de base, et l’opérateur doit avoir lancé un runner. Le code d’une PR venant d’un fork n’est jamais exécuté. En local, `ntreview review --execute` l’active sans réglage du dépôt.
+- **Outil :** pendant la vérification, GLM dispose de `run_code` (`python` ou `typescript` exécuté par Bun), trois fois au plus, 60 secondes chacune. Le script s’exécute à la racine d’une copie de la révision et peut importer les fichiers modifiés. GLM reçoit le code de sortie et les 4 000 premiers caractères de chaque sortie. Un résultat obtenu ainsi compte comme une preuve directe. Le rapport compte les exécutions dans `verification.runs`.
+- **Runner :** `ntreview runner` tourne sur l’hôte, hors de Docker, et écoute sur `.ntreview/runner/runner.sock` (mode 0660), protégé par un jeton créé au premier lancement dans `.ntreview/runner/token` (mode 0600). Le conteneur du webhook y accède par le dossier `.ntreview` déjà monté. Il ne reçoit jamais le `.env` du webhook.
+- **Isolation par défaut, `sbx` :** une micro-VM [Docker Sandboxes](https://docs.docker.com/sandboxes-cli/) par job, avec son propre noyau, créée sans dossier de l’hôte et avec tous les hôtes refusés (`--deny-network "**"`), puis supprimée à la fin du job. Le script s’exécute avec un environnement vide (`env -i`). Le proxy de sbx ne peut donc injecter aucun identifiant, et un script ne voit même pas les jetons de remplacement de la VM. Le modèle `ntreview-runner:1`, construit par `scripts/sandbox-template.sh`, ajoute Bun, `jsonschema` et `pyyaml` : la construction est la seule étape qui accède au réseau.
+- **Repli, Docker et gVisor :** `--backend docker` lance un conteneur par exécution, sans réseau, en lecture seule, sans capacité, avec un utilisateur sans droits et des limites de mémoire, de CPU et de processus. Il utilise le runtime `runsc` de [gVisor](https://gvisor.dev/docs/user_guide/install/) par défaut, car `runc` partage le noyau de l’hôte avec le code exécuté.
+
+Mise en place sur l’hôte, Debian 13 ou autre :
+
+```bash
+# KVM (Intel VT-x activé dans le BIOS) et l’utilisateur dans le groupe kvm.
+sudo usermod -aG kvm "$USER"
+# Docker Sandboxes : https://docs.docker.com/sandboxes-cli/install/ (Ubuntu 24.04 et plus
+# officiellement ; sur Debian 13, l’installation pour Ubuntu fonctionne en général), puis :
+sbx login
+scripts/sandbox-template.sh
+# Le runner, en service utilisateur :
+cp deploy/ntreview-runner.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now ntreview-runner
+```
+
+Sur la machine du runner, n’enregistrez aucun secret dans sbx (`sbx secret ls` doit rester vide) et ne connectez pas `gh` : même si une règle réseau était mal réglée, le proxy n’aurait rien à injecter. Avec Docker Compose, renseignez ensuite `NTREVIEW_RUNNER_SOCKET=/app/.ntreview/runner/runner.sock` et `NTREVIEW_RUNNER_TOKEN_FILE=/app/.ntreview/runner/token` dans `.env`, puis relancez le webhook.
+
 ## Configuration par dépôt (`.ntreview.yml`)
 
 Un dépôt peut placer un fichier `.ntreview.yml` à sa racine. Voir l’[exemple commenté](deploy/ntreview.example.yml). NTReview le lit **dans la branche de base**, jamais dans la PR. Le webhook utilise la pointe de la branche cible récupérée pour la review. La CLI lit la révision `--base`, ou `--config-rev REV` pour une autre révision de confiance, et `--no-repo-config` désactive le fichier. Une PR qui modifie `.ntreview.yml` ne change donc pas sa propre review. Le fichier est lu comme un objet Git ordinaire, sans checkout ni exécution de code du dépôt. Les liens symboliques et les sous-modules sont refusés.
@@ -380,6 +406,7 @@ Un dépôt peut placer un fichier `.ntreview.yml` à sa racine. Voir l’[exempl
 | `models.verify` | `zai-glm-5-3` ou `zai-glm-5-3-flash` : la vérification reste sur GLM |
 | `deepseek.threshold` | Seuil de la seconde passe automatique, de 1 à 100 000 lignes, 300 par défaut |
 | `max_findings` | De 1 à 20, sans dépasser le plafond global |
+| `execution` | `true` pour laisser GLM exécuter des scripts en [bac à sable](#exécution-en-bac-à-sable), si un runner est en place |
 | `skills` | Listes intégrées `java`, `kotlin`, `typescript`, `minecraft`. Rien n’est chargé depuis le dépôt |
 | `rules` | 20 règles au maximum, 300 caractères, sur une ligne. Ajoutées aux prompts de review et de vérification |
 | `ignore` | 50 motifs au maximum, ancrés à la racine. `*` et `?` dans un segment, `**` pour des dossiers |

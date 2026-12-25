@@ -12,3 +12,6 @@ export const qualifiedTool = (name: string): string => `mcp_${MCP_SERVER_NAME}.$
 export const ENABLED_TOOLS_PATTERN = "ntreview_[0-9]*_ntreview__*";
 
 export const TOOL_NO_FINDINGS = "ntreview__no_findings";
+
+/** Run a short script against the reviewed revision, in a sandbox (verify mode, when enabled). */
+export const TOOL_RUN_CODE = "ntreview__run_code";

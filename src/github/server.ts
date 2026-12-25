@@ -18,6 +18,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { appLogin, installationOctokit } from "./auth.ts";
+import { releaseRemote } from "../sandbox.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
 import type { ReviewReport } from "../pipeline.ts";
 import { PublicationRefusedError, WebhookQueue, type QueuedJob } from "./queue.ts";
@@ -45,6 +46,8 @@ export interface WebhookConfig {
   appSlug?: string;
   /** Request changes while confirmed findings remain (default), or only comment. */
   requestChanges?: boolean;
+  /** Runner of sandboxed verifier scripts (src/sandbox.ts), when set up. */
+  runner?: { socket: string; token: string };
   privateKeyPem: string;
   cacheDir: string;
   statePath: string;
@@ -143,6 +146,17 @@ export function publishesTo(config: Pick<WebhookConfig, "publish" | "publishRepo
   return !config.publishRepos || config.publishRepos.has(repoFullName.toLowerCase());
 }
 
+/** The runner, from NTREVIEW_RUNNER_SOCKET and NTREVIEW_RUNNER_TOKEN_FILE, both or neither. */
+async function runnerFromEnv(env: NodeJS.ProcessEnv): Promise<{ runner?: { socket: string; token: string } }> {
+  const socket = env.NTREVIEW_RUNNER_SOCKET?.trim();
+  const tokenFile = env.NTREVIEW_RUNNER_TOKEN_FILE?.trim();
+  if (!socket && !tokenFile) return {};
+  if (!socket || !tokenFile) throw new Error("NTREVIEW_RUNNER_SOCKET and NTREVIEW_RUNNER_TOKEN_FILE go together");
+  const token = (await readFile(tokenFile, "utf8")).trim();
+  if (token.length < 32) throw new Error("NTREVIEW_RUNNER_TOKEN_FILE must hold a token of at least 32 characters");
+  return { runner: { socket, token } };
+}
+
 export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<WebhookConfig> {
   const secret = env.NTREVIEW_WEBHOOK_SECRET;
   const appId = env.NTREVIEW_GITHUB_APP_ID;
@@ -165,6 +179,7 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     appId,
     appSlug,
     requestChanges: env.NTREVIEW_REQUEST_CHANGES !== "0",
+    ...(await runnerFromEnv(env)),
     privateKeyPem,
     cacheDir,
     statePath: env.NTREVIEW_STATE_PATH ?? join(process.cwd(), ".ntreview", "reviewed.json"),
@@ -294,6 +309,8 @@ async function defaultHandleJob(
   );
   const store = new ReviewStore(config.statePath);
   const startTime = Date.now() / 1000;
+  // One sandbox per job, removed when the job ends.
+  const execution = config.runner ? { ...config.runner, key: `${reviewKey}:job-${job.id}` } : undefined;
   const reportDir = join(config.cacheDir, "reports", owner, repo);
 
 
@@ -314,6 +331,7 @@ async function defaultHandleJob(
         ...metering(usage, reviewKey),
         signal: context.signal,
         repoConfig: { allowedModels: config.allowedModels },
+        ...(execution ? { execution: { access: execution } } : {}),
         deadline,
         ...(plan?.enabled ? planHooks(plan) : {}),
       },
@@ -365,7 +383,9 @@ async function defaultHandleJob(
         }
         : { headSha: event.headSha, baseSha: event.baseSha }),
     },
-  );
+  ).finally(async () => {
+    if (execution) await releaseRemote(execution);
+  });
 
   // Handle result objects with error status. QuotaExceededError propagates
   // from the pipeline. Classify other failures using the queue retry policy.

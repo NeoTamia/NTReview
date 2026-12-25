@@ -109,6 +109,7 @@ describe("validation", () => {
     expect(invalid("version: 1\nskills: [python]\n")).toContain("unknown skill");
     expect(invalid("version: 1\ndeepseek:\n  threshold: 0\n")).toContain("threshold");
     expect(invalid("version: 1\nmax_findings: 50\n")).toContain("max_findings");
+    expect(invalid("version: 1\nexecution: yes\n")).toContain('"execution" must be true or false');
     expect(invalid("version: 1\nrules:\n" + "  - r\n".repeat(21))).toContain("at most 20");
     expect(invalid("version: 1\nrules:\n  - " + "x".repeat(301) + "\n")).toContain("300");
     expect(invalid("version: 1\nrules: oops\n")).toContain("must be a list");
@@ -286,4 +287,10 @@ describe("loading from the trusted base", () => {
     expect(await main(["review", "--repo", dir, "--base", base, "--head", head, "--no-repo-config"], deps)).toBe(0);
     expect(await main(["review", "--repo", dir, "--base", base, "--head", head, "--config-rev", head], deps)).toBe(0);
   });
+});
+
+test("a repository opts in to sandboxed execution with execution: true", () => {
+  expect(parseRepoConfig("version: 1\nexecution: true\n").execution).toBe(true);
+  expect(parseRepoConfig("version: 1\nexecution: false\n").execution).toBe(false);
+  expect(parseRepoConfig("version: 1\n").execution).toBeUndefined();
 });
