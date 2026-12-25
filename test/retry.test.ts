@@ -91,7 +91,8 @@ describe("session retry", () => {
   test("our own signals are recognized whatever the provider reports", async () => {
     for (const text of ["The operation was aborted", "Missing review submission", "ACP connection closed"]) {
       const onSession = async ({ signal }: ProviderSessionRequest) => {
-        await new Promise((resolve) => signal.addEventListener("abort", resolve));
+        // Like acp.ts, a signal already aborted ends the session at once.
+        if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve));
         throw new Error(text);
       };
       const timedOut = await run(new FakeProvider({ onSession }), { reviewTimeoutMs: 20 });
@@ -102,6 +103,10 @@ describe("session retry", () => {
       const controller = new AbortController();
       setTimeout(() => controller.abort(new Error("cancelled by an administrator")), 20);
       expect((await run(new FakeProvider({ onSession }), { signal: controller.signal })).report.error).toContain("cancelled");
+      // A cancel after the checks, before the session starts: seen as a CI hang.
+      const late = new AbortController();
+      const checkPlan = async () => late.abort(new Error("cancelled by an administrator"));
+      expect((await run(new FakeProvider({ onSession }), { signal: late.signal, checkPlan })).report.error).toContain("cancelled");
     }
     // A verification that runs out of time is terminal too.
     const verify = new FakeProvider({
