@@ -172,13 +172,17 @@ export async function reviewPullRequest(
   if (sameRevision && !rerun && (!deep || previous.deep) && (!deps.publish || previous.publish)) {
     return { status: "skipped", reason: `head ${headSha} already reviewed` };
   }
-  if (rerun) {
-    // A review of this head that ended after the comment was written already
-    // answers it: a repeated comment, or one written while a review was queued.
-    const written = "requestedAt" in ref ? ref.requestedAt : undefined;
-    if (sameRevision && written !== undefined && Date.parse(previous.reviewedAt) > written) {
-      return { status: "skipped", reason: `head ${headSha} reviewed after the command` };
-    }
+  // A review of this head that ended after the comment was written, and
+  // published if this one would, already answers a rerun: a repeated
+  // comment, or one written while a review was queued.
+  const written = "requestedAt" in ref ? ref.requestedAt : undefined;
+  if (
+    rerun && sameRevision && written !== undefined && Date.parse(previous.reviewedAt) > written &&
+    (!deps.publish || previous.publish)
+  ) {
+    return { status: "skipped", reason: `head ${headSha} reviewed after the command` };
+  }
+  if (command) {
     // The outcome of an earlier publication is unknown: a new one could repeat it.
     if (await deps.store.pendingPublication(fullName, ref.number)) {
       return { status: "skipped", reason: "an earlier publication is unresolved" };

@@ -418,8 +418,8 @@ describe("review summary", () => {
   });
 
   test("findings posted on an earlier head are counted, not listed", () => {
-    expect(reviewBody(full, [second], { repository: REPO })).toStartWith("**1 new confirmed issue** (1 already posted)\n");
-    expect(reviewBody(full, [], { repository: REPO })).toStartWith("**No new confirmed issue** (2 already posted)\n");
+    expect(reviewBody(full, [second], { repository: REPO })).toStartWith("**1 new confirmed issue** (1 reported earlier)\n");
+    expect(reviewBody(full, [], { repository: REPO })).toStartWith("**No new confirmed issue** (2 reported earlier)\n");
   });
 
   test("a deep review says so", () => {
