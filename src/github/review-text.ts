@@ -453,7 +453,8 @@ function fixPieces(finding: Finding): Piece[] {
   if (code === undefined) {
     return fieldPieces("Fix", fencedFix(finding.suggestion, finding.file), DISPLAY_LENGTH.suggestion);
   }
-  if (!code.trim()) return fieldPieces("Fix", finding.suggestion, DISPLAY_LENGTH.suggestion);
+  // Only invisible characters would show as a block of replacement characters.
+  if (!code.replace(UNSAFE, "").trim()) return fieldPieces("Fix", finding.suggestion, DISPLAY_LENGTH.suggestion);
   const sentence = normalizeText(finding.suggestion);
   const prose = sentence ? textPieces(sentence, DISPLAY_LENGTH.suggestion) : [];
   // A block is never cut: past CODE_LENGTH, it is left out. The line break

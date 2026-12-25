@@ -796,6 +796,7 @@ describe("the code of a fix, in its own field", () => {
 
   test("an empty one shows the sentence as written, a missing one the suggestion as before", () => {
     // Reported by review: a one-sentence fix such as "return early" read as code.
+    expect(formatComment({ ...realistic, suggestion: "s", fix_code: "\u200b\u202e " })).toContain("Fix: s\n\n<details>");
     for (const suggestion of ["return early", "await the promise", "x = 1 is wrong"]) {
       expect(formatComment({ ...realistic, suggestion, fix_code: "" })).toContain(`Fix: ${suggestion}\n\n<details>`);
     }
