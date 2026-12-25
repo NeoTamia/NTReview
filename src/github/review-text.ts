@@ -513,7 +513,8 @@ const severityOf = (f: Finding): string | undefined =>
 /**
  * Whether the review read and settled everything it was given: a model ran,
  * no file was deferred, no candidate was left past the verification cap or
- * unverified, no verification failed and no planned second pass was skipped.
+ * unverified, no submission was set aside as invalid (never verified), no
+ * verification failed and no planned second pass was skipped.
  * Lock files left out of an oversized diff do not count: no review reads them.
  */
 export function reviewedInFull(report: ReviewReport): boolean {
@@ -521,6 +522,7 @@ export function reviewedInFull(report: ReviewReport): boolean {
   return (review?.passes?.length ?? 0) > 0 &&
     !(report.diff?.deferred?.length) &&
     !review?.droppedByCap &&
+    !(review?.invalid?.length) &&
     !review?.routing?.secondPassSkipped &&
     !(report.verification?.errors?.length) &&
     !(report.verification?.verdicts ?? []).some((v) => v.verdict === "unverified");
