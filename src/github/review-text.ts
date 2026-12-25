@@ -15,7 +15,7 @@
 // one example, then the fix, nothing the diff already shows. These rules are
 // adapted from the i-have-adhd skill by Ayoub Ghriss (MIT license,
 // https://github.com/ayghri/i-have-adhd).
-import { TARGET_LENGTH } from "../findings.ts";
+import { TARGET_LENGTH, unwrapCode } from "../findings.ts";
 import type { ReviewReport } from "../pipeline.ts";
 import { INVISIBLE, inertPieces, isDelimiterRow, literalSpan, type InertOptions, type Piece } from "./model-text.ts";
 
@@ -432,8 +432,33 @@ export function fencedFix(suggestion: string, file: string): string {
   const text = normalizeText(suggestion);
   const lines = text.split("\n").filter((line) => line.trim());
   if (!lines.length || /^\s*(?:`{3,}|~{3,})/m.test(text) || !lines.every(codeLine)) return text;
+  return fenced(text, file);
+}
+
+/** Code in a fenced block labelled from the extension of its file. */
+function fenced(code: string, file: string): string {
   const language = FENCE_LANGUAGE[file.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() ?? ""] ?? "";
-  return `\`\`\`${language}\n${text}\n\`\`\``;
+  const longest = Math.max(0, ...(code.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}${language}\n${code}\n${fence}`;
+}
+
+/**
+ * The fix: its sentence, then its code in a block. A finding without fix_code
+ * (an older report, or a fix that is not code) shows its suggestion alone.
+ */
+function fixPieces(finding: Finding): Piece[] {
+  const code = finding.fix_code ? unwrapCode(finding.fix_code) : "";
+  if (!code) return fieldPieces("Fix", fencedFix(finding.suggestion, finding.file), DISPLAY_LENGTH.suggestion);
+  const sentence = normalizeText(finding.suggestion);
+  const prose = sentence ? textPieces(sentence, DISPLAY_LENGTH.suggestion) : [];
+  const block = fenced(code, finding.file);
+  // A block is never cut: past CODE_LENGTH, it is left out.
+  const pieces = block.length <= CODE_LENGTH
+    ? textPieces(block, CODE_LENGTH)
+    : [label(`${prose.length ? " " : ""}${CUT_NOTE}`)];
+  const space = prose.length && !prose[0]!.text.startsWith("\n") ? " " : "";
+  return [label(`\n\nFix:${space}`), ...prose, ...pieces];
 }
 
 /**
@@ -454,7 +479,7 @@ function findingPieces(finding: Finding): Piece[] {
     ...(bold ? [label("**"), ...bold, label("**")] : []),
     ...(body ? [label(bold ? "\n\n" : ""), ...textPieces(body, left)] : []),
     ...fieldPieces("Example", finding.example, DISPLAY_LENGTH.example),
-    ...fieldPieces("Fix", fencedFix(finding.suggestion, finding.file), DISPLAY_LENGTH.suggestion),
+    ...fixPieces(finding),
     ...(verification
       ? [
         label("\n\n<details><summary>Verification</summary>\n\n", true),

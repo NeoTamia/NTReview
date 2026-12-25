@@ -21,7 +21,9 @@ Write each finding for a busy reader who sees it inline, next to the diff, and a
   preamble, no recap of the code, the docs or the tests the reader can see in the diff.
 - example: one concrete input with its wrong result and the expected one, ideally one line, at most 200
   characters: `retryAfterMs(4)` after draining returns 2, expected 2000.
-- suggestion: the fix as code first, in `inline code` or a fenced block, never as bare text, then at
-  most one short sentence, at most 300 characters: `return (deficit / this.refillPerSec) * 1000;`.
+- suggestion: the fix in one short sentence, at most 150 characters, without its code: Convert the
+  wait to milliseconds.
+- fix_code: the code of the fix alone, as it should read in the file, a few lines with no backticks,
+  no fence and no prose: return (deficit / this.refillPerSec) * 1000; Use "" when the fix is not code.
 Use plain, matter-of-fact words: no hedges, no idioms, no lists of alternatives. Write a hyphen, never an
 em dash.

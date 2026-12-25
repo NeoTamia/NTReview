@@ -148,8 +148,8 @@ async function compare(input: IncrementalInput): Promise<IncrementalPlan> {
     return verdict === undefined ? 1 : verdict === "unverified" ? 2 : 3;
   };
   const prior: Finding[] = [];
-  for (const { file, line, problem, example, suggestion } of previous.review.candidates) {
-    const parsed = parseFinding({ file, line, problem, example, suggestion });
+  for (const { file, line, problem, example, suggestion, fix_code } of previous.review.candidates) {
+    const parsed = parseFinding({ file, line, problem, example, suggestion, ...(fix_code ? { fix_code } : {}) });
     if (!parsed.ok) return full("invalid_report");
     prior.push(parsed.value);
   }

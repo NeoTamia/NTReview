@@ -439,7 +439,8 @@ describe("reviewPullRequest", () => {
     function many(count: number, problem = (line: number) => `${line} ` + "x".repeat(1_490)) {
       return Array.from({ length: count }, (_, i) => ({
         file: "src/limits.ts", line: i + 2, problem: problem(i + 2),
-        example: "e".repeat(1_500), suggestion: "s".repeat(1_500), verification: "v".repeat(1_500),
+        example: "e".repeat(1_500), suggestion: "s".repeat(1_500), fix_code: "c".repeat(1_500),
+        verification: "v".repeat(1_500),
       }));
     }
 

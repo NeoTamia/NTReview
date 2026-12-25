@@ -10,8 +10,8 @@ function reviewPrompt(): string {
   });
 }
 
-function verifyPrompt(): string {
-  return buildVerifyPrompt({ finding, diff: "diff", excerpt: "1: x", tests: [], head: "h" });
+function verifyPrompt(candidate: Parameters<typeof buildVerifyPrompt>[0]["finding"] = finding): string {
+  return buildVerifyPrompt({ finding: candidate, diff: "diff", excerpt: "1: x", tests: [], head: "h" });
 }
 
 describe("short findings", () => {
@@ -38,10 +38,34 @@ describe("short findings", () => {
       .toMatchObject({ ok: true });
   });
 
-  test("the fix is asked as inline code or a fenced block, never as bare text", () => {
-    expect(loadSkill()).toContain("in `inline code` or a fenced block, never as bare text");
-    expect(reviewPrompt()).toContain("always in `inline code` or a fenced block, never as bare text");
-    expect(findingInputSchema.properties.suggestion.description).toContain("in `inline code` or a fenced block");
+  test("the code of the fix is asked alone in fix_code, the sentence in suggestion", () => {
+    expect(loadSkill()).toContain("- fix_code: the code of the fix alone");
+    expect(reviewPrompt()).toContain('"fix_code" the code of the fix alone, a few lines with no backticks, fence or prose');
+    expect(reviewPrompt()).toContain("({ file, line, problem, example, suggestion, fix_code })");
+    expect(findingInputSchema.required).toContain("fix_code");
+    expect(findingInputSchema.properties.suggestion.description).toContain("without its code");
+    expect(findingInputSchema.properties.fix_code.description).toContain("no backticks");
+  });
+
+  test("fix_code is optional, unwrapped, and checked like the other text fields", () => {
+    expect(parseFinding(finding)).toEqual({ ok: true, value: finding });
+    expect(parseFinding({ ...finding, fix_code: "" })).toEqual({ ok: true, value: finding });
+    expect(parseFinding({ ...finding, fix_code: "\n  a();\r\n  b();\n\n" }))
+      .toEqual({ ok: true, value: { ...finding, fix_code: "a();\nb();" } });
+    // As a live review wrote it: the method copied from its class, first line trimmed.
+    const method = "get(key) {\n    const value = this.entries.get(key);\n    return value;\n  }";
+    expect(parseFinding({ ...finding, fix_code: method })).toEqual({
+      ok: true,
+      value: { ...finding, fix_code: "get(key) {\n  const value = this.entries.get(key);\n  return value;\n}" },
+    });
+    expect(parseFinding({ ...finding, fix_code: "if (a) {\n\tb();\n}" }))
+      .toEqual({ ok: true, value: { ...finding, fix_code: "if (a) {\n\tb();\n}" } });
+    expect(parseFinding({ ...finding, fix_code: "```ts\na();\n```" }))
+      .toEqual({ ok: true, value: { ...finding, fix_code: "a();" } });
+    expect(parseFinding({ ...finding, fix_code: "`a();`" })).toEqual({ ok: true, value: { ...finding, fix_code: "a();" } });
+    expect(parseFinding({ ...finding, fix_code: 1 })).toEqual({ ok: false, error: "fix_code must be a string" });
+    expect(parseFinding({ ...finding, fix_code: "x".repeat(1_501) })).toMatchObject({ ok: false });
+    expect(verifyPrompt({ ...finding, fix_code: "a();" })).toContain("- code of the fix:\na();");
   });
 
   test("a lone or Windows carriage return becomes a line feed in every text field", () => {

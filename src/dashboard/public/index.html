@@ -396,6 +396,17 @@
     margin-bottom: 3px;
   }
 
+  .finding-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    background: var(--surface-3);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin: 0 0 8px;
+    overflow-x: auto;
+    white-space: pre;
+  }
+
   .finding-verification {
     background: var(--surface-3);
     border-radius: var(--radius-sm);
@@ -1887,6 +1898,7 @@ function renderFinding(f, type, reviewId, annMap) {
   html += '<div class="finding-problem">' + esc(f.problem) + "</div>";
   html += '<div class="finding-detail"><strong>Exemple</strong>' + esc(f.example) + "</div>";
   html += '<div class="finding-detail"><strong>Suggestion</strong>' + esc(f.suggestion) + "</div>";
+  if (f.fix_code) html += '<pre class="finding-code">' + esc(f.fix_code) + "</pre>";
   if (f.verification) {
     html += '<div class="finding-verification"><strong>Vérification GLM</strong>' + esc(f.verification) + "</div>";
   }
