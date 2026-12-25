@@ -17,7 +17,7 @@
 // https://github.com/ayghri/i-have-adhd).
 import { TARGET_LENGTH } from "../findings.ts";
 import type { ReviewReport } from "../pipeline.ts";
-import { INVISIBLE, inertPieces, literalSpan, type InertOptions, type Piece } from "./model-text.ts";
+import { INVISIBLE, inertPieces, isDelimiterRow, literalSpan, type InertOptions, type Piece } from "./model-text.ts";
 
 type Finding = ReviewReport["findings"][number];
 
@@ -99,7 +99,17 @@ export function cutPieces(pieces: Piece[], max: number): string {
     if (!piece.atomic) out += cutText(piece.text, max - out.length);
     break;
   }
-  return out;
+  return withoutRowTail(out);
+}
+
+/**
+ * `text` without its last line when that line could be a table delimiter row.
+ * A cut shortens only the last line, and could turn it into a row under a
+ * line whose code spans hold a pipe; the other lines were read whole.
+ */
+function withoutRowTail(text: string): string {
+  const start = text.lastIndexOf("\n") + 1;
+  return isDelimiterRow(text.slice(start)) ? text.slice(0, Math.max(0, start - 1)) : text;
 }
 
 export interface UnreviewedGroup {
@@ -142,29 +152,49 @@ export function normalizeText(text: string | undefined): string {
 }
 
 /**
- * Backtick runs of a line: the pairs that form code spans, as [start, end)
- * ranges, and the runs left alone. Paired as model-text.ts pairs them: a run
- * with the next one of the same length.
+ * The code spans of a line, as [start, end) ranges. Paired as model-text.ts
+ * pairs them: a backtick run with the next one of the same length.
  */
-function backtickRuns(line: string): { spans: [number, number][]; lone: [number, number][] } {
+function backtickRuns(line: string): { spans: [number, number][] } {
   const runs = [...line.matchAll(/`+/g)].map((m) => [m.index, m.index + m[0].length] as [number, number]);
   const spans: [number, number][] = [];
-  const lone: [number, number][] = [];
   for (let k = 0; k < runs.length; k++) {
     const [start, end] = runs[k]!;
     const close = runs.findIndex(([s, e], j) => j > k && e - s === end - start);
-    if (close < 0) {
-      lone.push(runs[k]!);
-      continue;
-    }
+    if (close < 0) continue;
     spans.push([start, runs[close]![1]]);
     k = close;
   }
-  return { spans, lone };
+  return { spans };
 }
 
-/** Abbreviations whose period does not end a sentence. */
-const ABBREVIATION = /(?:^|[\s(])(?:e\.g|i\.e|vs|cf|etc|dr|mr|mrs|ms)$/i;
+/** Abbreviations whose period does not end a sentence, and initials such as U.S. */
+const ABBREVIATION = /(?:^|[\s(])(?:e\.g|i\.e|vs|cf|etc|dr|mr|mrs|ms|(?:[A-Z]\.)+[A-Z])$/i;
+
+/**
+ * The ** pairs of a line that GitHub reads as strong emphasis, outside code:
+ * an opener after a space, a punctuation mark or the start, before a
+ * non-space; a closer after a non-space, before a space, a punctuation mark
+ * or the end. "2**3", "**kwargs" or "**\/*.ts" are no pair and stay.
+ */
+function strongPairs(line: string): [number, number][] {
+  const code = backtickRuns(line).spans;
+  const runs = [...line.matchAll(/(?<!\*)\*\*(?!\*)/g)]
+    .map((m) => m.index)
+    .filter((at) => !code.some(([start, end]) => at >= start && at < end));
+  const word = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+  const space = (c: string | undefined) => c === undefined || /\s/.test(c);
+  const pairs: [number, number][] = [];
+  for (let k = 0; k < runs.length; k++) {
+    const open = runs[k]!;
+    if (word(line[open - 1]) || space(line[open + 2])) continue;
+    const close = runs.findIndex((at, j) => j > k && !space(line[at - 1]) && !word(line[at + 2]));
+    if (close < 0) continue;
+    pairs.push([open, open + 2], [runs[close]!, runs[close]! + 2]);
+    k = close;
+  }
+  return pairs;
+}
 
 /** `text` without the parts in `ranges`, sorted [start, end) ranges. */
 function without(text: string, ranges: [number, number][]): string {
@@ -181,20 +211,16 @@ function without(text: string, ranges: [number, number][]): string {
  * The first sentence of a problem, its title, and the rest. The sentence ends
  * at a period, question or exclamation mark outside code, followed by the end
  * of the first line or by a space and an upper case letter or a backtick. The
- * title is shown in bold: the ** pairs of the first line are dropped, and so
- * is a backtick that opens no code span. No title when the problem opens with
- * a code block.
+ * title is shown in bold: the ** pairs of the first line that GitHub would
+ * read as strong emphasis are dropped. No title when the problem opens with a
+ * code block.
  */
 export function splitTitle(problem: string): { title: string; rest: string } {
   const text = normalizeText(problem);
   const newline = text.indexOf("\n");
   const line = newline < 0 ? text : text.slice(0, newline);
   // "**Bug:** the limit..." would otherwise show its asterisks escaped.
-  const code = backtickRuns(line).spans;
-  const stars = [...line.matchAll(/(?<!\*)\*\*(?!\*)/g)]
-    .map((m) => [m.index, m.index + 2] as [number, number])
-    .filter(([at]) => !code.some(([start, end]) => at >= start && at < end));
-  const first = stars.length % 2 === 0 ? without(line, stars) : line;
+  const first = without(line, strongPairs(line));
   const after = newline < 0 ? "" : text.slice(newline + 1).replace(/^(?:[ \t]*\n)+/, "").trimEnd();
   if (/^\s*(?:`{3,}|~{3,})/.test(first)) return { title: "", rest: text };
   const { spans } = backtickRuns(first);
@@ -206,8 +232,7 @@ export function splitTitle(problem: string): { title: string; rest: string } {
     break;
   }
   const rest = [first.slice(end).trim(), after].filter((part) => part !== "").join("\n");
-  const sentence = first.slice(0, end);
-  return { title: without(sentence, backtickRuns(sentence).lone).replace(/\s+/g, " ").trim(), rest };
+  return { title: first.slice(0, end).replace(/\s+/g, " ").trim(), rest };
 }
 
 /** Owner and name of the repository, to build links to its files. */
@@ -241,14 +266,29 @@ export function blobUrl(repository: RepositoryRef, sha: string, path: string, li
 }
 
 /**
+ * True when a `]` of `path` closes no `[` before it. At the start of a list
+ * item, "[`a]:1`](...)" is read as a link reference definition, whose label
+ * ignores code spans and ends at the first `]`, and the item would vanish. A
+ * label holding a `[` is no label: "x/[id]/page.tsx" is safe.
+ */
+function closesLabel(path: string): boolean {
+  let depth = 0;
+  for (const c of path) {
+    if (c === "[") depth++;
+    else if (c === "]" && --depth < 0) return true;
+  }
+  return false;
+}
+
+/**
  * `path:line` as inline code, linked to the line at `sha` when the parts allow
- * it. A path with a bracket or a backslash gets no link: at the start of a
- * list item, "[`a]:1`](...)" is read as a link reference definition, whose
- * label ignores code spans, and the item would vanish.
+ * it. No link when a `]` could end a link label (closesLabel), or for a
+ * backslash, which escapes a bracket in a label.
  */
 export function locationLink(path: string, line: number, sha: string, repository?: RepositoryRef): string {
   const text = codeSpan(`${path}:${line}`);
-  const url = repository && !/[[\]\\]/.test(path) ? blobUrl(repository, sha, path, line) : null;
+  const safe = !closesLabel(path) && !path.includes("\\");
+  const url = repository && safe ? blobUrl(repository, sha, path, line) : null;
   return url ? `[${text}](${url})` : text;
 }
 
@@ -279,21 +319,48 @@ function cutProse(text: string, max: number): string {
  */
 function cutInert(pieces: Piece[], max: number): { pieces: Piece[]; cut: boolean } {
   if (pieces.reduce((n, piece) => n + piece.text.length, 0) <= max) return { pieces, cut: false };
+  const code = Math.max(max, CODE_LENGTH);
   const out: Piece[] = [];
   let length = 0;
-  for (const piece of pieces) {
-    const limit = piece.atomic ? Math.max(max, CODE_LENGTH) : max;
-    if (length + piece.text.length <= limit) {
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i]!;
+    const next = pieces[i + 1];
+    // The line break before a code that still fits goes with it.
+    const before = !piece.prose && !piece.atomic && next?.atomic === true &&
+      length + piece.text.length + next.text.length <= code;
+    if (length + piece.text.length <= (piece.atomic || before ? code : max)) {
       out.push(piece);
       length += piece.text.length;
       continue;
     }
     const kept = piece.prose ? cutProse(piece.text, max - length) : "";
     if (kept) out.push({ ...piece, text: kept });
-    break;
+    return { pieces: trimEnd(out), cut: true };
   }
-  while (out.length && !out.at(-1)!.atomic && out.at(-1)!.text.trim() === "") out.pop();
-  return { pieces: out, cut: true };
+  // Every piece fitted: only code went past `max`.
+  return { pieces, cut: false };
+}
+
+/**
+ * Cut pieces without trailing blank pieces, nor a last line that the cut
+ * made a possible table delimiter row (see withoutRowTail). Such a line holds
+ * no code: a span or a fence would hold a backtick.
+ */
+function trimEnd(pieces: Piece[]): Piece[] {
+  const out = [...pieces];
+  const blank = () => {
+    while (out.length && !out.at(-1)!.atomic && out.at(-1)!.text.trim() === "") out.pop();
+  };
+  blank();
+  const text = out.map((piece) => piece.text).join("");
+  let drop = text.length - withoutRowTail(text).length;
+  while (drop > 0 && out.length) {
+    const last = out.pop()!;
+    if (last.text.length > drop) out.push({ ...last, text: last.text.slice(0, last.text.length - drop) });
+    drop -= last.text.length;
+  }
+  blank();
+  return out;
 }
 
 /** CUT_NOTE after the pieces of a cut field, on its own line after a code block. */
@@ -325,7 +392,10 @@ function fieldPieces(name: string, text: string, max: number): Piece[] {
 function titleLine(title: string, max: number): Piece[] | null {
   const { pieces, cut } = cutInert(inertPieces(title, DASHES), max);
   if (!pieces.length || pieces.some((piece) => piece.block || piece.text.includes("\n"))) return null;
-  return cut ? [...pieces, label(TITLE_MARK)] : pieces;
+  // * and _ of the prose would end or open emphasis, in the bold of a comment
+  // or across the titles of the summary list.
+  const escaped = pieces.map((piece) => piece.prose ? { ...piece, text: piece.text.replace(/[*_]/g, "\\$&") } : piece);
+  return cut ? [...escaped, label(TITLE_MARK)] : escaped;
 }
 
 /**
@@ -337,9 +407,7 @@ function titleLine(title: string, max: number): Piece[] | null {
 function findingPieces(finding: Finding): Piece[] {
   const problem = normalizeText(finding.problem);
   const { title, rest } = splitTitle(problem);
-  const line = title ? titleLine(title, DISPLAY_LENGTH.problem) : null;
-  // In the bold, * and _ of the prose would end or open emphasis.
-  const bold = line?.map((piece) => piece.prose ? { ...piece, text: piece.text.replace(/[*_]/g, "\\$&") } : piece);
+  const bold = title ? titleLine(title, DISPLAY_LENGTH.problem) : null;
   // Without a title that fits on one line, the whole problem is its text.
   const body = bold ? rest : problem;
   const left = DISPLAY_LENGTH.problem - (bold ? title.length : 0);
