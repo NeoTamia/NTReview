@@ -325,7 +325,7 @@ export const SESSION_RETRY_DELAYS_MS = [2_000, 10_000];
 // Count churn outside common test, documentation and dependency lock files.
 function reviewSize(changes: Map<string, number>): number {
   const counted = [...changes].filter(([file]) => !isTestFile(file) && !isLockFile(file));
-  const code = counted.filter(([file]) => !isDocFile(file));
+  const code = counted.filter(([file]) => !isDocFile(file) && !/(^|\/)docs?\//i.test(file));
   // A pull request of documentation only is sized by its documentation.
   return (code.length ? code : counted).reduce((lines, [, count]) => lines + count, 0);
 }
@@ -549,12 +549,15 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       threshold,
       repoConfig?.ignore ?? [],
       buildReviewPrompt({ ...guidance, ...blank, diffTruncated: false }),
-      buildVerifyPrompt({
-        ...blank,
-        finding: { file: "", line: 1, problem: "", example: "", suggestion: "" },
-        excerpt: "",
-        rules: guidance.rules,
-      }),
+      // The rules of a documentation finding differ: both prompts count.
+      ...["", "a.md"].map((file) =>
+        buildVerifyPrompt({
+          ...blank,
+          finding: { file, line: 1, problem: "", example: "", suggestion: "" },
+          excerpt: "",
+          rules: guidance.rules,
+        })
+      ),
     ]);
     const sections = splitDiff(diff.text);
     let pending = sections;

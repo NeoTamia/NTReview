@@ -141,11 +141,18 @@ describe("short findings", () => {
 describe("documentation findings", () => {
   test("the verifier gets the documentation rule only for a documentation file", () => {
     const rule = "This finding is on a documentation or specification file";
-    for (const file of ["specs/002/spec.md", "README.MD", "docs/x.rst", "guide.adoc", "docs/conf.py"]) {
-      expect(verifyPrompt({ ...finding, file })).toContain(rule);
+    for (const file of ["specs/002/spec.md", "README.MD", "docs/x.rst", "guide.adoc"]) {
+      const prompt = verifyPrompt({ ...finding, file });
+      expect(prompt).toContain(rule);
+      // The rules of code findings are replaced, not added to.
+      expect(prompt).not.toContain("requires a reachable regression");
+      expect(prompt).not.toContain("comparing the same input before and after");
     }
-    expect(verifyPrompt({ ...finding, file: "src/a.ts" })).not.toContain(rule);
-    expect(verifyPrompt({ ...finding, file: "requirements.txt" })).not.toContain(rule);
+    // Reported by review: code under a docs directory is code.
+    for (const file of ["src/a.ts", "requirements.txt", "docs/conf.py", "docs/src/Button.tsx"]) {
+      expect(verifyPrompt({ ...finding, file })).not.toContain(rule);
+      expect(verifyPrompt({ ...finding, file })).toContain("requires a reachable regression");
+    }
   });
 
   test("the docs checklist asks for both sides of a contradiction and excludes style", () => {

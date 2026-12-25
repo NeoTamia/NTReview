@@ -29,7 +29,9 @@ export type PullRequestEvent = EventTarget &
       }
     // A command from a PR comment: "deep" asks for both models, "rerun" for a
     // new full review of the current head.
-    | { action: "deep" | "rerun"; requester: string }
+    // requestedAt: when the comment was written, in ms, missing from jobs
+    // queued before the field.
+    | { action: "deep" | "rerun"; requester: string; requestedAt?: number }
   );
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -82,8 +84,9 @@ export const DEFAULT_APP_SLUG = "ntreview";
  * "@ntreview" or "@ntreview review" for a new review. Null otherwise.
  */
 export function commandOf(body: string, slug = DEFAULT_APP_SLUG): "deep" | "rerun" | null {
-  const text = body.trim().replace(/\s+/g, " ").toLowerCase();
+  let text = body.trim().replace(/\s+/g, " ").toLowerCase();
   const mention = `@${slug.toLowerCase()}`;
+  text = text.replace(new RegExp(`^${mention}\\[bot\\]`), mention);
   if (text === "/review deep" || text === `${mention} deep` || text === `${mention} review deep`) return "deep";
   if (text === "/review" || text === mention || text === `${mention} review`) return "rerun";
   return null;
@@ -93,7 +96,11 @@ export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): 
   if (typeof payload !== "object" || payload === null) return null;
   const record = payload as Record<string, unknown>;
   const issue = record.issue as { number?: unknown; pull_request?: unknown };
-  const comment = record.comment as { body?: unknown; user?: { login?: unknown; type?: unknown } };
+  const comment = record.comment as {
+    body?: unknown;
+    created_at?: unknown;
+    user?: { login?: unknown; type?: unknown };
+  };
   const requester = comment?.user?.login;
   if (
     record.action !== "created" ||
@@ -106,5 +113,8 @@ export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): 
   )
     return null;
   const ref = target(record, issue.number);
-  return ref ? { ...ref, action: commandOf(comment.body, slug)!, requester } : null;
+  const written = typeof comment.created_at === "string" ? Date.parse(comment.created_at) : NaN;
+  return ref
+    ? { ...ref, action: commandOf(comment.body, slug)!, requester, ...(Number.isFinite(written) ? { requestedAt: written } : {}) }
+    : null;
 }
