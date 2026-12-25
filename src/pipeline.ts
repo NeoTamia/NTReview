@@ -29,7 +29,7 @@ import {
   type ReviewProvider,
   type SessionMode,
 } from "./provider.ts";
-import { isTestFile, type TraceEntry } from "./snapshot.ts";
+import { isDocFile, isTestFile, type TraceEntry } from "./snapshot.ts";
 import {
   compileIgnore,
   ignorePathspecs,
@@ -324,17 +324,10 @@ export const SESSION_RETRY_DELAYS_MS = [2_000, 10_000];
 
 // Count churn outside common test, documentation and dependency lock files.
 function reviewSize(changes: Map<string, number>): number {
-  let lines = 0;
-  for (const [file, count] of changes) {
-    if (
-      isTestFile(file) ||
-      isLockFile(file) ||
-      /(^|\/)docs?\/|\.(mdx?|rst)$/i.test(file)
-    )
-      continue;
-    lines += count;
-  }
-  return lines;
+  const counted = [...changes].filter(([file]) => !isTestFile(file) && !isLockFile(file));
+  const code = counted.filter(([file]) => !isDocFile(file));
+  // A pull request of documentation only is sized by its documentation.
+  return (code.length ? code : counted).reduce((lines, [, count]) => lines + count, 0);
 }
 
 export async function runReview(options: RunReviewOptions): Promise<ReviewReport> {
@@ -537,7 +530,12 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     const skill = options.skill ?? loadSkill();
     const guidance = {
       skill,
-      extraSkills: (repoConfig?.skills ?? []).map((name) => loadSkill(name)),
+      extraSkills: [
+        ...(repoConfig?.skills ?? []).map((name) => loadSkill(name)),
+        // Documentation and specifications get their own checklist.
+        ...(parsed.files.some(isDocFile) ? [loadSkill("docs")] : []),
+      ],
+      docs: parsed.files.some(isDocFile),
       rules: repoConfig?.rules,
       goal: options.goal,
       maxFindings,

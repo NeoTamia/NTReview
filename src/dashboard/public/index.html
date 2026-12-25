@@ -1566,7 +1566,8 @@ async function renderQueue(epoch) {
     for (const job of data.jobs) {
       const st = QUEUE_STATUS_LABELS[job.status] || [job.status, "gray"];
       const pr = job.repo ? job.repo + (job.number ? " #" + job.number : "") : "-";
-      const kind = job.action === "deep" ? ' <span class="badge badge-blue">deep</span>' : "";
+      const kind = job.action === "deep" ? ' <span class="badge badge-blue">deep</span>'
+        : job.action === "rerun" ? ' <span class="badge badge-blue">relance</span>' : "";
       const mode = job.publish ? ' <span class="badge badge-orange">publication</span>' : "";
       let when = job.finishedAt ? fmtEpoch(job.finishedAt) : "-";
       if (job.nextAttemptAt) when = "prochain essai " + fmtEpoch(job.nextAttemptAt);

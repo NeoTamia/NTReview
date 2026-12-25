@@ -1,4 +1,4 @@
-// Parse signed pull request events and explicit deep-review commands.
+// Parse signed pull request events and the review commands of PR comments.
 // Check the requester’s repository permissions separately before running a review.
 import { createHmac, timingSafeEqual } from "node:crypto";
 
@@ -27,7 +27,9 @@ export type PullRequestEvent = EventTarget &
         baseSha: string;
         draft: boolean;
       }
-    | { action: "deep"; requester: string }
+    // A command from a PR comment: "deep" asks for both models, "rerun" for a
+    // new full review of the current head.
+    | { action: "deep" | "rerun"; requester: string }
   );
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -71,7 +73,23 @@ export function parsePullRequestEvent(payload: unknown): PullRequestEvent | null
   return { ...ref, action, headSha, baseSha, draft: pr?.draft === true };
 }
 
-export function parseDeepComment(payload: unknown): PullRequestEvent | null {
+/** App name a comment mentions to run a command, without the at sign. */
+export const DEFAULT_APP_SLUG = "ntreview";
+
+/**
+ * The command a whole comment holds, case and spacing aside: "/review deep",
+ * "@ntreview deep" or "@ntreview review deep" for a deep review, "/review",
+ * "@ntreview" or "@ntreview review" for a new review. Null otherwise.
+ */
+export function commandOf(body: string, slug = DEFAULT_APP_SLUG): "deep" | "rerun" | null {
+  const text = body.trim().replace(/\s+/g, " ").toLowerCase();
+  const mention = `@${slug.toLowerCase()}`;
+  if (text === "/review deep" || text === `${mention} deep` || text === `${mention} review deep`) return "deep";
+  if (text === "/review" || text === mention || text === `${mention} review`) return "rerun";
+  return null;
+}
+
+export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): PullRequestEvent | null {
   if (typeof payload !== "object" || payload === null) return null;
   const record = payload as Record<string, unknown>;
   const issue = record.issue as { number?: unknown; pull_request?: unknown };
@@ -81,12 +99,12 @@ export function parseDeepComment(payload: unknown): PullRequestEvent | null {
     record.action !== "created" ||
     !issue?.pull_request ||
     typeof comment?.body !== "string" ||
-    comment.body.trim() !== "/review deep" ||
+    !commandOf(comment.body, slug) ||
     comment.user?.type !== "User" ||
     typeof requester !== "string" ||
     !requester
   )
     return null;
   const ref = target(record, issue.number);
-  return ref ? { ...ref, action: "deep", requester } : null;
+  return ref ? { ...ref, action: commandOf(comment.body, slug)!, requester } : null;
 }

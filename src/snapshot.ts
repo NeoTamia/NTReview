@@ -38,6 +38,11 @@ export const DEFAULT_LIMITS: InspectLimits = {
   maxPathLength: 200,
 };
 
+/** Documentation or specification: a docs directory, Markdown, reStructuredText or AsciiDoc. */
+export function isDocFile(path: string): boolean {
+  return /(^|\/)docs?\//i.test(path) || /\.(mdx?|markdown|rst|adoc)$/i.test(path);
+}
+
 export function isTestFile(path: string): boolean {
   return (
     /(^|\/)(tests?|__tests__)(\/|$)/i.test(path) ||

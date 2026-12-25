@@ -9,7 +9,8 @@ import { once } from "node:events";
 import { configFromEnv, createWebhookServer, publishesTo, type WebhookConfig } from "../src/github/server.ts";
 import { WebhookQueue } from "../src/github/queue.ts";
 import {
-  parseDeepComment,
+  commandOf,
+  parseCommentCommand,
   parsePullRequestEvent,
   verifySignature,
   type PullRequestEvent,
@@ -271,7 +272,28 @@ test("only an exact new command from a human on a PR is accepted", () => {
     { repository: { full_name: "octo/.." } },
     { installation: null },
   ])
-    expect(parseDeepComment({ ...deepPayload, ...override })).toBeNull();
+    expect(parseCommentCommand({ ...deepPayload, ...override })).toBeNull();
+});
+
+test("a comment that is only a command mentioning the app, or /review, asks for a review", () => {
+  for (const [body, command] of [
+    ["/review deep", "deep"], ["@ntreview deep", "deep"], ["@NTReview  review\ndeep ", "deep"],
+    ["/review", "rerun"], ["@ntreview", "rerun"], [" @ntreview review ", "rerun"],
+    ["@ntreview please review", null], ["@other review", null], ["hi @ntreview", null], ["/reviews", null],
+  ] as const) {
+    expect(commandOf(body)).toBe(command);
+    const event = parseCommentCommand({ ...deepPayload, comment: { ...deepPayload.comment, body } });
+    expect(event?.action ?? null).toBe(command);
+  }
+  expect(commandOf("@my-reviewer review", "my-reviewer")).toBe("rerun");
+  expect(commandOf("@ntreview review", "my-reviewer")).toBeNull();
+});
+
+test("the app name of the command comes from NTREVIEW_GITHUB_APP_SLUG", async () => {
+  const env = { NTREVIEW_WEBHOOK_SECRET: "s", NTREVIEW_GITHUB_APP_ID: "1", NTREVIEW_GITHUB_PRIVATE_KEY: "k" };
+  expect((await configFromEnv(env)).appSlug).toBe("ntreview");
+  expect((await configFromEnv({ ...env, NTREVIEW_GITHUB_APP_SLUG: "my-reviewer" })).appSlug).toBe("my-reviewer");
+  await expect(configFromEnv({ ...env, NTREVIEW_GITHUB_APP_SLUG: "a b" })).rejects.toThrow("NTREVIEW_GITHUB_APP_SLUG");
 });
 
 test("dispatches a signed issue_comment command into the queue", async () => {
@@ -323,7 +345,7 @@ test("serve rejects invalid quotas before receiving any delivery", async () => {
 
 test("shutdown drains the current job before releasing the SQLite lock", async () => {
   const inspect = inspectQueue();
-  inspect.enqueue("blocked", parseDeepComment(deepPayload)!, false);
+  inspect.enqueue("blocked", parseCommentCommand(deepPayload)!, false);
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const server = createWebhookServer(config, {

@@ -16,7 +16,7 @@ export interface JobView {
   id: number;
   repo: string | null;
   number: number | null;
-  action: "opened" | "synchronize" | "ready_for_review" | "deep" | null;
+  action: "opened" | "synchronize" | "ready_for_review" | "deep" | "rerun" | null;
   headSha: string | null;
   publish: boolean;
   status: JobStatus;
@@ -46,7 +46,7 @@ export interface QueueView {
 }
 
 const STATUSES: JobStatus[] = ["pending", "running", "publishing", "done", "dead", "quota_wait", "cancelled"];
-const ACTIONS = new Set(["opened", "synchronize", "ready_for_review", "deep"]);
+const ACTIONS = new Set(["opened", "synchronize", "ready_for_review", "deep", "rerun"]);
 const LABEL = /^[a-z0-9_:.-]{1,64}$/;
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 

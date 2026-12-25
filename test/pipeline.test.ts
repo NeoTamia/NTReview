@@ -482,6 +482,33 @@ describe("selective second pass", () => {
     }
   });
 
+  test("a pull request of documentation only is sized by it and reviewed with the docs checklist", async () => {
+    for (const size of [299, 300]) {
+      const { dir, base, head } = await makeRepo({}, {
+        "specs/spec.md": "rule\n".repeat(size - 50),
+        "docs/guide.rst": "line\n".repeat(50),
+        "spec.test.ts": "padding\n".repeat(400),
+        "bun.lock": "padding\n".repeat(400),
+      });
+      const provider = new FakeProvider();
+      const result = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+      expect(result.review.routing).toMatchObject({ changedLines: size, secondPass: size === 300 ? "complex" : null });
+      expect(provider.requests[0]!.prompt).toContain("Documentation and specification files (Markdown");
+      expect(provider.requests[0]!.prompt).toContain("a statement that contradicts another one");
+    }
+    // Code beside the documentation: the checklist is there, the size is the code's.
+    const { dir, base, head } = await makeRepo({}, { "a.ts": "x\n".repeat(10), "README.md": "y\n".repeat(400) });
+    const provider = new FakeProvider();
+    const result = await runReview({ repo: dir, base, head, providerFactory: () => provider });
+    expect(result.review.routing.changedLines).toBe(10);
+    expect(provider.requests[0]!.prompt).toContain("Documentation and specification files (Markdown");
+    // Code alone: no checklist.
+    const code = await makeRepo({}, { "a.ts": "x\n" });
+    const alone = new FakeProvider();
+    await runReview({ repo: code.dir, base: code.base, head: code.head, providerFactory: () => alone });
+    expect(alone.requests[0]!.prompt).not.toContain("Documentation and specification files");
+  });
+
   test("deletion-only diffs report size but have no reviewable anchors", async () => {
     const { dir, base, head } = await makeRepo({ "old.ts": "gone\n".repeat(300) }, {});
     const provider = new FakeProvider();
