@@ -625,17 +625,20 @@ describe("requested changes over successive heads", () => {
     const h = await harness({ publish: true, report, prData: data });
     h.deps.appLogin = "ntreview[bot]";
     await at(h, data, HEAD);
-    for (const partial of [
+    for (const [index, partial] of [
       (r: ReviewReport) => { r.diff.deferred = ["src/other.ts"]; },
       (r: ReviewReport) => { r.review.droppedByCap = 2; },
       (r: ReviewReport) => { r.review.routing.secondPassSkipped = "plan:deep_cutoff"; },
       (r: ReviewReport) => { r.verification.verdicts = [{ file: "a", line: 1, verdict: "unverified", reason: "r" }]; },
       (r: ReviewReport) => { r.review.passes = []; },
-    ]) {
+      // Reported by review: a submission set aside as invalid was never verified.
+      (r: ReviewReport) => { r.review.invalid = [{ error: "Not an added line of the diff: a.ts:9" }]; },
+    ].entries()) {
       const next = full(cannedReport({ findings: [] }));
       partial(next);
       h.deps.runReview = async () => next;
-      await at(h, data, "e".repeat(39) + String(h.comments.length));
+      // Reported by review: each case reviews a head of its own.
+      expect((await at(h, data, String(index).repeat(40))).status).not.toBe("skipped");
       expect(h.dismissed).toEqual([]);
     }
   });
@@ -649,6 +652,15 @@ describe("requested changes over successive heads", () => {
     expect(h.comments[0]).toMatchObject({ event: "COMMENT" });
     expect((await at(h, data, "b".repeat(40))).status).toBe("ok");
     expect(h.comments).toHaveLength(1);
+  });
+
+  test("with new requests turned off, a full review still dismisses the earlier ones", async () => {
+    const reviews = [{ id: 1, state: "CHANGES_REQUESTED", user: { login: "ntreview[bot]" } }];
+    const h = await harness({ publish: true, report: full(cannedReport({ findings: [] })), reviews });
+    h.deps.appLogin = "ntreview[bot]";
+    h.deps.requestChanges = false;
+    await reviewPullRequest(h.deps, REF);
+    expect(h.dismissed.map((d) => d.review_id)).toEqual([1]);
   });
 
   test("on the app's own pull request, the refused request for changes is sent as a comment", async () => {

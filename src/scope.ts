@@ -147,12 +147,15 @@ async function compare(input: IncrementalInput): Promise<IncrementalPlan> {
     if (verdict === "confirm" || verdict === "compatibility") return 0;
     return verdict === undefined ? 1 : verdict === "unverified" ? 2 : 3;
   };
+  // The verifier's severity of a confirmed finding replaces the reviewer's.
+  const verified = new Map(previous.findings.map((f) => [`${f.file}:${f.line}`, f.severity]));
   const prior: Finding[] = [];
   for (const { file, line, problem, example, suggestion, fix_code, severity } of previous.review.candidates) {
+    const kept = verified.get(`${file}:${line}`) ?? severity;
     const parsed = parseFinding({
       file, line, problem, example, suggestion,
       ...(fix_code !== undefined ? { fix_code } : {}),
-      ...(severity !== undefined ? { severity } : {}),
+      ...(kept !== undefined ? { severity: kept } : {}),
     });
     if (!parsed.ok) return full("invalid_report");
     prior.push(parsed.value);

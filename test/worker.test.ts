@@ -170,7 +170,7 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   const finding = {
     file: "a.ts", line: 1, problem: "Wrong letter", example: "a() returns a", suggestion: "Return b",
   };
-  const { repo, head, reviews, replies, tokens, mints, push } = await setup(true, finding);
+  const { repo, head, reviews, replies, tokens, mints, push, requests } = await setup(true, finding);
   const state = new ReviewStore(join(dir, "state.json"));
   const unprocessable: Reply = [422, { message: "Unprocessable Entity", errors: ["Line could not be resolved"] }];
 
@@ -178,6 +178,8 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   replies.push(unprocessable, unprocessable);
   const refused = await push("d1", head);
   expect(refused.log).toContain("dead (publication refused by GitHub, http_4xx)");
+  // A publishing job asks GitHub who the app is, to dismiss only its own requests.
+  expect(requests).toContain("GET /app");
   expect(refused.job).toMatchObject({ status: "dead", error: "publication_refused:http_4xx:422", canRetry: true });
   expect(reviews.map((r) => "comments" in r)).toEqual([true, false]);
   // A token lasts one hour: the calls after the review use a second one.

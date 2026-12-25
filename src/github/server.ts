@@ -304,10 +304,9 @@ async function defaultHandleJob(
       store,
       cacheDir: config.cacheDir,
       publish: effectivePublish,
-      // Only a review that may request changes or dismiss them needs it.
-      ...(effectivePublish && config.requestChanges !== false
-        ? { appLogin: await appLogin(config.appId, config.privateKeyPem) }
-        : {}),
+      // A publishing review may request changes or dismiss earlier ones, even
+      // with new requests turned off.
+      ...(effectivePublish ? { appLogin: await appLogin(config.appId, config.privateKeyPem) } : {}),
       requestChanges: config.requestChanges !== false,
       reviewOptions: {
         model: config.model,

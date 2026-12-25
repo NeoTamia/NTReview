@@ -305,6 +305,18 @@ describe("incremental reviews", () => {
     expect(second.report.findings).toHaveLength(3);
   });
 
+  test("a carried finding keeps the severity its verifier gave", async () => {
+    // Reported by review: the carry read the reviewer's severity from the candidates.
+    const { dir, base, first, previousReport } = await firstReview();
+    for (const candidate of previousReport.review.candidates) candidate.severity = "minor";
+    previousReport.findings = previousReport.findings.map((f) => ({ ...f, severity: f.file === A ? "critical" : f.severity }));
+    const head = await commit(dir, { "src/c.ts": "c\n" });
+    const { report } = await review({ repo: dir, base, head, previousReport }, { review: () => [], verify: CONFIRM });
+    expect(report.incremental?.previousHead).toBe(first);
+    expect(report.findings.find((f) => f.file === A)?.severity).toBe("critical");
+    expect(report.findings.find((f) => f.file !== A)?.severity).toBe("minor");
+  });
+
   test("a finding fixed elsewhere or on its own line does not survive", async () => {
     const { dir, base, previousReport } = await firstReview();
     const head = await commit(dir, { [B]: lines("b").replace("b3", "fixed") });

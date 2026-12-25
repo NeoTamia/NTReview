@@ -85,7 +85,7 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | `NTREVIEW_PUBLISH` | Seule la valeur `1` active la publication, voir [les réserves](#avant-dactiver-la-publication) |
 | `NTREVIEW_PUBLISH_REPOS` | **Obligatoire avec `NTREVIEW_PUBLISH=1`** : dépôts qui publient (`organisation/dépôt`, séparés par des virgules, sans tenir compte de la casse), ou `*` pour tous les dépôts où l’app est installée. Les autres restent en dry-run. Sans cette variable, le démarrage échoue : une ligne perdue ou mal orthographiée n’ouvre jamais la publication à toute l’installation. Une valeur invalide bloque aussi le démarrage |
 
-**Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR. Son texte nomme les fichiers non relus, voir [les réserves](#avant-dactiver-la-publication).
+**Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review, sans approbation : elle demande des modifications tant qu’une alerte confirmée reste présente, voir [Texte publié](#texte-publié), et reste un commentaire sinon. Son texte nomme les fichiers non relus, voir [les réserves](#avant-dactiver-la-publication).
 
 ### Texte publié
 
