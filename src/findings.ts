@@ -7,6 +7,11 @@ export interface Finding {
   problem: string;
   example: string;
   suggestion: string;
+  /**
+   * Code of the fix alone, shown in a fenced block. Empty when the fix is not
+   * code; missing from reports written before the field.
+   */
+  fix_code?: string;
 }
 
 export type VerdictEvidence = "direct" | "unverified";
@@ -26,7 +31,7 @@ export interface Verdict {
  * finding can lose a real bug. The review text shown on GitHub is cut at
  * twice these lengths (github/review-text.ts); the report keeps every word.
  */
-export const TARGET_LENGTH = { problem: 300, example: 200, suggestion: 300, verification: 250 } as const;
+export const TARGET_LENGTH = { problem: 300, example: 200, suggestion: 150, verification: 250 } as const;
 
 export const findingInputSchema = {
   type: "object",
@@ -45,11 +50,16 @@ export const findingInputSchema = {
     },
     suggestion: {
       type: "string",
-      description: "The smallest compatible fix, code first, always in `inline code` or a fenced block, " +
-        `then at most one short sentence, at most ${TARGET_LENGTH.suggestion} characters.`,
+      description: `The smallest compatible fix in one short sentence, at most ${TARGET_LENGTH.suggestion} ` +
+        "characters, without its code: the code goes in fix_code.",
+    },
+    fix_code: {
+      type: "string",
+      description: "The code of the fix alone, as it should read in the file: a few lines, no backticks, " +
+        "no fence, no prose. An empty string when the fix is not code.",
     },
   },
-  required: ["file", "line", "problem", "example", "suggestion"],
+  required: ["file", "line", "problem", "example", "suggestion", "fix_code"],
   additionalProperties: false,
 } as const;
 
@@ -139,8 +149,13 @@ export function parseFinding(raw: unknown): Result<Finding> {
     return { ok: false, error: "finding must be an object" };
   }
   const record = raw as Record<string, unknown>;
-  const keysError = exactKeys(record, ["file", "line", "problem", "example", "suggestion"]);
+  const keysError = exactKeys(record, ["file", "line", "problem", "example", "suggestion"], ["fix_code"]);
   if (keysError) return { ok: false, error: keysError };
+  const code = record.fix_code;
+  if (code !== undefined && typeof code !== "string") return { ok: false, error: "fix_code must be a string" };
+  if (typeof code === "string" && code.length > MAX_TEXT) {
+    return { ok: false, error: `fix_code exceeds ${MAX_TEXT} characters: shorten it and submit again` };
+  }
   for (const [field, max] of [
     ["file", MAX_FILE],
     ["problem", MAX_TEXT],
@@ -160,8 +175,42 @@ export function parseFinding(raw: unknown): Result<Finding> {
       problem: text(record.problem),
       example: text(record.example),
       suggestion: text(record.suggestion),
+      ...(typeof code === "string" && unwrapCode(code) ? { fix_code: unwrapCode(code) } : {}),
     },
   };
+}
+
+/**
+ * Code with "\n" line breaks, without blank lines around it, nor the fence or
+ * the backticks a model may wrap it in anyway. Indentation is kept.
+ */
+export function unwrapCode(code: string): string {
+  let out = code.replace(/\r\n?/g, "\n").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+  const fenced = out.match(/^[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$/);
+  if (fenced) out = fenced[2]!.replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+  const span = out.match(/^`([^`\n]+)`$/);
+  return dedent(span ? span[1]! : out);
+}
+
+/**
+ * Code without the indentation its lines share. Code copied from inside a
+ * function often has its first line trimmed and the others not: those lose
+ * the indentation they share, so the closing brace lines up with the first.
+ */
+function dedent(code: string): string {
+  const lines = code.split("\n");
+  const indent = (some: string[]) => {
+    const used = some.filter((line) => line.trim()).map((line) => line.match(/^[ \t]*/)![0]);
+    if (!used.length) return "";
+    let common = used[0]!;
+    for (const prefix of used) while (!prefix.startsWith(common)) common = common.slice(0, -1);
+    return common;
+  };
+  const strip = (line: string, prefix: string) => line.startsWith(prefix) ? line.slice(prefix.length) : line;
+  const all = indent(lines);
+  if (all) return lines.map((line) => strip(line, all)).join("\n");
+  const rest = indent(lines.slice(1));
+  return rest ? [lines[0]!, ...lines.slice(1).map((line) => strip(line, rest))].join("\n") : code;
 }
 
 export function parseVerdict(raw: unknown): Result<Verdict> {

@@ -574,6 +574,7 @@ describe("seeded fuzz of everything published", () => {
         file: next() < 0.5 ? `src/f${k}.ts` : pick(PATHS, 8) || "a",
         line: 1 + Math.floor(next() * 500),
         problem: pick(PARTS, 14), example: pick(PARTS, 10), suggestion: pick(PARTS, 10),
+        ...(next() < 0.6 ? { fix_code: pick(PARTS, 10) } : {}),
         verification: next() < 0.2 ? "" : pick(PARTS, 10),
       }));
       const incremental = next() < 0.3;
@@ -641,7 +642,7 @@ describe("tables that a long dash could make", () => {
   });
 
   test("targeted fuzz: a header row of spans holding pipes over a delimiter row of mixed dashes", () => {
-    let seed = 974;
+    let seed = 20261225;
     const next = () => {
       seed = (seed + 0x6d2b79f5) | 0;
       let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
@@ -748,5 +749,43 @@ describe("a fix written as bare code", () => {
     const comment = formatComment({ ...realistic, suggestion: "notify(@alice);" });
     expect(new MarkdownIt().render(comment)).toContain("<pre><code");
     expect(comment).toContain("```ts\nnotify(@alice);\n```");
+  });
+});
+
+describe("the code of a fix, in its own field", () => {
+  const floor = "const base = Math.floor(totalCents / parts);";
+
+  test("is always a block labelled from the file, after the sentence", () => {
+    const comment = formatComment({ ...realistic, file: "src/money.ts", suggestion: "Floor the base share.", fix_code: floor });
+    expect(comment).toContain("Fix: Floor the base share.\n```ts\n" + floor + "\n```\n\n<details>");
+    expect(new MarkdownIt().render(comment)).toContain('<pre><code class="language-ts">' + floor);
+  });
+
+  test("keeps its indentation and the backticks it holds, byte for byte", () => {
+    const code = "if (a) {\n  return `${x}`;\n}\n```\nafter";
+    const comment = formatComment({ ...realistic, suggestion: "s", fix_code: code });
+    const html = new MarkdownIt().render(comment);
+    expect(html).toContain("<pre><code class=\"language-ts\">if (a) {\n  return `${x}`;\n}\n```\nafter\n</code></pre>");
+  });
+
+  test("keeps mentions, links and HTML inert", () => {
+    const code = "notify(@alice); // see #12 https://example.com <img src=x>";
+    const html = new MarkdownIt({ html: true, linkify: true }).render(
+      formatComment({ ...realistic, suggestion: "s", fix_code: code }),
+    );
+    expect(html).toContain("<pre><code class=\"language-ts\">notify(@alice); // see #12 https://example.com &lt;img src=x&gt;");
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<a ");
+  });
+
+  test("is left out whole past the code limit, never cut", () => {
+    const code = "x();\n".repeat(CODE_LENGTH);
+    const comment = formatComment({ ...realistic, suggestion: "Call x.", fix_code: code });
+    expect(comment).toContain(`Fix: Call x. ${CUT_NOTE}\n\n<details>`);
+    expect(comment).not.toContain("x();");
+  });
+
+  test("a finding without it shows the suggestion as before", () => {
+    expect(formatComment({ ...realistic, fix_code: "" })).toBe(formatComment(realistic));
   });
 });
