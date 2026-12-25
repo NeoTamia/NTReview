@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import type { Octokit } from "@octokit/rest";
 import { gitEnv, survivingLines } from "../git.ts";
 import { runReview, type ReviewErrorCode, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
-import { formatComment, reviewBody } from "./review-text.ts";
+import { formatComment, reviewBody, reviewedInFull } from "./review-text.ts";
 import type { ReviewStore } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
@@ -130,28 +130,29 @@ async function publishedOn(mirror: string, from: string, to: string, lines: stri
   }
 }
 
+type Target = { owner: string; repo: string; pull_number: number };
+
+/** Ids of the app's requests for changes still in force, or null when GitHub cannot list them. */
+async function changeRequests(github: Octokit, target: Target, login: string): Promise<number[] | null> {
+  try {
+    const reviews = await github.paginate(github.pulls.listReviews, { ...target, per_page: 100 });
+    return reviews.filter((r) => r.state === "CHANGES_REQUESTED" && r.user?.login === login).map((r) => r.id);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Dismiss the requests for changes of the app on a pull request. A failure is
  * left for the next review: it changes nothing posted.
  */
-async function dismissChangeRequests(
-  github: Octokit,
-  target: { owner: string; repo: string; pull_number: number },
-  login: string,
-  head: string,
-): Promise<void> {
-  try {
-    const reviews = await github.paginate(github.pulls.listReviews, { ...target, per_page: 100 });
-    for (const review of reviews) {
-      if (review.state !== "CHANGES_REQUESTED" || review.user?.login !== login) continue;
-      await github.pulls.dismissReview({
-        ...target,
-        review_id: review.id,
-        message: `No confirmed issue remains at ${head}.`,
-      });
+async function dismissChangeRequests(github: Octokit, target: Target, login: string, head: string): Promise<void> {
+  for (const review_id of (await changeRequests(github, target, login)) ?? []) {
+    try {
+      await github.pulls.dismissReview({ ...target, review_id, message: `No confirmed issue remains at ${head}.` });
+    } catch {
+      // Retried by the next review of the pull request.
     }
-  } catch {
-    // Retried by the next review of the pull request.
   }
 }
 
@@ -296,8 +297,17 @@ export async function reviewPullRequest(
   // missing, nor when no model read anything (deleted or ignored files only).
   const said = !uncertain && report.review.passes.length > 0 && (command || !previous?.publish);
   const notice = fresh.length === 0 && (said || (report.diff.deferred?.length ?? 0) > 0);
+  // Confirmed findings remain, new or reported earlier: changes are requested.
+  const blocking = deps.requestChanges !== false && report.findings.length > 0;
+  // No new finding, but the app holds no change request any more (dismissed,
+  // or an earlier head left the finding unverified): a short review asks again.
+  let reissue = false;
+  if (deps.publish && blocking && fresh.length === 0 && !notice && !uncertain && deps.appLogin) {
+    reissue = (await changeRequests(github, target, deps.appLogin))?.length === 0;
+  }
   let inline = fresh.length > 0;
-  if (deps.publish && (fresh.length > 0 || notice)) {
+  let event: "REQUEST_CHANGES" | "COMMENT" = blocking ? "REQUEST_CHANGES" : "COMMENT";
+  if (deps.publish && (fresh.length > 0 || notice || reissue)) {
     // Persist the intent to publish BEFORE the API call. If the process
     // crashes here, recovery will not blindly repost.
     deps.beforePublish?.(headSha, baseSha);
@@ -312,8 +322,7 @@ export async function reviewPullRequest(
       github.pulls.createReview({
         ...target,
         commit_id: headSha,
-        // Confirmed findings remain, new or reported earlier: changes are requested.
-        event: deps.requestChanges !== false && report.findings.length > 0 ? "REQUEST_CHANGES" : "COMMENT",
+        event,
         body: reviewBody(report, fresh, { inline, repository }),
         ...(inline
           ? {
@@ -333,9 +342,24 @@ export async function reviewPullRequest(
         // GitHub validates a review as a whole: after a 422, nothing was
         // posted. The usual cause is an inline comment GitHub cannot place, so
         // the findings are sent once more in the body, without inline comment.
-        if (!inline || httpStatus(error) !== 422) throw error;
-        inline = false;
-        await createReview();
+        // GitHub refuses a request for changes on the app's own pull request:
+        // the review is sent once more as a comment, and that is the only case
+        // of a third call.
+        const own = (e: unknown) =>
+          httpStatus(e) === 422 && event === "REQUEST_CHANGES" && /own pull request/i.test(String((e as Error)?.message));
+        if (own(error)) {
+          event = "COMMENT";
+        } else {
+          if (!inline || httpStatus(error) !== 422) throw error;
+          inline = false;
+        }
+        try {
+          await createReview();
+        } catch (again) {
+          if (!own(again)) throw again;
+          event = "COMMENT";
+          await createReview();
+        }
       }
     } catch (error) {
       // GitHub refused the request, so nothing was posted. Any other failure
@@ -352,12 +376,6 @@ export async function reviewPullRequest(
     }
   }
   if (deps.publish) for (const f of fresh) posted.add(anchor(f));
-  // No confirmed finding remains at this head: the app's requests for changes
-  // no longer hold. Each is dismissed, since GitHub would count an older one
-  // again once a newer one is gone.
-  if (deps.publish && deps.appLogin && report.findings.length === 0) {
-    await dismissChangeRequests(github, target, deps.appLogin, headSha);
-  }
   await deps.store.set(
     fullName,
     ref.number,
@@ -370,10 +388,17 @@ export async function reviewPullRequest(
       (!report.review.routing.secondPassSkipped && (deep || report.review.passes.length > 1)),
     [...posted],
   );
+  // No confirmed finding remains at a head reviewed in full: the app's
+  // requests for changes no longer hold. Each is dismissed, since GitHub would
+  // count an older one again once a newer one is gone. After store.set: a slow
+  // call must not hold the pending publication.
+  if (deps.publish && deps.appLogin && report.findings.length === 0 && reviewedInFull(report)) {
+    await dismissChangeRequests(github, target, deps.appLogin, headSha);
+  }
   if (!deps.publish) {
     return { status: "dry-run", report };
   }
-  if (notice) {
+  if (notice || reissue) {
     return { status: "published", reason: "no new confirmed finding", report, comments: [] };
   }
   if (!fresh.length) return { status: "ok", reason: "no confirmed finding to publish", report };

@@ -505,29 +505,48 @@ function plural(count: number, one: string, many = one + "s"): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-/** First line of the body: how many issues this review posts. */
 /** Label of a severity, from the trusted enum only: never model text. */
 const SEVERITY_LABEL: Record<Severity, string> = { critical: "Critical", major: "Major", minor: "Minor" };
-const severityOf = (f: Finding): string | undefined => f.severity ? SEVERITY_LABEL[f.severity] : undefined;
+const severityOf = (f: Finding): string | undefined =>
+  f.severity && Object.hasOwn(SEVERITY_LABEL, f.severity) ? SEVERITY_LABEL[f.severity] : undefined;
+
+/**
+ * Whether the review read and settled everything it was given: a model ran,
+ * no file was deferred, no candidate was left past the verification cap or
+ * unverified, no verification failed and no planned second pass was skipped.
+ * Lock files left out of an oversized diff do not count: no review reads them.
+ */
+export function reviewedInFull(report: ReviewReport): boolean {
+  const review = report.review;
+  return (review?.passes?.length ?? 0) > 0 &&
+    !(report.diff?.deferred?.length) &&
+    !review?.droppedByCap &&
+    !review?.routing?.secondPassSkipped &&
+    !(report.verification?.errors?.length) &&
+    !(report.verification?.verdicts ?? []).some((v) => v.verdict === "unverified");
+}
 
 /**
  * Risk of merging, from the confirmed findings still present (new or reported
  * earlier): High with a critical one, Moderate with a major one or one of an
- * older report without severity, Low otherwise.
+ * older report without severity, Low otherwise. Without a finding, a review
+ * that did not settle everything cannot say the risk is low.
  */
-export function riskOf(report: ReviewReport): "High" | "Moderate" | "Low" {
-  const all = report.findings ?? [];
+export function riskOf(report: ReviewReport, listed: Finding[] = []): "High" | "Moderate" | "Low" | "Unknown" {
+  const all = [...(report.findings ?? []), ...listed];
   if (all.some((f) => f.severity === "critical")) return "High";
   if (all.some((f) => f.severity !== "minor")) return "Moderate";
-  return "Low";
+  return all.length || reviewedInFull(report) ? "Low" : "Unknown";
 }
 
+/** First line of the body: how many issues this review posts, and the risk. */
 function verdictLine(report: ReviewReport, findings: Finding[]): string {
   const shown = new Set(findings.map((f) => `${f.file}:${f.line}`));
   const posted = (report.findings ?? []).filter((f) => !shown.has(`${f.file}:${f.line}`)).length;
   const fresh = posted ? "new confirmed issue" : "confirmed issue";
   const count = findings.length ? `**${plural(findings.length, fresh)}**` : `**No ${fresh}**`;
-  const risk = `Risk: ${riskOf(report)}`;
+  const level = riskOf(report, findings);
+  const risk = `Risk: ${level}${level === "Unknown" ? " (partial review)" : ""}`;
   return posted ? `${count} (${posted} reported earlier) · ${risk}` : `${count} · ${risk}`;
 }
 

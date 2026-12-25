@@ -858,6 +858,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       report.verification.attempted++;
       const reviewed: ReviewedFinding = {
         ...finding,
+        // The verifier, who reproduced the defect, has the last word on its severity.
+        ...(value.severity ? { severity: value.severity } : {}),
         verification: value.reason,
         ...(known.has(finding) ? { carriedFrom: report.incremental!.previousHead } : {}),
       };
