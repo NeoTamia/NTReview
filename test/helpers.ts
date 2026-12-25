@@ -74,6 +74,8 @@ export interface FakeBehavior {
   review?: (req: ProviderSessionRequest) => unknown[] | Error;
   verify?: (req: ProviderSessionRequest) => unknown[] | Error;
   onSession?: (req: ProviderSessionRequest) => void | Promise<void>;
+  /** Sandboxed runs the session reports (verify mode). */
+  runs?: (req: ProviderSessionRequest) => unknown[];
 }
 
 /** Offline provider: returns canned submissions or throws a canned error. */
@@ -89,7 +91,8 @@ export class FakeProvider implements ReviewProvider {
     if (req.signal.aborted) throw new Error("session aborted");
     const out = req.mode === "review" ? this.behavior.review?.(req) : this.behavior.verify?.(req);
     if (out instanceof Error) throw out;
-    return { model: req.model, submissions: out ?? [], trace: [] };
+    const runs = this.behavior.runs?.(req);
+    return { model: req.model, submissions: out ?? [], trace: [], ...(runs ? { runs } : {}) };
   }
 }
 

@@ -19,6 +19,11 @@ deepseek:
 # Ne peut que réduire le plafond global (--max-findings, 5 par défaut).
 max_findings: 5
 
+# Laisse GLM exécuter de courts scripts sur la révision, dans un bac à sable
+# (README, « Exécution en bac à sable »). Demande un runner sur l’hôte, jamais
+# pour une PR venant d’un fork.
+execution: false
+
 # Listes de contrôle intégrées à NTReview : java, kotlin, typescript, minecraft.
 skills: [java, minecraft]
 

@@ -1,6 +1,7 @@
 import { metering, QuotaExceededError } from "../src/metering.ts";
 import { usageFromAcp, UsageMonitor } from "../src/usage.ts";
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runReview } from "../src/pipeline.ts";
@@ -726,3 +727,52 @@ describe("stable codes of a failed review", () => {
   });
 });
 
+
+describe("sandboxed execution", () => {
+  const access = { socket: "/run/ntreview.sock", token: "t".repeat(40), key: "o/r#1:job-1" };
+  const confirm = () => [{ file: "src/limits.ts", line: 2, verdict: "confirm", reason: "ran it", evidence: "direct" }];
+
+  async function run(config: string | null, execution?: { access: typeof access; force?: boolean }) {
+    const head = { ...LIMITS_HEAD, ...(config !== null ? { ".ntreview.yml": config } : {}) };
+    const { dir, base, head: sha } = await makeRepo({ ...LIMITS_BASE, ...(config !== null ? { ".ntreview.yml": config } : {}) }, head);
+    const seen: { prompt: string; execution: string | null }[] = [];
+    const provider = new FakeProvider({
+      review: () => [VALID_FINDING],
+      verify: confirm,
+      runs: () => [{ language: "python", exitCode: 0 }, { language: "python", exitCode: 1 }],
+      onSession: async (req) => {
+        if (req.mode !== "verify") return;
+        const file = join(req.workDir, "execution.json");
+        seen.push({ prompt: req.prompt, execution: existsSync(file) ? await readFile(file, "utf8") : null });
+      },
+    });
+    const report = await runReview({ repo: dir, base, head: sha, providerFactory: () => provider, ...(execution ? { execution } : {}) });
+    return { report, seen };
+  }
+
+  test("a repository opts in from its base branch, and the verifier gets the runner and the tool", async () => {
+    const on = await run("version: 1\nexecution: true\n", { access });
+    expect(on.report.status).toBe("ok");
+    expect(JSON.parse(on.seen[0]!.execution!)).toEqual(access);
+    expect(on.seen[0]!.prompt).toContain("ntreview__run_code");
+    expect(on.report.verification.runs).toBe(2);
+  });
+
+  test("no runner, no opt-in, or an opt-out: no execution", async () => {
+    for (const [config, execution] of [
+      ["version: 1\nexecution: true\n", undefined],
+      [null, { access }],
+      ["version: 1\nexecution: false\n", { access }],
+    ] as const) {
+      const { report, seen } = await run(config, execution);
+      expect(seen[0]!.execution).toBeNull();
+      expect(seen[0]!.prompt).not.toContain("ntreview__run_code");
+      expect(report.verification.runs).toBeUndefined();
+    }
+  });
+
+  test("the local CLI forces it without a repository setting", async () => {
+    const { seen } = await run(null, { access, force: true });
+    expect(seen[0]!.execution).not.toBeNull();
+  });
+});

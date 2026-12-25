@@ -298,6 +298,24 @@ test("a comment that is only a command mentioning the app, or /review, asks for 
   expect(commandOf("@ntreview review", "my-reviewer")).toBeNull();
 });
 
+test("the runner is set by its socket and token file together", async () => {
+  const env = { NTREVIEW_WEBHOOK_SECRET: "s", NTREVIEW_GITHUB_APP_ID: "1", NTREVIEW_GITHUB_PRIVATE_KEY: "k" };
+  expect((await configFromEnv(env)).runner).toBeUndefined();
+  const dir = mkdtempSync(join(tmpdir(), "ntreview-runner-env-"));
+  try {
+    const tokenFile = join(dir, "token");
+    await Bun.write(tokenFile, "a".repeat(64) + "\n");
+    expect((await configFromEnv({ ...env, NTREVIEW_RUNNER_SOCKET: "/r.sock", NTREVIEW_RUNNER_TOKEN_FILE: tokenFile })).runner)
+      .toEqual({ socket: "/r.sock", token: "a".repeat(64) });
+    await expect(configFromEnv({ ...env, NTREVIEW_RUNNER_SOCKET: "/r.sock" })).rejects.toThrow("go together");
+    await Bun.write(tokenFile, "short");
+    await expect(configFromEnv({ ...env, NTREVIEW_RUNNER_SOCKET: "/r.sock", NTREVIEW_RUNNER_TOKEN_FILE: tokenFile }))
+      .rejects.toThrow("at least 32");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the app name of the command comes from NTREVIEW_GITHUB_APP_SLUG", async () => {
   const env = { NTREVIEW_WEBHOOK_SECRET: "s", NTREVIEW_GITHUB_APP_ID: "1", NTREVIEW_GITHUB_PRIVATE_KEY: "k" };
   expect((await configFromEnv(env)).appSlug).toBe("ntreview");

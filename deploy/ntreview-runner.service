@@ -1,0 +1,18 @@
+[Unit]
+Description=NTReview runner of sandboxed verifier scripts (sbx microVMs)
+After=network.target
+
+[Service]
+Type=simple
+UMask=0077
+WorkingDirectory=%h/Dev/NeoTamia/NTReview
+# Never the .env of the webhook: the runner holds no GitHub or Vibe secret.
+Environment=NTREVIEW_RUNNER_BACKEND=sbx
+Environment=NTREVIEW_RUNNER_TEMPLATE=ntreview-runner:1
+ExecStart=/usr/bin/env bun --no-env-file src/cli.ts runner
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

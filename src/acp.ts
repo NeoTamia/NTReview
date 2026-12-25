@@ -392,6 +392,7 @@ export class VibeAcpProvider implements ReviewProvider {
       }
       const submissions = await readJsonl(join(req.workDir, "submissions.jsonl"));
       const trace = (await readJsonl(join(req.workDir, "trace.jsonl"))) as TraceEntry[];
+      const runs = await readJsonl(join(req.workDir, "runs.jsonl"));
       if (req.mode === "review") {
         if (!submissions.length) throw sessionError("Missing review submission", "missing_submission");
         if (submissions.some((s) => s === null)) {
@@ -399,7 +400,7 @@ export class VibeAcpProvider implements ReviewProvider {
           return { model: req.model, submissions: [], trace, sessionId: handle.sessionId, usage: result.usage };
         }
       }
-      return { model: req.model, submissions, trace, sessionId: handle.sessionId, usage: result.usage };
+      return { model: req.model, submissions, trace, runs, sessionId: handle.sessionId, usage: result.usage };
     } finally {
       handle.close();
     }
