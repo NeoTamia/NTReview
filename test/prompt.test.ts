@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { findingInputSchema, parseFinding, parseVerdict, TARGET_LENGTH, verdictInputSchema } from "../src/findings.ts";
+import { findingInputSchema, unwrapCode, parseFinding, parseVerdict, TARGET_LENGTH, verdictInputSchema } from "../src/findings.ts";
 import { buildReviewPrompt, buildVerifyPrompt, loadSkill } from "../src/prompt.ts";
 
 const finding = { file: "a.ts", line: 2, problem: "p", example: "e", suggestion: "s" };
@@ -49,7 +49,8 @@ describe("short findings", () => {
 
   test("fix_code is optional, unwrapped, and checked like the other text fields", () => {
     expect(parseFinding(finding)).toEqual({ ok: true, value: finding });
-    expect(parseFinding({ ...finding, fix_code: "" })).toEqual({ ok: true, value: finding });
+    expect(parseFinding({ ...finding, fix_code: "" })).toEqual({ ok: true, value: { ...finding, fix_code: "" } });
+    expect(parseFinding({ ...finding, fix_code: null })).toEqual({ ok: true, value: { ...finding, fix_code: "" } });
     expect(parseFinding({ ...finding, fix_code: "\n  a();\r\n  b();\n\n" }))
       .toEqual({ ok: true, value: { ...finding, fix_code: "a();\nb();" } });
     // As a live review wrote it: the method copied from its class, first line trimmed.
@@ -64,6 +65,28 @@ describe("short findings", () => {
       .toEqual({ ok: true, value: { ...finding, fix_code: "a();" } });
     expect(parseFinding({ ...finding, fix_code: "`a();`" })).toEqual({ ok: true, value: { ...finding, fix_code: "a();" } });
     expect(parseFinding({ ...finding, fix_code: 1 })).toEqual({ ok: false, error: "fix_code must be a string" });
+    // Reported by review: a header with an indented body kept its first line
+    // at column 0 and lost the body's indentation.
+    for (const code of [
+      "if x is None:\n    return 0",
+      "def f(a):\n    if a:\n        return 1\n    return 2",
+      "services:\n  web:\n    image: x\n  db:\n    image: y",
+      "return items\n  .filter(ok)\n  .map(f);",
+      "if (a) {\n\tb();\n}",
+    ]) {
+      expect(unwrapCode(code)).toBe(code);
+    }
+    // A finding is parsed more than once: each pass gives the same code.
+    for (const code of [
+      "    for a in b:\n        use(a)",
+      "````md\n```sh\nnpm i\n```\n````",
+      "```py\n  if a:\n      b()\n```",
+      "get(key) {\n    return 1;\n  }",
+      "`a();`",
+    ]) {
+      expect(unwrapCode(unwrapCode(code))).toBe(unwrapCode(code));
+    }
+    expect(unwrapCode("    for a in b:\n        use(a)")).toBe("for a in b:\n    use(a)");
     expect(parseFinding({ ...finding, fix_code: "x".repeat(1_501) })).toMatchObject({ ok: false });
     expect(verifyPrompt({ ...finding, fix_code: "a();" })).toContain("- code of the fix:\na();");
   });

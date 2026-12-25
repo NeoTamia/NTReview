@@ -15,7 +15,7 @@
 // one example, then the fix, nothing the diff already shows. These rules are
 // adapted from the i-have-adhd skill by Ayoub Ghriss (MIT license,
 // https://github.com/ayghri/i-have-adhd).
-import { TARGET_LENGTH, unwrapCode } from "../findings.ts";
+import { TARGET_LENGTH } from "../findings.ts";
 import type { ReviewReport } from "../pipeline.ts";
 import { INVISIBLE, inertPieces, isDelimiterRow, literalSpan, type InertOptions, type Piece } from "./model-text.ts";
 
@@ -444,19 +444,22 @@ function fenced(code: string, file: string): string {
 }
 
 /**
- * The fix: its sentence, then its code in a block. A finding without fix_code
- * (an older report, or a fix that is not code) shows its suggestion alone.
+ * The fix: its sentence, then its code, as parseFinding stored it, in a
+ * block. A fix that is not code (an empty fix_code) shows its sentence alone.
+ * Only an older report, without fix_code, may hold code in its suggestion.
  */
 function fixPieces(finding: Finding): Piece[] {
-  const code = finding.fix_code ? unwrapCode(finding.fix_code) : "";
-  if (!code) return fieldPieces("Fix", fencedFix(finding.suggestion, finding.file), DISPLAY_LENGTH.suggestion);
+  const code = finding.fix_code;
+  if (code === undefined) {
+    return fieldPieces("Fix", fencedFix(finding.suggestion, finding.file), DISPLAY_LENGTH.suggestion);
+  }
+  if (!code.trim()) return fieldPieces("Fix", finding.suggestion, DISPLAY_LENGTH.suggestion);
   const sentence = normalizeText(finding.suggestion);
   const prose = sentence ? textPieces(sentence, DISPLAY_LENGTH.suggestion) : [];
-  const block = fenced(code, finding.file);
-  // A block is never cut: past CODE_LENGTH, it is left out.
-  const pieces = block.length <= CODE_LENGTH
-    ? textPieces(block, CODE_LENGTH)
-    : [label(`${prose.length ? " " : ""}${CUT_NOTE}`)];
+  // A block is never cut: past CODE_LENGTH, it is left out. The line break
+  // inertPieces writes before it does not count.
+  const block = textPieces(fenced(code, finding.file), CODE_LENGTH + 1);
+  const pieces = block.some((piece) => piece.block) ? block : [label(` ${CUT_NOTE}`)];
   const space = prose.length && !prose[0]!.text.startsWith("\n") ? " " : "";
   return [label(`\n\nFix:${space}`), ...prose, ...pieces];
 }
