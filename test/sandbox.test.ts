@@ -22,7 +22,8 @@ import {
   type RunResult,
   type SandboxBackend,
 } from "../src/sandbox.ts";
-import { TOOL_RUN_CODE } from "../src/tools.ts";
+import { qualifiedTool, TOOL_RUN_CODE } from "../src/tools.ts";
+import { allowedTools } from "../src/acp.ts";
 
 const dirs: string[] = [];
 afterAll(async () => {
@@ -254,5 +255,17 @@ describe("run_code in the verify MCP server", () => {
     } finally {
       await client.close();
     }
+  });
+});
+
+describe("tool approval", () => {
+  test("Vibe may call run_code only in a verification given a runner", async () => {
+    // Reported by a live run: Vibe asks approval for every tool, and run_code was refused.
+    const dir = await tempDir();
+    const run = qualifiedTool(TOOL_RUN_CODE);
+    expect(allowedTools("verify", dir).has(run)).toBe(false);
+    await writeFile(join(dir, "execution.json"), "{}");
+    expect(allowedTools("verify", dir).has(run)).toBe(true);
+    expect(allowedTools("review", dir).has(run)).toBe(false);
   });
 });

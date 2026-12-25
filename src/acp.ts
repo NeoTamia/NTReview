@@ -13,6 +13,7 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Readable, Writable } from "node:stream";
@@ -35,6 +36,7 @@ import {
   TOOL_NO_FINDINGS,
   TOOL_SUBMIT_FINDING,
   TOOL_SUBMIT_VERDICT,
+  TOOL_RUN_CODE,
 } from "./tools.ts";
 
 const MCP_PATH = fileURLToPath(new URL("./review-mcp.ts", import.meta.url));
@@ -135,18 +137,27 @@ export interface OpenAcpSessionOptions {
  * Spawn vibe-acp, initialize ACP and create a session with the read-only MCP
  * server. Does NOT send a prompt: no model is called until prompt() is invoked.
  */
+/**
+ * Qualified tools the permission handler approves for a session; every other
+ * call is refused. run_code only for a verification given a runner.
+ */
+export function allowedTools(mode: SessionMode, workDir: string): Set<string> {
+  return new Set(
+    mode === "review"
+      ? [qualifiedTool(TOOL_INSPECT), qualifiedTool(TOOL_SUBMIT_FINDING), qualifiedTool(TOOL_NO_FINDINGS)]
+      : [
+          qualifiedTool(TOOL_INSPECT),
+          qualifiedTool(TOOL_SUBMIT_VERDICT),
+          ...(existsSync(join(workDir, "execution.json")) ? [qualifiedTool(TOOL_RUN_CODE)] : []),
+        ],
+  );
+}
+
 export async function openAcpSession(options: OpenAcpSessionOptions): Promise<AcpHandle> {
   const { model, workDir, mode, signal } = options;
   signal.throwIfAborted();
-  const allowed = new Set(
-    mode === "review"
-      ? [
-          qualifiedTool(TOOL_INSPECT),
-          qualifiedTool(TOOL_SUBMIT_FINDING),
-          qualifiedTool(TOOL_NO_FINDINGS),
-        ]
-      : [qualifiedTool(TOOL_INSPECT), qualifiedTool(TOOL_SUBMIT_VERDICT)],
-  );
+  const allowed = allowedTools(mode, workDir);
+
   const child = spawn(options.command ?? "vibe-acp", [], {
     cwd: workDir,
     stdio: ["pipe", "pipe", "pipe"],
