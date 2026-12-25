@@ -8,6 +8,7 @@ import {
   CUT_NOTE,
   cutPieces,
   DISPLAY_LENGTH,
+  fencedFix,
   formatComment,
   locationLink,
   MAX_BODY_LENGTH,
@@ -607,7 +608,7 @@ describe("seeded fuzz of everything published", () => {
 });
 
 describe("tables that a long dash could make", () => {
-  // Reported by review: detection read the raw line "|—|—|", the output
+  // Reported by review: detection read the raw line "|\u2014|\u2014|", the output
   // showed "| - | - |", a delimiter row, and a code span holding a pipe was
   // split into cells, its mention, link and reference live.
   const hostile = "`@octocat | @octocat #1 https://example.com/x | <img src=x>`";
@@ -701,5 +702,51 @@ describe("cuts that keep code", () => {
     const html = new MarkdownIt().render(comment);
     expect(html).toContain("<li>- x</li>");
     expect(html).not.toMatch(/<li>\s*<ul>/);
+  });
+});
+
+describe("a fix written as bare code", () => {
+  // The three fixes of a live review, as the model wrote them.
+  const lru = "const value = this.entries.get(key);\n" +
+    "if (value !== undefined) { this.entries.delete(key); this.entries.set(key, value); }\nreturn value;";
+  const floor = "const base = Math.floor(totalCents / parts);";
+  const pad = 'return `${sign}${euros},${String(rest).padStart(2, "0")} €`;';
+
+  test("goes in a block labelled from the file", () => {
+    expect(fencedFix(lru, "src/lru.ts")).toBe("```ts\n" + lru + "\n```");
+    expect(fencedFix(floor, "src/money.py")).toBe("```python\n" + floor + "\n```");
+    expect(fencedFix(pad, "src/money.ts")).toBe("```ts\n" + pad + "\n```");
+    expect(fencedFix("Math.floor(total / parts)", "a.ts")).toBe("```ts\nMath.floor(total / parts)\n```");
+    expect(fencedFix("base = total // parts", "a.py")).toBe("```python\nbase = total // parts\n```");
+    expect(fencedFix(floor, "Makefile")).toBe("```\n" + floor + "\n```");
+  });
+
+  test("renders as one code block, the code byte for byte", () => {
+    const comment = formatComment({ ...realistic, file: "src/lru.ts", suggestion: lru });
+    expect(comment).toContain("Fix:\n```ts\n" + lru + "\n```");
+    const html = new MarkdownIt().render(comment);
+    expect(html).toContain('<pre><code class="language-ts">');
+    const pre = formatComment({ ...realistic, file: "src/money.ts", suggestion: pad });
+    expect(new MarkdownIt().render(pre)).toContain("padStart(2, &quot;0&quot;)} €`;\n</code></pre>");
+  });
+
+  test("leaves prose, mixed text and written code as they are", () => {
+    for (const text of [
+      "Use Math.floor instead of Math.round.",
+      "Use Math.floor so the shares always sum to the total;",
+      "Replace line 8 with `const base = Math.floor(totalCents / parts);`",
+      "`const base = Math.floor(totalCents / parts);`",
+      "```ts\nconst a = 1;\n```",
+      "const a = 1;\nThen the shares sum to the total.",
+      "",
+    ]) {
+      expect(fencedFix(text, "a.ts")).toBe(text);
+    }
+  });
+
+  test("keeps a mention in it inert", () => {
+    const comment = formatComment({ ...realistic, suggestion: "notify(@alice);" });
+    expect(new MarkdownIt().render(comment)).toContain("<pre><code");
+    expect(comment).toContain("```ts\nnotify(@alice);\n```");
   });
 });
