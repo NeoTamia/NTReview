@@ -398,6 +398,44 @@ function titleLine(title: string, max: number): Piece[] | null {
   return cut ? [...escaped, label(TITLE_MARK)] : escaped;
 }
 
+/** Fence label of a fix, from the extension of its file. */
+const FENCE_LANGUAGE: Record<string, string> = {
+  ts: "ts", mts: "ts", cts: "ts", tsx: "tsx", js: "js", mjs: "js", cjs: "js", jsx: "jsx",
+  py: "python", go: "go", rs: "rust", java: "java", kt: "kotlin", kts: "kotlin", scala: "scala",
+  rb: "ruby", php: "php", cs: "csharp", c: "c", h: "c", cc: "cpp", cpp: "cpp", hpp: "cpp",
+  swift: "swift", dart: "dart", lua: "lua", zig: "zig", sh: "sh", bash: "bash", zsh: "sh",
+  sql: "sql", json: "json", yaml: "yaml", yml: "yaml", toml: "toml", css: "css", scss: "scss",
+  html: "html", vue: "vue", svelte: "svelte",
+};
+/** Starts a line of code: a lowercase keyword, then a space, a bracket or the end. */
+const CODE_START =
+  /^(?:const|let|var|return|if|else|for|while|do|switch|case|break|continue|throw|try|catch|finally|function|async|await|import|export|class|interface|type|enum|def|elif|raise|yield|pass|fn|pub|impl|func|defer)(?=[\s(;{]|$)/;
+/** A whole line of code: a call, an assignment, or only closing brackets. */
+const CODE_LINE = /^[\w$.]+(?:\(.*\))+;?$|^[\w$.[\]]+\s*[-+*/%|&^]?=(?![=>])\s*\S|^[)\]}]+[;,]?$/;
+/** Five plain words in a row: a sentence, not code. */
+const SENTENCE = /(?:\b[A-Za-z]+ ){4}[A-Za-z]+\b/;
+
+/** Whether a line of a fix reads as code, not as a sentence. */
+function codeLine(line: string): boolean {
+  const t = line.trim();
+  if (!t || t.endsWith(".") || SENTENCE.test(t)) return false;
+  return CODE_START.test(t) || CODE_LINE.test(t) || /[;{}]$/.test(t);
+}
+
+/**
+ * A fix written as bare code, put in a fenced block labelled from the file's
+ * extension: models are asked for code in backticks but do not always do it,
+ * and bare code renders as prose with its line breaks. A fix holding a fence,
+ * or a line of prose, is left as written.
+ */
+export function fencedFix(suggestion: string, file: string): string {
+  const text = normalizeText(suggestion);
+  const lines = text.split("\n").filter((line) => line.trim());
+  if (!lines.length || /^\s*(?:`{3,}|~{3,})/m.test(text) || !lines.every(codeLine)) return text;
+  const language = FENCE_LANGUAGE[file.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() ?? ""] ?? "";
+  return `\`\`\`${language}\n${text}\n\`\`\``;
+}
+
 /**
  * The text of a finding, each model field made inert on its own: the title in
  * bold, the rest of the problem, the example, the fix, and the verification
@@ -416,7 +454,7 @@ function findingPieces(finding: Finding): Piece[] {
     ...(bold ? [label("**"), ...bold, label("**")] : []),
     ...(body ? [label(bold ? "\n\n" : ""), ...textPieces(body, left)] : []),
     ...fieldPieces("Example", finding.example, DISPLAY_LENGTH.example),
-    ...fieldPieces("Fix", finding.suggestion, DISPLAY_LENGTH.suggestion),
+    ...fieldPieces("Fix", fencedFix(finding.suggestion, finding.file), DISPLAY_LENGTH.suggestion),
     ...(verification
       ? [
         label("\n\n<details><summary>Verification</summary>\n\n", true),
