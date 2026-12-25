@@ -402,11 +402,23 @@ describe("table rows made by long dashes", () => {
     }
   });
 
+  test("a span with a pipe stays code beside a diff block or a rule", () => {
+    const fix = "Use `a || b`:\n```diff\n-old\n+new\n```\n---";
+    const out = inertMarkdown(fix);
+    expect(out).toStartWith("Use `a || b`:");
+    expectInert(out);
+  });
+
   test("the shown text is read again: a row that only the output holds is seen", () => {
     expect(isDelimiterRow("| - | - |")).toBe(true);
     expect(isDelimiterRow("\\-|-")).toBe(true);
     expect(isDelimiterRow("|\u2014|")).toBe(true);
     expect(isDelimiterRow("a|-")).toBe(false);
+    // Hyphens alone make no table on GitHub: a rule, a list item, a diff line.
+    expect(isDelimiterRow("---")).toBe(false);
+    expect(isDelimiterRow("- ")).toBe(false);
+    expect(isDelimiterRow("2024-01-15")).toBe(false);
+    expect(isDelimiterRow(":-")).toBe(true);
     // Forced, the table reading applies whatever the lines.
     expect(inertPieces("`a|b`", { table: true }).map((p) => p.text).join("")).toBe("\\`a|b\\`");
     expect(inertPieces("`a|b`").map((p) => p.text).join("")).toBe("`a|b`");

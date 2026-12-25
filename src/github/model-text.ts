@@ -68,8 +68,10 @@ const ESCAPED = /[\\`<&[~$]/g;
  * only shows a few spans as prose. Long dashes count as hyphens, since prose
  * turns them into hyphens, and so does a backslash, which an escaped hyphen
  * adds: the row is looked for in what is shown as well as in what was read.
+ * A row needs a pipe or a colon: GitHub makes no table under a line of
+ * hyphens alone (a rule, a list item, a diff line).
  */
-const DELIMITER_ROW = /^(?=.*[-\u2013\u2014])[\s>*+\-\u2013\u2014:|.)0-9\\]*$/;
+const DELIMITER_ROW = /^(?=.*[-\u2013\u2014])(?=.*[|:])[\s>*+\-\u2013\u2014:|.)0-9\\]*$/;
 
 /** True when `line`, one line of model text or of its output, could be a table delimiter row. */
 export function isDelimiterRow(line: string): boolean {
@@ -108,7 +110,9 @@ export function inertPieces(text: string, options: InertOptions = {}): Piece[] {
   const out = rebuild(lines, table, options);
   // What prose becomes (long dashes) must not make a row that the reading
   // did not see: the output is read again, and the safe form kept.
-  if (!table && out.map((piece) => piece.text).join("").split("\n").some(isDelimiterRow)) {
+  // A fenced block of the output is code: its lines make no table.
+  const shown = out.map((piece) => (piece.block ? "\n" : piece.text)).join("");
+  if (!table && shown.split("\n").some(isDelimiterRow)) {
     return rebuild(lines, true, options);
   }
   return out;
