@@ -249,12 +249,14 @@ export async function reviewPullRequest(
       headSha,
       lines: [...posted, ...fresh.map(anchor)],
     });
+    // The summary links each finding to its line at the reviewed head.
+    const repository = { owner: ref.owner, repo: ref.repo };
     const createReview = () =>
       github.pulls.createReview({
         ...target,
         commit_id: headSha,
         event: "COMMENT",
-        body: reviewBody(report, fresh, { inline }),
+        body: reviewBody(report, fresh, { inline, repository }),
         ...(inline
           ? {
             comments: fresh.map((f) => ({
