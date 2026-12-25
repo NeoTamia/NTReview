@@ -13,7 +13,12 @@ export interface Finding {
    * hold the code instead.
    */
   fix_code?: string;
+  /** How much the defect matters; missing from reports written before the field. */
+  severity?: Severity;
 }
+
+export const SEVERITIES = ["critical", "major", "minor"] as const;
+export type Severity = (typeof SEVERITIES)[number];
 
 export type VerdictEvidence = "direct" | "unverified";
 
@@ -59,8 +64,15 @@ export const findingInputSchema = {
       description: "The code of the fix alone, as it should read in the file: a few lines, no backticks, " +
         "no fence, no prose. An empty string when the fix is not code.",
     },
+    severity: {
+      type: "string",
+      enum: SEVERITIES,
+      description: "critical: a security hole, data loss, or a crash or wrong result on the main path. " +
+        "major: a wrong result or a failure for a reachable, ordinary input. " +
+        "minor: a rare input or an edge case, or a defect of the documentation.",
+    },
   },
-  required: ["file", "line", "problem", "example", "suggestion", "fix_code"],
+  required: ["file", "line", "problem", "example", "suggestion", "fix_code", "severity"],
   additionalProperties: false,
 } as const;
 
@@ -150,8 +162,12 @@ export function parseFinding(raw: unknown): Result<Finding> {
     return { ok: false, error: "finding must be an object" };
   }
   const record = raw as Record<string, unknown>;
-  const keysError = exactKeys(record, ["file", "line", "problem", "example", "suggestion"], ["fix_code"]);
+  const keysError = exactKeys(record, ["file", "line", "problem", "example", "suggestion"], ["fix_code", "severity"]);
   if (keysError) return { ok: false, error: keysError };
+  const severity = record.severity;
+  if (severity !== undefined && !SEVERITIES.includes(severity as Severity)) {
+    return { ok: false, error: `severity must be one of ${SEVERITIES.join(", ")}` };
+  }
   // A model may send null for "not code".
   const code = record.fix_code === null ? "" : record.fix_code;
   if (code !== undefined && typeof code !== "string") return { ok: false, error: "fix_code must be a string" };
@@ -178,6 +194,7 @@ export function parseFinding(raw: unknown): Result<Finding> {
       example: text(record.example),
       suggestion: text(record.suggestion),
       ...(typeof code === "string" ? { fix_code: unwrapCode(code) } : {}),
+      ...(severity !== undefined ? { severity: severity as Severity } : {}),
     },
   };
 }

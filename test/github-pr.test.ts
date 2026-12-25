@@ -58,6 +58,7 @@ function cannedReport(overrides: Partial<ReviewReport> = {}): ReviewReport {
 }
 
 interface Harness {
+  dismissed: Record<string, unknown>[];
   deps: GitHubReviewDeps;
   comments: Record<string, unknown>[];
   reviewCalls: RunReviewOptions[];
@@ -72,6 +73,8 @@ async function harness(
     hasObject?: (sha: string) => boolean;
     commentError?: Error;
     permission?: string;
+    /** Reviews already on the pull request, for the dismissal of change requests. */
+    reviews?: { id: number; state: string; user: { login: string } }[];
   } = {},
 ): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), "ntreview-gh-"));
@@ -84,7 +87,10 @@ async function harness(
     base: { sha: BASE, ref: "main", repo: { clone_url: "https://example.com/octo/demo.git" } },
     draft: false,
   };
+  const dismissed: Record<string, unknown>[] = [];
   const octokit = {
+    paginate: async (method: (params: unknown) => Promise<{ data: unknown[] }>, params: unknown) =>
+      (await method(params)).data,
     repos: {
       getCollaboratorPermissionLevel: async (target: unknown) => {
         expect(target).toEqual({ owner: "octo", repo: "demo", username: "alex" });
@@ -93,6 +99,11 @@ async function harness(
     },
     pulls: {
       get: async () => ({ data: prData }),
+      listReviews: async () => ({ data: overrides.reviews ?? [] }),
+      dismissReview: async (params: Record<string, unknown>) => {
+        dismissed.push(params);
+        return { data: {} };
+      },
       createReview: async (params: Record<string, unknown>) => {
         if (overrides.commentError) throw overrides.commentError;
         comments.push(params);
@@ -114,7 +125,7 @@ async function harness(
     mergeBase: async () => BASE,
     hasObject: async (_mirror, sha) => (overrides.hasObject ? overrides.hasObject(sha) : true),
   };
-  return { deps, comments, reviewCalls, store };
+  return { deps, comments, reviewCalls, store, dismissed };
 }
 
 describe("reviewPullRequest", () => {
@@ -137,7 +148,7 @@ describe("reviewPullRequest", () => {
       owner: "octo",
       repo: "demo",
       pull_number: 42,
-      event: "COMMENT",
+      event: "REQUEST_CHANGES",
       comments: [
         {
           path: "src/limits.ts",
@@ -290,7 +301,7 @@ describe("reviewPullRequest", () => {
     expect((await reviewPullRequest(deps, REF)).status).toBe("published");
     expect(comments).toHaveLength(1);
     const body = comments[0]!.body as string;
-    expect(body).toStartWith("**1 confirmed issue**\n\n- [`src/limits.ts:2`](");
+    expect(body).toStartWith("**1 confirmed issue** · Risk: Moderate\n\n- [`src/limits.ts:2`](");
     expect(body).toContain("Rejects the last seat\n\n**Not reviewed.**");
     expect(body).toContain("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
     expect(body).toContain("- 1 file(s) deferred, every verification slot was already taken: `src/other.ts`");
@@ -311,7 +322,7 @@ describe("reviewPullRequest", () => {
     expect(marked).toEqual([HEAD]); // the same crash protection as any publication
     expect(comments).toHaveLength(1);
     expect(comments[0]).not.toHaveProperty("comments");
-    expect(comments[0]!.body).toStartWith("**No confirmed issue**\n\n**Not reviewed.**");
+    expect(comments[0]!.body).toStartWith("**No confirmed issue** · Risk: Low\n\n**Not reviewed.**");
     expect((await store.get("octo/demo", 42))?.publishedLines).toEqual([]);
   });
 
@@ -338,7 +349,7 @@ describe("reviewPullRequest", () => {
       expect(calls).toHaveLength(2);
       expect(calls[0]).toHaveProperty("comments");
       expect(calls[1]).not.toHaveProperty("comments");
-      expect(calls[1]).toMatchObject({ commit_id: HEAD, event: "COMMENT" });
+      expect(calls[1]).toMatchObject({ commit_id: HEAD, event: "REQUEST_CHANGES" });
       const body = calls[1]!.body as string;
       expect(body).toContain("GitHub refused the inline comments (HTTP 422)");
       expect(body).toContain(`#### [\`src/limits.ts:2\`](https://github.com/octo/demo/blob/${HEAD}/src/limits.ts#L2)\n\n` +
@@ -504,6 +515,60 @@ describe("reviewPullRequest", () => {
     await store.set("octo/demo", 42, "c".repeat(40), BASE, true, false, []);
     expect((await reviewPullRequest(deps, REF)).status).toBe("ok");
     expect(comments).toHaveLength(1);
+  });
+});
+
+describe("requested changes", () => {
+  const mine = (id: number, state: string) => ({ id, state, user: { login: "ntreview[bot]" } });
+
+  test("changes are requested while confirmed findings remain, a review without one comments", async () => {
+    const { deps, comments } = await harness({ publish: true });
+    deps.appLogin = "ntreview[bot]";
+    expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+    expect(comments[0]).toMatchObject({ event: "REQUEST_CHANGES" });
+    // Only comments when the operator turned it off.
+    const off = await harness({ publish: true });
+    off.deps.requestChanges = false;
+    await reviewPullRequest(off.deps, REF);
+    expect(off.comments[0]).toMatchObject({ event: "COMMENT" });
+    // No confirmed finding: a comment.
+    const clean = await harness({ publish: true, report: cannedReport({ findings: [] }) });
+    await reviewPullRequest(clean.deps, REF);
+    expect(clean.comments[0]).toMatchObject({ event: "COMMENT" });
+  });
+
+  test("once no confirmed finding remains, every change request of the app is dismissed", async () => {
+    const reviews = [
+      mine(1, "CHANGES_REQUESTED"), mine(2, "COMMENTED"), mine(3, "CHANGES_REQUESTED"), mine(4, "DISMISSED"),
+      { id: 5, state: "CHANGES_REQUESTED", user: { login: "alex" } },
+    ];
+    const { deps, dismissed } = await harness({ publish: true, report: cannedReport({ findings: [] }), reviews });
+    deps.appLogin = "ntreview[bot]";
+    expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+    expect(dismissed).toEqual([1, 3].map((review_id) => ({
+      owner: "octo", repo: "demo", pull_number: 42, review_id, message: `No confirmed issue remains at ${HEAD}.`,
+    })));
+  });
+
+  test("nothing is dismissed while a finding remains, in dry-run, or when listing fails", async () => {
+    const reviews = [mine(1, "CHANGES_REQUESTED")];
+    const remains = await harness({ publish: true, reviews });
+    remains.deps.appLogin = "ntreview[bot]";
+    await reviewPullRequest(remains.deps, REF);
+    expect(remains.dismissed).toEqual([]);
+
+    const dry = await harness({ report: cannedReport({ findings: [] }), reviews });
+    dry.deps.appLogin = "ntreview[bot]";
+    expect((await reviewPullRequest(dry.deps, REF)).status).toBe("dry-run");
+    expect(dry.dismissed).toEqual([]);
+
+    const failing = await harness({ publish: true, report: cannedReport({ findings: [] }), reviews });
+    failing.deps.appLogin = "ntreview[bot]";
+    (failing.deps.octokit.pulls as unknown as Record<string, unknown>).listReviews = async () => {
+      throw new Error("bad gateway");
+    };
+    expect((await reviewPullRequest(failing.deps, REF)).status).toBe("published");
+    expect(failing.dismissed).toEqual([]);
   });
 });
 

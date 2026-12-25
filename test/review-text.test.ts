@@ -15,6 +15,7 @@ import {
   MAX_LISTED_FILES,
   MAX_LISTED_FINDINGS,
   reviewBody,
+  riskOf,
   splitTitle,
   unreviewedSection,
 } from "../src/github/review-text.ts";
@@ -108,7 +109,7 @@ describe("unreviewed files in the review body", () => {
   test("nothing is added when every file was read", () => {
     expect(unreviewedSection(report({}))).toBe("");
     expect(reviewBody(report({}), [{ file: "a.ts", line: 1, problem: "Bad." } as never]))
-      .toBe("**1 confirmed issue**\n\n- `a.ts:1`: Bad.\n\nFull review of 0 files.");
+      .toBe("**1 confirmed issue** · Risk: Low\n\n- `a.ts:1`: Bad.\n\nFull review of 0 files.");
   });
 
   test("each cause has its own line, with its count", () => {
@@ -133,7 +134,7 @@ describe("unreviewed files in the review body", () => {
   test("a hostile name cannot add a line, a heading or a mention", () => {
     const body = reviewBody(report({ deferred: ["x\n\n# @everyone see [here](https://evil.example)"] }), []);
     expect(body.split("\n")).toHaveLength(7);
-    expect(body).toStartWith("**No confirmed issue**\n\n**Not reviewed.**");
+    expect(body).toStartWith("**No confirmed issue** · Risk: Low\n\n**Not reviewed.**");
     expect(body.split("\n")[4]).toBe(
       "- 1 file(s) deferred, every verification slot was already taken: " +
         "`x\ufffd\ufffd# @everyone see [here](https://evil.example)`",
@@ -388,7 +389,7 @@ describe("review summary", () => {
   test("a realistic summary: verdict, linked list, what was not posted, unreviewed files, scope", () => {
     const body = reviewBody(full, full.findings, { repository: REPO });
     expect(body).toBe([
-      "**2 confirmed issues**",
+      "**2 confirmed issues** · Risk: Moderate",
       "",
       `- [\`src/rate-limit.ts:61\`](${BLOB}/src/rate-limit.ts#L61): retryAfterMs returns seconds, not milliseconds.`,
       `- [\`src/duration.ts:21\`](${BLOB}/src/duration.ts#L21): parseDuration accepts "1h30" and drops the 30.`,
@@ -418,8 +419,8 @@ describe("review summary", () => {
   });
 
   test("findings posted on an earlier head are counted, not listed", () => {
-    expect(reviewBody(full, [second], { repository: REPO })).toStartWith("**1 new confirmed issue** (1 reported earlier)\n");
-    expect(reviewBody(full, [], { repository: REPO })).toStartWith("**No new confirmed issue** (2 reported earlier)\n");
+    expect(reviewBody(full, [second], { repository: REPO })).toStartWith("**1 new confirmed issue** (1 reported earlier) · Risk: Moderate\n");
+    expect(reviewBody(full, [], { repository: REPO })).toStartWith("**No new confirmed issue** (2 reported earlier) · Risk: Moderate\n");
   });
 
   test("a deep review says so", () => {
@@ -575,6 +576,7 @@ describe("seeded fuzz of everything published", () => {
         line: 1 + Math.floor(next() * 500),
         problem: pick(PARTS, 14), example: pick(PARTS, 10), suggestion: pick(PARTS, 10),
         ...(next() < 0.6 ? { fix_code: pick(PARTS, 10) } : {}),
+        ...(next() < 0.5 ? { severity: (["critical", "major", "minor"] as const)[Math.floor(next() * 3)] } : {}),
         verification: next() < 0.2 ? "" : pick(PARTS, 10),
       }));
       const incremental = next() < 0.3;
@@ -801,5 +803,26 @@ describe("the code of a fix, in its own field", () => {
       expect(formatComment({ ...realistic, suggestion, fix_code: "" })).toContain(`Fix: ${suggestion}\n\n<details>`);
     }
     expect(formatComment({ ...realistic, suggestion: "return early" })).toContain("Fix:\n```ts\nreturn early\n```");
+  });
+});
+
+describe("severity and risk", () => {
+  test("a comment names the severity in its title, from the enum only", () => {
+    expect(formatComment({ ...realistic, severity: "major" })).toStartWith("**Major: retryAfterMs returns seconds");
+    expect(formatComment({ ...realistic, problem: "```ts\nx\n```", severity: "critical" })).toStartWith("**Critical**\n\n");
+    expect(formatComment(realistic)).toStartWith("**retryAfterMs returns seconds");
+  });
+
+  test("the summary lists the severity and gives the risk of the findings still present", () => {
+    const base = report({});
+    const at = (severity?: "critical" | "major" | "minor") => ({ ...realistic, ...(severity ? { severity } : {}) });
+    const of = (...findings: ReturnType<typeof at>[]) => riskOf({ ...base, findings } as ReviewReport);
+    expect(of()).toBe("Low");
+    expect(of(at("minor"), at("minor"))).toBe("Low");
+    expect(of(at("minor"), at("major"))).toBe("Moderate");
+    expect(of(at("minor"), at())).toBe("Moderate");
+    expect(of(at("major"), at("critical"))).toBe("High");
+    const body = reviewBody({ ...base, findings: [at("minor")] } as ReviewReport, [at("minor")]);
+    expect(body).toStartWith("**1 confirmed issue** · Risk: Low\n\n- **Minor** `src/rate-limit.ts:61`: retryAfterMs");
   });
 });

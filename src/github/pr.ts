@@ -48,6 +48,10 @@ export interface GitHubReviewDeps {
    * never blindly reposted on recovery.
    */
   beforePublish?: (head: string, base: string) => void;
+  /** Login of the app's reviews ("ntreview[bot]"), whose requests for changes it dismisses. */
+  appLogin?: string;
+  /** Request changes while confirmed findings remain; otherwise every review is a comment. */
+  requestChanges?: boolean;
   /**
    * Throws when the queued job was cancelled meanwhile. Checked after the
    * review and before any publication or dedup-state write.
@@ -123,6 +127,31 @@ async function publishedOn(mirror: string, from: string, to: string, lines: stri
     return [...(await survivingLines(mirror, from, to, lines)).values()];
   } catch {
     return lines;
+  }
+}
+
+/**
+ * Dismiss the requests for changes of the app on a pull request. A failure is
+ * left for the next review: it changes nothing posted.
+ */
+async function dismissChangeRequests(
+  github: Octokit,
+  target: { owner: string; repo: string; pull_number: number },
+  login: string,
+  head: string,
+): Promise<void> {
+  try {
+    const reviews = await github.paginate(github.pulls.listReviews, { ...target, per_page: 100 });
+    for (const review of reviews) {
+      if (review.state !== "CHANGES_REQUESTED" || review.user?.login !== login) continue;
+      await github.pulls.dismissReview({
+        ...target,
+        review_id: review.id,
+        message: `No confirmed issue remains at ${head}.`,
+      });
+    }
+  } catch {
+    // Retried by the next review of the pull request.
   }
 }
 
@@ -283,7 +312,8 @@ export async function reviewPullRequest(
       github.pulls.createReview({
         ...target,
         commit_id: headSha,
-        event: "COMMENT",
+        // Confirmed findings remain, new or reported earlier: changes are requested.
+        event: deps.requestChanges !== false && report.findings.length > 0 ? "REQUEST_CHANGES" : "COMMENT",
         body: reviewBody(report, fresh, { inline, repository }),
         ...(inline
           ? {
@@ -322,6 +352,12 @@ export async function reviewPullRequest(
     }
   }
   if (deps.publish) for (const f of fresh) posted.add(anchor(f));
+  // No confirmed finding remains at this head: the app's requests for changes
+  // no longer hold. Each is dismissed, since GitHub would count an older one
+  // again once a newer one is gone.
+  if (deps.publish && deps.appLogin && report.findings.length === 0) {
+    await dismissChangeRequests(github, target, deps.appLogin, headSha);
+  }
   await deps.store.set(
     fullName,
     ref.number,
