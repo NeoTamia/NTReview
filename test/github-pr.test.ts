@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Octokit } from "@octokit/rest";
+import MarkdownIt from "markdown-it";
 import { reviewPullRequest, type GitHubReviewDeps } from "../src/github/pr.ts";
 import { MAX_BODY_LENGTH, reviewBody } from "../src/github/review-text.ts";
 import { commit, FakeProvider, git, makeRepo, LIMITS_BASE, LIMITS_HEAD, VALID_FINDING } from "./helpers.ts";
@@ -285,7 +286,8 @@ describe("reviewPullRequest", () => {
     expect((await reviewPullRequest(deps, REF)).status).toBe("published");
     expect(comments).toHaveLength(1);
     const body = comments[0]!.body as string;
-    expect(body).toStartWith("NTReview · 1 confirmed finding(s)\n\n**Not reviewed.**");
+    expect(body).toStartWith("**1 confirmed issue**\n\n- [`src/limits.ts:2`](");
+    expect(body).toContain("Rejects the last seat\n\n**Not reviewed.**");
     expect(body).toContain("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
     expect(body).toContain("- 1 file(s) deferred, every verification slot was already taken: `src/other.ts`");
   });
@@ -305,7 +307,7 @@ describe("reviewPullRequest", () => {
     expect(marked).toEqual([HEAD]); // the same crash protection as any publication
     expect(comments).toHaveLength(1);
     expect(comments[0]).not.toHaveProperty("comments");
-    expect(comments[0]!.body).toStartWith("NTReview · no new confirmed finding\n\n**Not reviewed.**");
+    expect(comments[0]!.body).toStartWith("**No confirmed issue**\n\n**Not reviewed.**");
     expect((await store.get("octo/demo", 42))?.publishedLines).toEqual([]);
   });
 
@@ -335,7 +337,8 @@ describe("reviewPullRequest", () => {
       expect(calls[1]).toMatchObject({ commit_id: HEAD, event: "COMMENT" });
       const body = calls[1]!.body as string;
       expect(body).toContain("GitHub refused the inline comments (HTTP 422)");
-      expect(body).toContain("#### `src/limits.ts:2`\n\nRejects the last seat");
+      expect(body).toContain(`#### [\`src/limits.ts:2\`](https://github.com/octo/demo/blob/${HEAD}/src/limits.ts#L2)\n\n` +
+        "**Rejects the last seat**");
       // The lines count as posted: a later push does not comment them inline.
       expect((await store.get("octo/demo", 42))?.publishedLines).toEqual(["src/limits.ts:2"]);
       expect(await store.pendingPublication("octo/demo", 42)).toBeUndefined();
@@ -432,13 +435,21 @@ describe("reviewPullRequest", () => {
       expect(calls).toHaveLength(1);
     });
 
+    /** `count` findings at their hard bound of 1,500 characters a field, on lines 2, 3... */
+    function many(count: number, problem = (line: number) => `${line} ` + "x".repeat(1_490)) {
+      return Array.from({ length: count }, (_, i) => ({
+        file: "src/limits.ts", line: i + 2, problem: problem(i + 2),
+        example: "e".repeat(1_500), suggestion: "s".repeat(1_500), verification: "v".repeat(1_500),
+      }));
+    }
+
     test("the findings written in the body fit GitHub's limit and keep the unreviewed files", () => {
-      const long = { ...cannedReport().findings[0]!, problem: "x".repeat(19_000) };
       const report = cannedReport({ diff: { ...cannedReport().diff, omitted: ["bun.lock"] } });
-      const body = reviewBody(report, [2, 3, 4, 5].map((line) => ({ ...long, line })), { inline: false });
+      const body = reviewBody(report, many(40), { inline: false });
       expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
       expect(body).toContain("They are cut to fit GitHub's limit");
-      expect(body).toEndWith("x");
+      expect(body).toContain("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
+      expect(body).toContain("- and 30 more\n");
     });
 
     test("model text in the body cannot hide the unreviewed files", () => {
@@ -446,26 +457,28 @@ describe("reviewPullRequest", () => {
         ...cannedReport().findings[0]!, problem: "<!-- start", example: "```ts\nunclosed", suggestion: "<details>",
       };
       const report = cannedReport({ diff: { ...cannedReport().diff, omitted: ["bun.lock"] } });
-      const body = reviewBody(report, [hostile], { inline: false });
-      const list = body.indexOf("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
-      expect(list).toBeGreaterThan(0);
-      for (const marker of ["<!--", "```ts", "<details>", "GitHub refused the inline comments"]) {
-        expect(body.indexOf(marker)).toBeGreaterThan(list);
+      const body = reviewBody(report, [hostile], { inline: false, repository: { owner: "octo", repo: "demo" } });
+      // The titles listed before it are inert: the list item renders as text.
+      const list = "1 lock file(s) left out of an oversized diff: ";
+      const rendered = new MarkdownIt({ html: true }).render(body);
+      expect(rendered).toContain(`<li>${list}<code>bun.lock</code></li>`);
+      expect(rendered).not.toContain("<!--");
+      // The model text of the findings themselves still comes after it.
+      for (const marker of ["```ts", "\\<details>", "GitHub refused the inline comments"]) {
+        expect(body.indexOf(marker)).toBeGreaterThan(body.indexOf(list));
       }
     });
 
     test("a cut never splits a character, so GitHub never gets invalid UTF-8", () => {
       const emoji = "\u{1f600}";
       const report = cannedReport();
-      // One of the two shifts puts the cut in the middle of an emoji, in the
-      // fourth finding.
-      const finding = (line: number, shift = 0) =>
-        ({ ...cannedReport().findings[0]!, line, problem: "x".repeat(shift) + emoji.repeat(9_000) });
+      // One of the two shifts puts the cut in the middle of an emoji.
       for (const shift of [0, 1]) {
-        const body = reviewBody(report, [finding(2, shift), finding(3), finding(4), finding(5)], { inline: false });
+        const findings = many(40, () => "x".repeat(shift) + emoji.repeat(700));
+        const body = reviewBody(report, findings.map((f) => ({ ...f, verification: f.problem })), { inline: false });
         expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
         expect(body.isWellFormed()).toBe(true);
-        expect(body).toEndWith(emoji);
+        expect(body).toContain("They are cut to fit GitHub's limit");
       }
       // Lone surrogates written by a model are replaced too.
       expect(reviewBody(report, [{ ...cannedReport().findings[0]!, problem: "a\ud800b" }], { inline: false }))

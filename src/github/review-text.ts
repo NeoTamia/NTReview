@@ -6,6 +6,16 @@
 // its line. Text written by models goes through model-text.ts, which leaves
 // no mention, reference, link, image or HTML. Every text is cut on whole
 // characters and kept well formed.
+//
+// The only links and HTML are ours: links to a file line or a commit, built
+// from the repository name, a commit SHA and an encoded path, and the static
+// <details> tags folding the verification. Model text never adds one.
+//
+// The writing follows the reader of a review comment: the defect first, then
+// one example, then the fix, nothing the diff already shows. These rules are
+// adapted from the i-have-adhd skill by Ayoub Ghriss (MIT license,
+// https://github.com/ayghri/i-have-adhd).
+import { TARGET_LENGTH } from "../findings.ts";
 import type { ReviewReport } from "../pipeline.ts";
 import { INVISIBLE, inertPieces, literalSpan, type Piece } from "./model-text.ts";
 
@@ -13,15 +23,27 @@ type Finding = ReviewReport["findings"][number];
 
 /** Names shown per category before "and N more". */
 export const MAX_LISTED_FILES = 10;
+/** Findings listed in the review body before "and N more". */
+export const MAX_LISTED_FINDINGS = 10;
 /** Longest name shown, in characters, before it is cut. */
 const MAX_NAME_LENGTH = 200;
 /** GitHub refuses a review body over 65,536 characters. */
 export const MAX_BODY_LENGTH = 60_000;
 /**
- * Longest field of a finding sent to GitHub, in characters. Models write at
- * most 1,500 (findings.ts); this only bounds what a report could hold.
+ * Longest text of each field shown on GitHub, in characters: twice the length
+ * the models are asked for (findings.ts). A longer text is cut on a word with
+ * CUT_MARK, never refused; the report keeps it whole.
  */
-export const MAX_FIELD_LENGTH = 20_000;
+export const DISPLAY_LENGTH = {
+  problem: 2 * TARGET_LENGTH.problem,
+  example: 2 * TARGET_LENGTH.example,
+  suggestion: 2 * TARGET_LENGTH.suggestion,
+  verification: 2 * TARGET_LENGTH.verification,
+} as const;
+/** Longest title in the list of the review body. */
+const LIST_TITLE_LENGTH = 160;
+/** Added where a text was cut, inside it, so a cut code block closes after it. */
+export const CUT_MARK = " [...]";
 
 /** Characters replaced in a name: controls, and the invisible characters of model-text.ts. */
 const UNSAFE = new RegExp(`[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE}`, "gu");
@@ -103,53 +125,221 @@ export function unreviewedSection(report: ReviewReport): string {
   ].join("\n");
 }
 
-export function formatComment(finding: Finding): string {
-  return [
-    "**NTReview** - finding confirmed by an independent verification session.",
-    "",
-    findingPieces(finding).map((piece) => piece.text).join(""),
-  ].join("\n").toWellFormed();
-}
-
-/** The model text of a finding, each field made inert on its own: an open fence ends with its field. */
-function findingPieces(finding: Finding): Piece[] {
-  const label = (text: string): Piece => ({ text, atomic: false });
-  return [
-    ...fieldPieces(finding.problem),
-    label("\n\nExample: "),
-    ...fieldPieces(finding.example),
-    label("\n\nSuggested fix: "),
-    ...fieldPieces(finding.suggestion),
-    label("\n\nVerification: "),
-    ...fieldPieces(finding.verification),
-  ];
-}
-
-/** A field cut to MAX_FIELD_LENGTH before it is made inert, the cut said after it. */
-function fieldPieces(text: string): Piece[] {
-  if (text.length <= MAX_FIELD_LENGTH) return inertPieces(text);
-  return [
-    ...inertPieces(cutText(text, MAX_FIELD_LENGTH)),
-    { text: "\n\n_(cut: the full text is in the NTReview report)_", atomic: false },
-  ];
+/**
+ * Model text without long dashes: an em dash, or an en dash next to a space,
+ * becomes " - "; an en dash between two words or numbers becomes "-". Code
+ * too, so that nothing published holds one.
+ */
+export function plainDashes(text: string): string {
+  return text
+    .replace(/[ \t]*\u2014[ \t]*/g, " - ")
+    .replace(/[ \t]+\u2013[ \t]*|[ \t]*\u2013[ \t]+/g, " - ")
+    .replace(/\u2013/g, "-");
 }
 
 /**
- * Body of the published review: the count, then the unreviewed files. With
+ * At most `max` units of `text`, cut after a word when one ends in the last
+ * fifth, then CUT_MARK. The cut text is made inert afterwards, which closes a
+ * code block the cut left open.
+ */
+export function softCut(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = cutText(text, max);
+  const space = cut.search(/\s\S*$/);
+  return (space >= max * 0.8 ? cut.slice(0, space) : cut).trimEnd() + CUT_MARK;
+}
+
+/** Code spans of a line, as [start, end) ranges, for splitTitle only. */
+const CODE_SPAN = /(`+)(?:.*?[^`])?\1(?!`)/g;
+/** Abbreviations whose period does not end a sentence. */
+const ABBREVIATION = /(?:^|[\s(])(?:e\.g|i\.e|vs|cf)$/i;
+
+/**
+ * The first sentence of a problem, its title, and the rest. The sentence ends
+ * at a period, question or exclamation mark followed by a space or the end of
+ * the first line, outside code. No title when the problem opens with a code
+ * block.
+ */
+export function splitTitle(problem: string): { title: string; rest: string } {
+  const text = problem.trim();
+  const newline = text.indexOf("\n");
+  const first = newline < 0 ? text : text.slice(0, newline);
+  const after = newline < 0 ? "" : text.slice(newline + 1).replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+  if (/^\s*(?:`{3,}|~{3,})/.test(first)) return { title: "", rest: text };
+  const code = [...first.matchAll(CODE_SPAN)].map((m) => [m.index, m.index + m[0].length] as const);
+  for (const { index: at } of first.matchAll(/[.!?](?=\s|$)/g)) {
+    if (code.some(([start, end]) => at >= start && at < end)) continue;
+    if (ABBREVIATION.test(first.slice(0, at))) continue;
+    const rest = [first.slice(at + 1).trim(), after].filter((part) => part !== "").join("\n");
+    return { title: first.slice(0, at + 1).trim(), rest };
+  }
+  return { title: first.trim(), rest: after };
+}
+
+/** Owner and name of the repository, to build links to its files. */
+export interface RepositoryRef {
+  owner: string;
+  repo: string;
+}
+
+const NAME = /^[A-Za-z0-9_.-]{1,100}$/;
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** A path segment with every character but letters, digits and -_.~ percent-encoded. */
+function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment.toWellFormed())
+    .replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+/**
+ * Link to a line of a file at a commit, or null when a part is not what
+ * GitHub names hold. A path segment that is empty, "." or ".." gets no link,
+ * since a URL parser would resolve it, even percent-encoded, to another page.
+ */
+export function blobUrl(repository: RepositoryRef, sha: string, path: string, line: number): string | null {
+  const segments = path.split("/");
+  if (!NAME.test(repository.owner) || !NAME.test(repository.repo) || !SHA.test(sha)) return null;
+  if (!Number.isInteger(line) || line < 1 || path.length > 1_000) return null;
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return null;
+  const base = `https://github.com/${repository.owner}/${repository.repo}`;
+  return `${base}/blob/${sha}/${segments.map(encodeSegment).join("/")}#L${line}`;
+}
+
+/** `path:line` as inline code, linked to the line at `sha` when the parts allow it. */
+export function locationLink(path: string, line: number, sha: string, repository?: RepositoryRef): string {
+  const text = codeSpan(`${path}:${line}`);
+  const url = repository ? blobUrl(repository, sha, path, line) : null;
+  return url ? `[${text}](${url})` : text;
+}
+
+/** The short SHA as inline code, linked to the commit when the parts allow it. */
+function commitLink(sha: string, repository?: RepositoryRef): string {
+  const text = codeSpan(sha.slice(0, 7));
+  if (!repository || !SHA.test(sha) || !NAME.test(repository.owner) || !NAME.test(repository.repo)) return text;
+  return `[${text}](https://github.com/${repository.owner}/${repository.repo}/commit/${sha})`;
+}
+
+const label = (text: string, atomic = false): Piece => ({ text, atomic });
+
+/**
+ * A labelled field cut to its display length, then made inert: an open fence
+ * ends with its field. A field that opens with a code block starts on the
+ * next line, right after the label.
+ */
+function fieldPieces(name: string, text: string, max: number): Piece[] {
+  const pieces = inertPieces(softCut(plainDashes(text ?? "").trim(), max));
+  return [label(`\n\n${name}:${pieces[0]?.text.startsWith("\n") ? "" : " "}`), ...pieces];
+}
+
+/**
+ * The text of a finding, each model field made inert on its own: the title in
+ * bold, the rest of the problem, the example, the fix, and the verification
+ * folded in a <details> block. Only the wrapper tags are ours; a blank line
+ * after </summary> lets GitHub render the Markdown inside.
+ */
+function findingPieces(finding: Finding): Piece[] {
+  const { title, rest } = splitTitle(softCut(plainDashes(finding.problem ?? "").trim(), DISPLAY_LENGTH.problem));
+  const verification = plainDashes(finding.verification ?? "").trim();
+  return [
+    ...(title ? [label("**"), ...inertPieces(title), label("**")] : []),
+    ...(rest ? [label(title ? "\n\n" : ""), ...inertPieces(rest)] : []),
+    ...fieldPieces("Example", finding.example, DISPLAY_LENGTH.example),
+    ...fieldPieces("Fix", finding.suggestion, DISPLAY_LENGTH.suggestion),
+    ...(verification
+      ? [
+        label("\n\n<details><summary>Verification</summary>\n\n", true),
+        ...inertPieces(softCut(verification, DISPLAY_LENGTH.verification)),
+        label("\n\n</details>", true),
+      ]
+      : []),
+  ];
+}
+
+export function formatComment(finding: Finding): string {
+  return findingPieces(finding).map((piece) => piece.text).join("").toWellFormed();
+}
+
+function plural(count: number, one: string, many = one + "s"): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** First line of the body: how many issues this review posts. */
+function verdictLine(report: ReviewReport, findings: Finding[]): string {
+  const shown = new Set(findings.map((f) => `${f.file}:${f.line}`));
+  const posted = (report.findings ?? []).filter((f) => !shown.has(`${f.file}:${f.line}`)).length;
+  const fresh = posted ? "new confirmed issue" : "confirmed issue";
+  const count = findings.length ? `**${plural(findings.length, fresh)}**` : `**No ${fresh}**`;
+  return posted ? `${count} (${posted} already posted)` : count;
+}
+
+/** One line per finding, `path:line` linked to the file, then its title. */
+function findingList(report: ReviewReport, findings: Finding[], repository?: RepositoryRef): string {
+  if (!findings.length) return "";
+  const lines = findings.slice(0, MAX_LISTED_FINDINGS).map((f) => {
+    const { title } = splitTitle(plainDashes(f.problem ?? ""));
+    const text = title ? inertPieces(softCut(title, LIST_TITLE_LENGTH)).map((p) => p.text).join("") : "";
+    return `- ${locationLink(f.file, f.line, report.head, repository)}${text ? `: ${text}` : ""}`;
+  });
+  if (findings.length > MAX_LISTED_FINDINGS) lines.push(`- and ${findings.length - MAX_LISTED_FINDINGS} more`);
+  return lines.join("\n");
+}
+
+/** Candidates that were not posted, by cause, or "" when there are none. */
+function notPostedLine(report: ReviewReport): string {
+  const unverified = (report.verification?.verdicts ?? []).filter((v) => v.verdict === "unverified").length;
+  const parts = [
+    [report.verification?.rejected ?? 0, "rejected by verification"],
+    [unverified, "left unverified"],
+    [report.compatibilityRisks?.length ?? 0, "compatibility risk (advisory)", "compatibility risks (advisory)"],
+    [report.review?.invalid?.length ?? 0, "set aside as invalid"],
+    [report.review?.droppedByCap ?? 0, "over the verification cap"],
+  ] as const;
+  const shown = parts.filter(([count]) => count > 0)
+    .map(([count, one, many]) => `${count} ${count === 1 || !many ? one : many}`);
+  return shown.length ? `Not posted: ${shown.join(", ")}.` : "";
+}
+
+/** Last line of the body: what was reviewed, at which commit, by which models. */
+function scopeLine(report: ReviewReport, repository?: RepositoryRef): string {
+  const files = report.diff?.files?.length ?? 0;
+  const incremental = report.incremental?.mode === "incremental" ? report.incremental : undefined;
+  const kind = report.review?.routing?.deep ? "Deep review" : incremental ? "Incremental review" : "Full review";
+  const reused = incremental?.reusedFiles.length
+    ? ` (${incremental.reusedFiles.length} unchanged since ${commitLink(incremental.previousHead, repository)}, ` +
+      "not read again)"
+    : "";
+  const models = [...new Set((report.review?.passes ?? []).map((pass) => pass.model))];
+  const reviewers = (models.length ? models : [report.model]).filter(Boolean).map(codeSpan);
+  const by = reviewers.length ? `, by ${reviewers.join(" and ")}` : "";
+  const verified = report.verifyModel ? `, verified by ${codeSpan(report.verifyModel)}` : "";
+  const at = report.head ? ` at ${commitLink(report.head, repository)}` : "";
+  return `${kind} of ${plural(files, "file")}${reused}${at}${by}${verified}.`;
+}
+
+/**
+ * Body of the published review: the verdict, the list of findings, what was
+ * not posted, the unreviewed files and the scope of the review. With
  * `inline: false`, GitHub refused the inline comments and the findings are
  * written in the body instead. They come last, after the list of unreviewed
  * files, and only they are cut to fit GitHub's limit, never inside a code
  * span.
  */
-export function reviewBody(report: ReviewReport, findings: Finding[], options = { inline: true }): string {
-  const header = findings.length
-    ? `NTReview · ${findings.length} confirmed finding(s)`
-    : "NTReview · no new confirmed finding";
-  const unreviewed = unreviewedSection(report);
-  const head = [header, ...(unreviewed ? [unreviewed] : [])];
-  if (options.inline || !findings.length) return head.join("\n\n").toWellFormed();
+export function reviewBody(
+  report: ReviewReport,
+  findings: Finding[],
+  options: { inline?: boolean; repository?: RepositoryRef } = {},
+): string {
+  const { inline = true, repository } = options;
+  const head = [
+    verdictLine(report, findings),
+    findingList(report, findings, repository),
+    notPostedLine(report),
+    unreviewedSection(report),
+    scopeLine(report, repository),
+  ].filter((part) => part !== "");
+  if (inline || !findings.length) return head.join("\n\n").toWellFormed();
   const pieces = findings.flatMap((f, i): Piece[] => [
-    { text: `${i ? "\n\n" : ""}#### ${codeSpan(`${f.file}:${f.line}`)}\n\n`, atomic: true },
+    label(`${i ? "\n\n" : ""}#### ${locationLink(f.file, f.line, report.head, repository)}\n\n`, true),
     ...findingPieces(f),
   ]);
   let notice = "GitHub refused the inline comments (HTTP 422), for example because a line is no longer " +
@@ -159,5 +349,5 @@ export function reviewBody(report: ReviewReport, findings: Finding[], options = 
     notice += " They are cut to fit GitHub's limit: the full text is in the NTReview report.";
     rest = cutPieces(pieces, MAX_BODY_LENGTH - [...head, notice, ""].join("\n\n").length);
   }
-  return [...head, notice, rest].join("\n\n");
+  return [...head, notice, rest].join("\n\n").toWellFormed();
 }

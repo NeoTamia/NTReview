@@ -174,7 +174,7 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   expect(fallback.log).toEndWith(": published:body");
   expect(fallback.job).toMatchObject({ status: "done", result: "published:body" });
   expect(reviews).toHaveLength(4);
-  expect(reviews[3]!.body).toContain("#### `a.ts:1`\n\nWrong letter");
+  expect(reviews[3]!.body).toMatch(/#### \[`a\.ts:1`\]\(https:\/\/github\.com\/octo\/demo\/blob\/[0-9a-f]{40}\/a\.ts#L1\)\n\n\*\*Wrong letter\*\*/);
   expect((await state.get("octo/demo", 1))?.publishedLines).toEqual(["a.ts:1"]);
 
   // A 502 may come after the comments were posted: the job waits for a person.
