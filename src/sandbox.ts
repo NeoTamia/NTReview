@@ -58,8 +58,8 @@ export interface SandboxBackend {
   cleanStale?(): Promise<void>;
 }
 
-/** File name of the script, at the root of the copied revision. */
-const SCRIPT = { python: ".ntreview-run.py", typescript: ".ntreview-run.ts" } as const;
+/** Extension of the script, written at the root of the copied revision. */
+const EXTENSION = { python: "py", typescript: "ts" } as const;
 
 /** Bytes kept of each output stream before it is cut; the rest is drained. */
 const KEEP_BYTES = 64 * 1024;
@@ -91,7 +91,13 @@ export function execFileCapped(
     };
     child.stdout!.on("data", keep(out));
     child.stderr!.on("data", keep(err));
-    if (options.stdin) options.stdin.pipe(child.stdin!);
+    if (options.stdin) {
+      // A command that exits before reading all of its input breaks the pipe:
+      // an unhandled EPIPE would stop the runner.
+      child.stdin!.on("error", () => {});
+      options.stdin.on("error", () => child.kill("SIGKILL"));
+      options.stdin.pipe(child.stdin!);
+    }
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -119,21 +125,47 @@ export function cutOutput(text: string, max: number = RUN_LIMITS.outputChars): s
   return text.length <= max ? text : `${text.slice(0, max)}\n[output cut at ${max} characters]`;
 }
 
+export interface Staged {
+  /** Directory to remove once the run ended; it holds `root`, mode 0700. */
+  owner: string;
+  /** The copied revision and the script, readable by any user (mode 0755/0644). */
+  root: string;
+  /** File name of the script, at the root, which no repository file holds. */
+  script: string;
+}
+
 /**
  * Copy the files and the script into a new host directory. A path that would
  * leave it (absolute, "..", NUL) is skipped: names come from the pull request.
+ * The copy is readable by the unprivileged user of a container whatever the
+ * umask, inside an owner directory only the runner can enter. A failed copy
+ * leaves nothing behind.
  */
-export async function stageFiles(request: Pick<RunRequest, "files" | "language" | "code">): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "ntreview-run-"));
-  for (const [path, text] of Object.entries(request.files)) {
-    if (!path || path.includes("\0") || path.startsWith("/") || path.split(/[\\/]/).includes("..")) continue;
-    const target = resolve(root, path);
-    if (!target.startsWith(root + sep)) continue;
-    await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, text);
+export async function stageFiles(request: Pick<RunRequest, "files" | "language" | "code">): Promise<Staged> {
+  const owner = await mkdtemp(join(tmpdir(), "ntreview-run-"));
+  const root = join(owner, "w");
+  try {
+    await mkdir(root);
+    await chmod(root, 0o755);
+    for (const [path, text] of Object.entries(request.files)) {
+      if (!path || path.includes("\0") || path.startsWith("/") || path.split(/[\\/]/).includes("..")) continue;
+      const target = resolve(root, path);
+      if (!target.startsWith(root + sep)) continue;
+      await mkdir(dirname(target), { recursive: true });
+      for (let dir = dirname(target); dir.startsWith(root + sep); dir = dirname(dir)) await chmod(dir, 0o755);
+      await writeFile(target, text);
+      await chmod(target, 0o644);
+    }
+    let script: string;
+    do script = `.ntreview-run-${randomBytes(6).toString("hex")}.${EXTENSION[request.language]}`;
+    while (Object.hasOwn(request.files, script));
+    await writeFile(join(root, script), request.code);
+    await chmod(join(root, script), 0o644);
+    return { owner, root, script };
+  } catch (error) {
+    await rm(owner, { recursive: true, force: true });
+    throw error;
   }
-  await writeFile(join(root, SCRIPT[request.language]), request.code);
-  return root;
 }
 
 /**
@@ -146,8 +178,8 @@ const SBX_ENV = [
 ];
 
 /** Command that runs the script inside the sandbox, with its own time limit. */
-function interpreter(language: RunLanguage): string[] {
-  return language === "python" ? ["python3", SCRIPT.python] : ["bun", "run", SCRIPT.typescript];
+function interpreter(language: RunLanguage, script: string): string[] {
+  return language === "python" ? ["python3", script] : ["bun", "run", script];
 }
 
 /** Name of the sandbox of a key: a hash, so no key text reaches a command line. */
@@ -197,14 +229,15 @@ export class SbxBackend implements SandboxBackend {
     const dir = `/tmp/ntreview/${randomBytes(8).toString("hex")}`;
     const staged = await stageFiles(request);
     try {
-      const tar = spawn("tar", ["-C", staged, "-cf", "-", "."], { stdio: ["ignore", "pipe", "ignore"] });
+      const tar = spawn("tar", ["-C", staged.root, "-cf", "-", "."], { stdio: ["ignore", "pipe", "ignore"] });
       const copied = await execFileCapped(this.sbx, ["exec", "-i", name, "sh", "-c", `mkdir -p ${dir} && tar -xf - -C ${dir}`], {
         stdin: tar.stdout,
         timeoutMs: 120_000,
       });
       if (copied.code !== 0) throw new Error(`copy into the sandbox failed: ${copied.stderr.trim().slice(0, 300)}`);
       const ran = await execFileCapped(this.sbx, [
-        "exec", "-w", dir, name, ...SBX_ENV, "timeout", "-k", "5", String(RUN_LIMITS.seconds), ...interpreter(request.language),
+        "exec", "-w", dir, name, ...SBX_ENV, "timeout", "-k", "5", String(RUN_LIMITS.seconds),
+        ...interpreter(request.language, staged.script),
       ], { timeoutMs: (RUN_LIMITS.seconds + 30) * 1000 });
       // Awaited: the runs of a long job must not pile up in the microVM.
       await execFileCapped(this.sbx, ["exec", name, "rm", "-rf", dir], { timeoutMs: 30_000 }).catch(() => {});
@@ -216,13 +249,15 @@ export class SbxBackend implements SandboxBackend {
         durationMs: Date.now() - started,
       };
     } finally {
-      await rm(staged, { recursive: true, force: true });
+      await rm(staged.owner, { recursive: true, force: true });
     }
   }
 
+  /** Throws when sbx could not remove it: the runner tries again later. */
   async release(key: string): Promise<void> {
     this.ready.delete(key);
-    await execFileCapped(this.sbx, ["rm", "-f", sandboxName(key)], { timeoutMs: 60_000 }).catch(() => {});
+    const removed = await execFileCapped(this.sbx, ["rm", "-f", sandboxName(key)], { timeoutMs: 60_000 });
+    if (removed.code !== 0 || removed.timedOut) throw new Error(`sbx rm failed: ${removed.stderr.trim().slice(0, 200)}`);
   }
 
   async cleanStale(): Promise<void> {
@@ -262,8 +297,6 @@ export class DockerBackend implements SandboxBackend {
   async run(request: RunRequest): Promise<RunResult> {
     const started = Date.now();
     const staged = await stageFiles(request);
-    // The unprivileged user of the container reads the copy.
-    await chmod(staged, 0o755);
     const name = `ntreview-run-${randomBytes(8).toString("hex")}`;
     const docker = this.options.command ?? "docker";
     const image = this.options.images?.[request.language] ??
@@ -275,8 +308,8 @@ export class DockerBackend implements SandboxBackend {
         "--memory", this.options.memory ?? "1g", "--cpus", String(this.options.cpus ?? 1), "--pids-limit", "256",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
         "--runtime", this.options.runtime ?? "runsc",
-        "-v", `${staged}:/work:ro`, "-w", "/work",
-        image, "timeout", "-k", "5", String(RUN_LIMITS.seconds), ...interpreter(request.language),
+        "-v", `${staged.root}:/work:ro`, "-w", "/work",
+        image, "timeout", "-k", "5", String(RUN_LIMITS.seconds), ...interpreter(request.language, staged.script),
       ], {
         timeoutMs: (RUN_LIMITS.seconds + 30) * 1000,
         onTimeout: async () => {
@@ -291,7 +324,7 @@ export class DockerBackend implements SandboxBackend {
         durationMs: Date.now() - started,
       };
     } finally {
-      await rm(staged, { recursive: true, force: true });
+      await rm(staged.owner, { recursive: true, force: true });
     }
   }
 
@@ -357,11 +390,36 @@ export async function startRunner(options: RunnerOptions): Promise<{ stop(): Pro
   for (const entry of await readdir(tmpdir()).catch(() => [] as string[])) {
     if (entry.startsWith("ntreview-run-")) await rm(join(tmpdir(), entry), { recursive: true, force: true });
   }
+  /** Keys being released, or released: their runs are refused, by time of release. */
+  const closed = new Map<string, number>();
+  /** Keys whose removal failed, tried again by the reaper and at stop. */
+  const failedRelease = new Set<string>();
+  /**
+   * Release a key once its accepted runs ended, so that none creates a
+   * sandbox after its removal. A failed removal is kept for a new attempt.
+   */
+  const release = async (key: string) => {
+    closed.set(key, Date.now());
+    lastUsed.delete(key);
+    await queues.get(key)?.catch(() => {});
+    try {
+      await options.backend.release(key);
+      failedRelease.delete(key);
+      return true;
+    } catch (failure) {
+      failedRelease.add(key);
+      log(`release ${sandboxName(key)} failed: ${failure instanceof Error ? failure.message : String(failure)}`);
+      return false;
+    }
+  };
+
   await mkdir(dirname(options.socket), { recursive: true, mode: 0o700 });
   await rm(options.socket, { force: true });
   const server = Bun.serve({
     unix: options.socket,
     maxRequestBodySize: RUN_LIMITS.bodyBytes,
+    // A run holds its request open for up to a few minutes: no idle cut-off.
+    idleTimeout: 0,
     async fetch(req) {
       if (!authorized(req)) return new Response("unauthorized", { status: 401 });
       const url = new URL(req.url);
@@ -374,14 +432,14 @@ export async function startRunner(options: RunnerOptions): Promise<{ stop(): Pro
       if (req.method === "DELETE" && url.pathname === "/sandbox") {
         const key = (body as { key?: unknown })?.key;
         if (typeof key !== "string" || !key) return new Response("key required", { status: 400 });
-        lastUsed.delete(key);
-        await options.backend.release(key);
-        return Response.json({ released: true });
+        const released = await release(key);
+        return Response.json({ released }, { status: released ? 200 : 502 });
       }
       if (req.method !== "POST" || url.pathname !== "/run") return new Response("not found", { status: 404 });
       const error = checkRunRequest(body);
       if (error) return new Response(error, { status: 400 });
       const request = body as RunRequest;
+      if (closed.has(request.key)) return new Response("this review job has ended", { status: 409 });
       if (!lastUsed.has(request.key) && lastUsed.size >= (options.maxKeys ?? 4)) {
         return new Response("too many review jobs hold a sandbox, try again later", { status: 503 });
       }
@@ -397,6 +455,10 @@ export async function startRunner(options: RunnerOptions): Promise<{ stop(): Pro
         }
       });
       queues.set(request.key, result);
+      // A settled run is forgotten, unless another one queued behind it.
+      void result.catch(() => {}).finally(() => {
+        if (queues.get(request.key) === result) queues.delete(request.key);
+      });
       try {
         const done = await result;
         log(`run ${sandboxName(request.key)} ${request.language}: exit ${done.exitCode}${done.timedOut ? " (timed out)" : ""} in ${done.durationMs} ms`);
@@ -410,18 +472,17 @@ export async function startRunner(options: RunnerOptions): Promise<{ stop(): Pro
   await chmod(options.socket, 0o660);
   const reaper = setInterval(() => {
     const idle = options.idleMs ?? 15 * 60_000;
-    for (const [key, at] of lastUsed) {
-      if (Date.now() - at < idle) continue;
-      lastUsed.delete(key);
-      void options.backend.release(key);
-    }
+    for (const [key, at] of lastUsed) if (Date.now() - at >= idle && !queues.has(key)) void release(key);
+    for (const key of failedRelease) void release(key);
+    // A released key is refused for a day, then forgotten.
+    for (const [key, at] of closed) if (Date.now() - at > 24 * 3_600_000 && !failedRelease.has(key)) closed.delete(key);
   }, 60_000);
   log(`runner listening on ${options.socket} with ${options.backend.name}`);
   return {
     async stop() {
       clearInterval(reaper);
       server.stop(true);
-      for (const key of lastUsed.keys()) await options.backend.release(key);
+      for (const key of new Set([...lastUsed.keys(), ...failedRelease])) await release(key);
     },
   };
 }

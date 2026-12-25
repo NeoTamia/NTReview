@@ -2,7 +2,7 @@ import { afterAll } from "bun:test";
 // Shared test helpers: a real temporary Git repository and a fake provider.
 // Everything runs offline; no live model is ever called from the tests.
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -90,8 +90,10 @@ export class FakeProvider implements ReviewProvider {
     await this.behavior.onSession?.(req);
     if (req.signal.aborted) throw new Error("session aborted");
     const out = req.mode === "review" ? this.behavior.review?.(req) : this.behavior.verify?.(req);
-    if (out instanceof Error) throw out;
+    // Like the MCP server, the runs are recorded in the session directory.
     const runs = this.behavior.runs?.(req);
+    if (runs?.length) await appendFile(join(req.workDir, "runs.jsonl"), runs.map((r) => JSON.stringify(r) + "\n").join(""));
+    if (out instanceof Error) throw out;
     return { model: req.model, submissions: out ?? [], trace: [], ...(runs ? { runs } : {}) };
   }
 }
