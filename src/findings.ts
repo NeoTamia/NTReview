@@ -20,16 +20,33 @@ export interface Verdict {
   evidence?: VerdictEvidence;
 }
 
+/**
+ * Lengths, in characters, the models are asked to keep to. They are targets,
+ * not limits: a finding is never refused for going past one, since a refused
+ * finding can lose a real bug. The review text shown on GitHub is cut at
+ * twice these lengths (github/review-text.ts); the report keeps every word.
+ */
+export const TARGET_LENGTH = { problem: 300, example: 200, suggestion: 300, verification: 250 } as const;
+
 export const findingInputSchema = {
   type: "object",
   properties: {
     file: { type: "string", description: "Repository-relative path of the changed file" },
     line: { type: "integer", description: "1-based line number of an ADDED line in the new file" },
-    problem: { type: "string", description: "What regresses and why" },
-    example: { type: "string", description: "Concrete failing input and observable impact" },
+    problem: {
+      type: "string",
+      description: `One or two sentences, at most ${TARGET_LENGTH.problem} characters. The first sentence ` +
+        "names the defect plainly and is used as the title. No recap of code or docs visible in the diff.",
+    },
+    example: {
+      type: "string",
+      description: `One concrete input, its wrong result and the expected one, ideally one line, at most ` +
+        `${TARGET_LENGTH.example} characters.`,
+    },
     suggestion: {
       type: "string",
-      description: "Minimal fix compatible with the intended behavior",
+      description: `The smallest compatible fix, code first, then at most one short sentence, at most ` +
+        `${TARGET_LENGTH.suggestion} characters.`,
     },
   },
   required: ["file", "line", "problem", "example", "suggestion"],
@@ -42,7 +59,11 @@ export const verdictInputSchema = {
     file: { type: "string" },
     line: { type: "integer" },
     verdict: { type: "string", enum: ["confirm", "compatibility", "reject", "unverified"] },
-    reason: { type: "string", description: "Evidence for the decision" },
+    reason: {
+      type: "string",
+      description: `Evidence for the decision in one or two sentences, at most ${TARGET_LENGTH.verification} ` +
+        "characters: what you checked or reproduced and the result. Do not restate the finding.",
+    },
     evidence: {
       type: "string",
       enum: ["direct", "unverified"],
@@ -68,12 +89,17 @@ export const inspectInputSchema = {
 type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 
 const MAX_FILE = 300;
+/**
+ * Hard bound of a text field. The tool refuses a longer one with an error the
+ * model reads and can resubmit from; it only stops runaway text, far above
+ * TARGET_LENGTH.
+ */
 const MAX_TEXT = 1500;
 
 function checkString(value: unknown, field: string, max: number): string | null {
   if (typeof value !== "string") return `${field} must be a string`;
   if (!value.trim()) return `${field} must not be empty`;
-  if (value.length > max) return `${field} exceeds ${max} characters`;
+  if (value.length > max) return `${field} exceeds ${max} characters: shorten it and submit again`;
   return null;
 }
 
