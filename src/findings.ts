@@ -45,8 +45,8 @@ export const findingInputSchema = {
     },
     suggestion: {
       type: "string",
-      description: `The smallest compatible fix, code first, then at most one short sentence, at most ` +
-        `${TARGET_LENGTH.suggestion} characters.`,
+      description: "The smallest compatible fix, code first, always in `inline code` or a fenced block, " +
+        `then at most one short sentence, at most ${TARGET_LENGTH.suggestion} characters.`,
     },
   },
   required: ["file", "line", "problem", "example", "suggestion"],
@@ -103,6 +103,11 @@ function checkString(value: unknown, field: string, max: number): string | null 
   return null;
 }
 
+/** Trimmed text with "\n" line breaks: a lone "\r" is a line break for Markdown too. */
+function text(value: unknown): string {
+  return (value as string).replace(/\r\n?/g, "\n").trim();
+}
+
 function checkLine(value: unknown): string | null {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 10_000_000) {
     return "line must be an integer between 1 and 10000000";
@@ -152,9 +157,9 @@ export function parseFinding(raw: unknown): Result<Finding> {
     value: {
       file: normalizePath(record.file as string),
       line: record.line as number,
-      problem: (record.problem as string).trim(),
-      example: (record.example as string).trim(),
-      suggestion: (record.suggestion as string).trim(),
+      problem: text(record.problem),
+      example: text(record.example),
+      suggestion: text(record.suggestion),
     },
   };
 }
@@ -190,7 +195,7 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
       file: normalizePath(record.file as string),
       line: record.line as number,
       verdict: record.verdict,
-      reason: (record.reason as string).trim(),
+      reason: text(record.reason),
       ...(evidence ? { evidence } : {}),
     },
   };
