@@ -8,7 +8,8 @@
 // - Code. A fenced block or a code span written by the model is written again
 //   with a fence longer than any backtick run inside, a block always at the
 //   start of a line and closed. GitHub notifies nobody and links nothing from
-//   code, so code is kept byte for byte: a suggestion can be copied as is.
+//   code, so code is kept byte for byte: a suggestion can be copied as is. A
+//   block is one atomic piece: a cut never falls inside it.
 // - Tokens. Outside code, a mention, a reference or a word holding a URL
 //   becomes a code span of its own: readable and exact, but inert. A span
 //   right after another joins it, since their fences would fuse otherwise.
@@ -29,6 +30,15 @@ export interface Piece {
   atomic: boolean;
   /** Text of a code span, so that a span written right after it joins it. */
   code?: string;
+  /** A fenced block, from its opening fence to its closing fence. */
+  block?: boolean;
+  /** Escaped prose: neither code nor a line break. */
+  prose?: boolean;
+}
+
+export interface InertOptions {
+  /** Replace long dashes in prose, never in code (see plainDashes). */
+  dashes?: boolean;
 }
 
 /**
@@ -83,7 +93,7 @@ export function inertMarkdown(text: string): string {
   return inertPieces(text).map((piece) => piece.text).join("");
 }
 
-export function inertPieces(text: string): Piece[] {
+export function inertPieces(text: string, options: InertOptions = {}): Piece[] {
   const lines = text.toWellFormed().replace(/\r\n?/g, "\n").replace(UNSAFE, "\ufffd").split("\n");
   const out: Piece[] = [];
   const table = lines.some((line) => DELIMITER_ROW.test(line));
@@ -101,11 +111,11 @@ export function inertPieces(text: string): Piece[] {
       // Even the first line: a caller may write a label before the text. A
       // cut may fall in the block, which stays open and code, not in its fence.
       const [opening, rest] = codeBlock(body, info);
-      out.push(plain("\n"), { text: opening, atomic: true }, plain(rest));
+      out.push(plain("\n"), { text: opening + rest, atomic: true, block: true });
       continue;
     }
     if (i > 0) out.push(plain("\n"));
-    proseLine(lines[i]!, table, out);
+    proseLine(lines[i]!, table, out, options);
   }
   for (const piece of out) if (piece.code !== undefined) piece.text += literalSpan(piece.code);
   return out;
@@ -160,7 +170,7 @@ function codeBlock(body: string[], info: string): [string, string] {
  * span holding `|` stays prose, since a table cell would split it. Runs left
  * alone are escaped.
  */
-function proseLine(line: string, table: boolean, out: Piece[]): void {
+function proseLine(line: string, table: boolean, out: Piece[], options: InertOptions): void {
   const runs = [...line.matchAll(/`+/g)].map((m) => ({ start: m.index, end: m.index + m[0].length }));
   const byLength = new Map<number, number[]>();
   runs.forEach((run, k) => {
@@ -183,7 +193,7 @@ function proseLine(line: string, table: boolean, out: Piece[]): void {
     const close = runs[same[p]!]!;
     const content = line.slice(run.end, close.start);
     if (!table || !content.includes("|")) {
-      prose(line.slice(done, run.start), out);
+      prose(line.slice(done, run.start), out, done === 0, options);
       // GitHub removes one space on each side when there is one on both.
       const padded = content.length > 2 && content.startsWith(" ") && content.endsWith(" ") && /[^ ]/.test(content);
       span(padded ? content.slice(1, -1) : content, out);
@@ -191,14 +201,28 @@ function proseLine(line: string, table: boolean, out: Piece[]): void {
     }
     k = same[p]!;
   }
-  prose(line.slice(done), out);
+  prose(line.slice(done), out, done === 0, options);
 }
 
 /** Prose: tokens become code spans, the rest is escaped. */
-function prose(text: string, out: Piece[]): void {
+function prose(text: string, out: Piece[], lineStart: boolean, options: InertOptions): void {
   let done = 0;
+  // Dashes go before the tokens: a URL ends at the space of " - ". A dash
+  // that starts a line becomes a hyphen escaped below, which opens no list
+  // item and makes no heading of the line above.
+  const lead = options.dashes && lineStart ? /^([ \t]*)[\u2013\u2014][ \t]*/.exec(text) : null;
+  if (lead) {
+    const rest = plainDashes(text.slice(lead[0].length));
+    text = `${lead[1]}-${rest ? " " + rest : ""}`;
+  } else if (options.dashes) {
+    text = plainDashes(text);
+  }
+  const push = (from: number, to: number) => {
+    const escaped = text.slice(from, to).replace(ESCAPED, "\\$&");
+    out.push({ text: lead && from === 0 ? escaped.replace(/^([ \t]*)-/, "$1\\-") : escaped, atomic: false, prose: true });
+  };
   const emit = (start: number, end: number) => {
-    if (start > done) out.push(plain(text.slice(done, start).replace(ESCAPED, "\\$&")));
+    if (start > done) push(done, start);
     span(text.slice(start, end), out);
     done = end;
   };
@@ -229,7 +253,18 @@ function prose(text: string, out: Piece[]): void {
       last = end;
     }
   }
-  if (done < text.length) out.push(plain(text.slice(done).replace(ESCAPED, "\\$&")));
+  if (done < text.length) push(done, text.length);
+}
+
+/**
+ * Prose without long dashes: an em dash, or an en dash next to a space,
+ * becomes " - "; an en dash between two words or numbers becomes "-".
+ */
+export function plainDashes(text: string): string {
+  return text
+    .replace(/[ \t]*\u2014[ \t]*/g, " - ")
+    .replace(/[ \t]+\u2013[ \t]*|[ \t]*\u2013[ \t]+/g, " - ")
+    .replace(/\u2013/g, "-");
 }
 
 /**

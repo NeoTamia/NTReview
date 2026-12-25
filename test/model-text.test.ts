@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { inertMarkdown } from "../src/github/model-text.ts";
+import { inertMarkdown, inertPieces, plainDashes } from "../src/github/model-text.ts";
 import { codeSpan } from "../src/github/review-text.ts";
 import { expectInert, problems } from "./inert.ts";
 
@@ -362,5 +362,30 @@ describe("the inert checker allows only what the caller built", () => {
     const text = inertMarkdown(`[\`a.ts:1\`](${url})\n\n${details[0]}\n\n${details[1]}`);
     // Checked with nothing allowed: no link and no HTML block at all.
     expect(problems(text)).toEqual([]);
+  });
+});
+
+describe("pieces and long dashes", () => {
+  test("a fenced block is one atomic piece, prose pieces are marked", () => {
+    const pieces = inertPieces("see `a` then\n```ts\n@x\n```\nend");
+    expect(pieces.filter((p) => p.block).map((p) => p.text)).toEqual(["```ts\n@x\n```"]);
+    expect(pieces.filter((p) => p.block).every((p) => p.atomic)).toBe(true);
+    expect(pieces.filter((p) => p.prose).map((p) => p.text)).toEqual(["see ", " then", "end"]);
+  });
+
+  test("dashes are replaced in prose only, and only when asked", () => {
+    const text = "a \u2014 b `c\u2014d`\n```\n    \u2014 e\n```\nf\u2013g";
+    expect(inertMarkdown(text)).toContain("a \u2014 b");
+    const out = inertPieces(text, { dashes: true }).map((p) => p.text).join("");
+    expect(out).toBe("a - b `c\u2014d`\n```\n    \u2014 e\n```\nf-g");
+  });
+
+  test("a dash that starts a line becomes an escaped hyphen, and a URL ends before a dash", () => {
+    const out = (text: string) => inertPieces(text, { dashes: true }).map((p) => p.text).join("");
+    expect(out("Title\n\u2014\nrest")).toBe("Title\n\\-\nrest");
+    expect(out("  \u2014 item")).toBe("  \\- item");
+    expect(out("\u2014@a")).toBe("\\- `@a`");
+    expect(out("see https://x.example\u2014then")).toBe("see `https://x.example` - then");
+    expect(plainDashes("a\u2014b 1\u20132")).toBe("a - b 1-2");
   });
 });
