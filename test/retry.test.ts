@@ -111,7 +111,8 @@ describe("session retry", () => {
       },
     });
     expect((await run(verify, { verifyTimeoutMs: 20 })).report).toMatchObject({ errorCode: "session_timeout", findings: [] });
-  });
+    // Ten reviews with real Git repositories: a slow CI runner needs more than 5 s.
+  }, 30_000);
 
   test("the queue never restarts a timed-out or overdue job", async () => {
     for (const code of ["session_timeout", "review_deadline"] as const) {
