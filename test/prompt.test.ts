@@ -169,7 +169,13 @@ describe("severity", () => {
   test("is asked from the model, optional in older reports, and checked", () => {
     expect(findingInputSchema.required).toContain("severity");
     expect(findingInputSchema.properties.severity.enum).toEqual(["critical", "major", "minor"]);
-    expect(loadSkill()).toContain("- severity: critical for a security hole");
+    expect(loadSkill()).toContain("- severity: critical when a release would be blocked for it");
+    expect(verdictInputSchema.properties.severity.enum).toEqual(["critical", "major", "minor"]);
+    expect(parseVerdict({ file: "a.ts", line: 2, verdict: "confirm", reason: "r", severity: "minor" }))
+      .toMatchObject({ ok: true, value: { severity: "minor" } });
+    expect(parseVerdict({ file: "a.ts", line: 2, verdict: "confirm", reason: "r", severity: "huge" })).toMatchObject({ ok: false });
+    expect(verifyPrompt({ ...finding, severity: "major" })).toContain("- severity given by the reviewer: major");
+    expect(verifyPrompt()).toContain("For a confirmation, give the severity you find");
     expect(parseFinding({ ...finding, severity: "major" })).toEqual({ ok: true, value: { ...finding, severity: "major" } });
     expect(parseFinding(finding)).toEqual({ ok: true, value: finding });
     expect(parseFinding({ ...finding, severity: "blocker" }))

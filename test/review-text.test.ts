@@ -109,7 +109,7 @@ describe("unreviewed files in the review body", () => {
   test("nothing is added when every file was read", () => {
     expect(unreviewedSection(report({}))).toBe("");
     expect(reviewBody(report({}), [{ file: "a.ts", line: 1, problem: "Bad." } as never]))
-      .toBe("**1 confirmed issue** · Risk: Low\n\n- `a.ts:1`: Bad.\n\nFull review of 0 files.");
+      .toBe("**1 confirmed issue** · Risk: Moderate\n\n- `a.ts:1`: Bad.\n\nFull review of 0 files.");
   });
 
   test("each cause has its own line, with its count", () => {
@@ -134,7 +134,7 @@ describe("unreviewed files in the review body", () => {
   test("a hostile name cannot add a line, a heading or a mention", () => {
     const body = reviewBody(report({ deferred: ["x\n\n# @everyone see [here](https://evil.example)"] }), []);
     expect(body.split("\n")).toHaveLength(7);
-    expect(body).toStartWith("**No confirmed issue** · Risk: Low\n\n**Not reviewed.**");
+    expect(body).toStartWith("**No confirmed issue** · Risk: Unknown (partial review)\n\n**Not reviewed.**");
     expect(body.split("\n")[4]).toBe(
       "- 1 file(s) deferred, every verification slot was already taken: " +
         "`x\ufffd\ufffd# @everyone see [here](https://evil.example)`",
@@ -817,7 +817,16 @@ describe("severity and risk", () => {
     const base = report({});
     const at = (severity?: "critical" | "major" | "minor") => ({ ...realistic, ...(severity ? { severity } : {}) });
     const of = (...findings: ReturnType<typeof at>[]) => riskOf({ ...base, findings } as ReviewReport);
-    expect(of()).toBe("Low");
+    // No finding: Low only for a review that read and settled everything.
+    expect(of()).toBe("Unknown");
+    const full = (extra: Record<string, unknown> = {}) => riskOf({
+      ...base, findings: [], review: { ...base.review, passes: [{ model: "m" }], droppedByCap: 0, routing: {} },
+      verification: { verdicts: [], errors: [] }, ...extra,
+    } as unknown as ReviewReport);
+    expect(full()).toBe("Low");
+    expect(full({ verification: { verdicts: [{ verdict: "unverified" }], errors: [] } })).toBe("Unknown");
+    expect(full({ diff: { ...base.diff, deferred: ["a.ts"] } })).toBe("Unknown");
+    expect(full({ diff: { ...base.diff, omitted: ["bun.lock"] } })).toBe("Low");
     expect(of(at("minor"), at("minor"))).toBe("Low");
     expect(of(at("minor"), at("major"))).toBe("Moderate");
     expect(of(at("minor"), at())).toBe("Moderate");

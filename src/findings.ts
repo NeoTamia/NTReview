@@ -19,6 +19,11 @@ export interface Finding {
 
 export const SEVERITIES = ["critical", "major", "minor"] as const;
 export type Severity = (typeof SEVERITIES)[number];
+/** What each severity means, for the reviewer and the verifier. */
+export const SEVERITY_RULE =
+  "critical: a release would be blocked for it: a security hole, data loss, or a crash or wrong result for most " +
+  "users. major: a wrong result or a failure for a reachable, ordinary input, or documentation that misleads " +
+  "every reader. minor: a rare input, an edge case, or documentation that misleads little.";
 
 export type VerdictEvidence = "direct" | "unverified";
 
@@ -29,6 +34,8 @@ export interface Verdict {
   reason: string;
   /** Optional for historical reports; confirmation without direct evidence is downgraded. */
   evidence?: VerdictEvidence;
+  /** Severity the verifier finds, which replaces the reviewer's. */
+  severity?: Severity;
 }
 
 /**
@@ -67,9 +74,7 @@ export const findingInputSchema = {
     severity: {
       type: "string",
       enum: SEVERITIES,
-      description: "critical: a security hole, data loss, or a crash or wrong result on the main path. " +
-        "major: a wrong result or a failure for a reachable, ordinary input. " +
-        "minor: a rare input or an edge case, or a defect of the documentation.",
+      description: SEVERITY_RULE,
     },
   },
   required: ["file", "line", "problem", "example", "suggestion", "fix_code", "severity"],
@@ -91,6 +96,11 @@ export const verdictInputSchema = {
       type: "string",
       enum: ["direct", "unverified"],
       description: "Whether the central premise was directly checked",
+    },
+    severity: {
+      type: "string",
+      enum: SEVERITIES,
+      description: `For a confirmation, the severity you find, which may differ from the candidate's. ${SEVERITY_RULE}`,
     },
   },
   required: ["file", "line", "verdict", "reason"],
@@ -244,7 +254,7 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
     return { ok: false, error: "verdict must be an object" };
   }
   const record = raw as Record<string, unknown>;
-  const keysError = exactKeys(record, ["file", "line", "verdict", "reason"], ["evidence"]);
+  const keysError = exactKeys(record, ["file", "line", "verdict", "reason"], ["evidence", "severity"]);
   if (keysError) return { ok: false, error: keysError };
   const fileError = checkString(record.file, "file", MAX_FILE);
   if (fileError) return { ok: false, error: fileError };
@@ -264,6 +274,10 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
   if (evidence !== undefined && evidence !== "direct" && evidence !== "unverified") {
     return { ok: false, error: 'evidence must be "direct" or "unverified"' };
   }
+  const severity = record.severity;
+  if (severity !== undefined && !SEVERITIES.includes(severity as Severity)) {
+    return { ok: false, error: `severity must be one of ${SEVERITIES.join(", ")}` };
+  }
   return {
     ok: true,
     value: {
@@ -272,6 +286,7 @@ export function parseVerdict(raw: unknown): Result<Verdict> {
       verdict: record.verdict,
       reason: text(record.reason),
       ...(evidence ? { evidence } : {}),
+      ...(severity !== undefined ? { severity: severity as Severity } : {}),
     },
   };
 }

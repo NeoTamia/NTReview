@@ -54,3 +54,30 @@ export async function installationOctokit(
   const gitToken = response.data.token;
   return { octokit: new Octokit({ auth: gitToken }), gitToken };
 }
+
+const logins = new Map<string, Promise<string | undefined>>();
+
+/**
+ * Login of the app's own reviews ("<slug>[bot]"), read once from GitHub, so
+ * that only its own requests for changes are ever dismissed. Undefined while
+ * GitHub cannot say: nothing is dismissed then, and the next job asks again.
+ */
+export function appLogin(appId: string, privateKeyPem: string): Promise<string | undefined> {
+  let login = logins.get(appId);
+  if (!login) {
+    login = (async () => {
+      try {
+        const app = new Octokit({ auth: createAppJwt(appId, privateKeyPem) });
+        const { data } = await app.request("GET /app");
+        const slug = (data as { slug?: unknown } | null)?.slug;
+        if (typeof slug === "string" && /^[a-z0-9][a-z0-9-]*$/i.test(slug)) return `${slug}[bot]`;
+      } catch {
+        // Asked again by the next job.
+      }
+      logins.delete(appId);
+      return undefined;
+    })();
+    logins.set(appId, login);
+  }
+  return login;
+}

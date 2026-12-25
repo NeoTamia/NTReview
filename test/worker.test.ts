@@ -85,6 +85,8 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
       mints.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
       return Response.json({ token: `t${++minted}` }, { status: 201 });
     }
+    // The app's identity, asked with its JWT: unknown here, so nothing is dismissed.
+    if (pathname === "/app") return Response.json({ message: "unexpected" }, { status: 404 });
     tokens.push(`${init?.method ?? "GET"} ${new Headers(init?.headers).get("authorization")}`);
     if (pathname === "/repos/octo/demo/collaborators/alex/permission") return Response.json({ permission: "write" });
     if (pathname === "/repos/octo/demo/pulls/1") {
@@ -161,6 +163,8 @@ test("a dry-run job reuses the saved report, and the job deadline stops a stuck 
   // Dry-run: the only write is the installation token exchange.
   expect(new Set(requests)).toEqual(new Set([
     "POST /app/installations/7/access_tokens", "GET /repos/octo/demo/pulls/1", "GET /repos/octo/demo/collaborators/alex/permission",
+    // The app's own login, read once a job, to dismiss only its own requests for changes.
+    "GET /app",
   ]));
 });
 

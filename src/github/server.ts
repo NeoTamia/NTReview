@@ -17,7 +17,7 @@ import { createServer, type Server } from "node:http";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { installationOctokit } from "./auth.ts";
+import { appLogin, installationOctokit } from "./auth.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
 import type { ReviewReport } from "../pipeline.ts";
 import { PublicationRefusedError, WebhookQueue, type QueuedJob } from "./queue.ts";
@@ -304,7 +304,7 @@ async function defaultHandleJob(
       store,
       cacheDir: config.cacheDir,
       publish: effectivePublish,
-      appLogin: `${config.appSlug ?? DEFAULT_APP_SLUG}[bot]`,
+      appLogin: await appLogin(config.appId, config.privateKeyPem),
       requestChanges: config.requestChanges !== false,
       reviewOptions: {
         model: config.model,
