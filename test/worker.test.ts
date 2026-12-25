@@ -214,7 +214,10 @@ test("a session whose only finding has no added line completes with nothing foun
     error: "Not an added line of the diff: a.ts:5",
     finding: { file: "a.ts", line: 5, problem: "Wrong letter", suggestion: "Return b" },
   }]);
-  expect(reviews).toHaveLength(0);
+  // The first review says nothing was confirmed, with no inline comment.
+  expect(reviews).toHaveLength(1);
+  expect(reviews[0]!.comments).toBeUndefined();
+  expect(String(reviews[0]!.body)).toStartWith("**No confirmed issue**");
 });
 
 test("a dead job keeps its category, a redacted detail and logs the same line", async () => {

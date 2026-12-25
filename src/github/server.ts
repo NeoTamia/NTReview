@@ -31,7 +31,8 @@ import { PlanGate, planHooks, PlanPausedError } from "../plan.ts";
 import { readBudgetWithoutPrompt } from "../acp.ts";
 import { allowedModelsFromEnv } from "../repo-config.ts";
 import {
-  parseDeepComment,
+  DEFAULT_APP_SLUG,
+  parseCommentCommand,
   parsePullRequestEvent,
   verifySignature,
   type PullRequestEvent,
@@ -40,6 +41,8 @@ import {
 export interface WebhookConfig {
   secret: string;
   appId: string;
+  /** Name a PR comment mentions to run a command (@ntreview review). */
+  appSlug?: string;
   privateKeyPem: string;
   cacheDir: string;
   statePath: string;
@@ -153,9 +156,12 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     throw new Error("NTREVIEW_GITHUB_PRIVATE_KEY_PATH or NTREVIEW_GITHUB_PRIVATE_KEY is required");
   }
   const cacheDir = env.NTREVIEW_CACHE_DIR ?? join(process.cwd(), ".ntreview", "cache");
+  const appSlug = env.NTREVIEW_GITHUB_APP_SLUG?.trim() || DEFAULT_APP_SLUG;
+  if (!/^[a-z0-9][a-z0-9-]{0,38}$/i.test(appSlug)) throw new Error("NTREVIEW_GITHUB_APP_SLUG is not a GitHub App name");
   return {
     secret,
     appId,
+    appSlug,
     privateKeyPem,
     cacheDir,
     statePath: env.NTREVIEW_STATE_PATH ?? join(process.cwd(), ".ntreview", "reviewed.json"),
@@ -336,8 +342,8 @@ async function defaultHandleJob(
       owner,
       repo,
       number: event.number,
-      ...(event.action === "deep"
-        ? { requester: event.requester }
+      ...("requester" in event
+        ? { requester: event.requester, deep: event.action === "deep" }
         : { headSha: event.headSha, baseSha: event.baseSha }),
     },
   );
@@ -541,7 +547,7 @@ export function createWebhookServer(
         return;
       }
       const event =
-        kind === "issue_comment" ? parseDeepComment(payload) : parsePullRequestEvent(payload);
+        kind === "issue_comment" ? parseCommentCommand(payload, config.appSlug) : parsePullRequestEvent(payload);
       if (!event) {
         res.writeHead(202);
         res.end("ignored");

@@ -43,7 +43,7 @@ Les autres modèles autorisés sont `deepseek-v4-1-flash-1017`, `zai-glm-5-3-fla
 
 ## Quand DeepSeek intervient
 
-En mode automatique, une première passe valide et vide déclenche DeepSeek à partir de **300 lignes ajoutées et supprimées au total**. Un remplacement compte pour deux lignes. Ce seuil est une heuristique de taille. Le calcul exclut les fichiers de tests reconnus, les répertoires `doc/` et `docs/`, les fichiers Markdown et reStructuredText, les [fichiers de verrouillage](#diffs-volumineux). Les tests intégrés à un fichier source restent comptés. Ces exclusions ne réduisent pas le diff fourni aux modèles. Un dépôt peut changer ce seuil avec `deepseek.threshold` dans son [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml).
+En mode automatique, une première passe valide et vide déclenche DeepSeek à partir de **300 lignes ajoutées et supprimées au total**. Un remplacement compte pour deux lignes. Ce seuil est une heuristique de taille. Le calcul exclut les fichiers de tests reconnus, les répertoires `doc/` et `docs/`, les fichiers Markdown, reStructuredText et AsciiDoc, les [fichiers de verrouillage](#diffs-volumineux). Une PR qui ne modifie que de la documentation, en dehors des tests et des fichiers de verrouillage, est mesurée sur cette documentation. Les tests intégrés à un fichier source restent comptés. Ces exclusions ne réduisent pas le diff fourni aux modèles. Un dépôt peut changer ce seuil avec `deepseek.threshold` dans son [`.ntreview.yml`](#configuration-par-dépôt-ntreviewyml).
 
 Pour demander les deux avis indépendamment de la taille et des premières alertes, ajoutez `--deep` à la commande locale ou envoyez `/review deep` sur GitHub. Les propositions visant la même ligne du même fichier sont regroupées avant la vérification. La première est conservée. Le plafond de vérification reste commun aux deux passes.
 
@@ -68,6 +68,7 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | --- | --- |
 | `NTREVIEW_WEBHOOK_SECRET` | Secret partagé du webhook, obligatoire |
 | `NTREVIEW_GITHUB_APP_ID` | Identifiant de l’application, obligatoire |
+| `NTREVIEW_GITHUB_APP_SLUG` | Nom de l’application mentionné par les [commandes](#commandes-facultatives-ntreview-et-review), `ntreview` par défaut |
 | `NTREVIEW_GITHUB_PRIVATE_KEY_PATH` | Chemin du fichier PEM, ou contenu dans `NTREVIEW_GITHUB_PRIVATE_KEY` |
 | `NTREVIEW_HOST` et `NTREVIEW_PORT` | Écoute sur `127.0.0.1:8787` par défaut |
 | `NTREVIEW_CACHE_DIR` | Dépôts Git nus et rapports locaux dans `./.ntreview/cache` par défaut |
@@ -136,11 +137,22 @@ Ces règles d’écriture s’inspirent du skill [i-have-adhd](https://github.co
 
 Le serveur vérifie la signature HMAC-SHA256 et accepte les actions `opened`, `synchronize` et `ready_for_review`. Il relit la PR via Octokit avant et après l’analyse, ignore les brouillons, les PR fermées et les révisions périmées, puis mémorise les analyses réussies. Le jeton d’installation sert à lire les références GitHub, y compris pour les dépôts privés. Git ne le stocke pas dans l’URL du dépôt. Le diff commence à l’ancêtre commun des deux branches.
 
-### Commande facultative `/review deep`
+### Commandes facultatives `@ntreview` et `/review`
 
-Activez la permission **Issues** en lecture et abonnez l’application à [Issue comment](https://docs.github.com/en/webhooks/webhook-events-and-payloads#issue_comment). Un utilisateur disposant au minimum du [droit d’écriture sur le dépôt](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user) peut publier un nouveau commentaire contenant uniquement `/review deep` dans la conversation d’une PR. Les modifications de commentaire, les bots, les issues, les brouillons et les PR fermées sont ignorés.
+Activez la permission **Issues** en lecture et abonnez l’application à [Issue comment](https://docs.github.com/en/webhooks/webhook-events-and-payloads#issue_comment). Un utilisateur disposant au minimum du [droit d’écriture sur le dépôt](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user) peut publier dans la conversation d’une PR un nouveau commentaire contenant uniquement une commande, sans tenir compte de la casse ni des espaces :
 
-La commande cible la révision courante au traitement de l’événement. Elle relance une analyse complète après une review simple, avec un rapport distinct suffixé `-deep.json`. Les demandes répétées sur la même paire de révisions sont ignorées après une analyse à deux passes réussie, y compris si elle était automatique. En publication, les lignes déjà commentées et enregistrées pour ces révisions sont ignorées. La commande respecte le mode dry-run.
+| Commande | Effet |
+|---|---|
+| `@ntreview`, `@ntreview review` ou `/review` | Nouvelle review complète de la révision courante, même déjà analysée |
+| `@ntreview deep`, `@ntreview review deep` ou `/review deep` | Review approfondie, avec les deux modèles |
+
+Le nom mentionné est celui de l’application GitHub, `ntreview` par défaut. Une autre installation le change avec `NTREVIEW_GITHUB_APP_SLUG`. Les modifications de commentaire, les bots, les issues, les brouillons et les PR fermées sont ignorés.
+
+Une commande cible la révision courante au traitement de l’événement et relit tous les fichiers, sans reprendre une review précédente. `deep` écrit un rapport distinct suffixé `-deep.json`. Ses demandes répétées sur la même paire de révisions sont ignorées après une analyse à deux passes réussie, y compris si elle était automatique. Une relance simple est toujours exécutée. En publication, les lignes déjà commentées et enregistrées pour ces révisions ne sont pas commentées à nouveau. Une commande respecte le mode dry-run.
+
+### Review sans problème confirmé
+
+Sans nouvelle alerte confirmée, NTReview publie une review courte, sans commentaire en ligne : `**No confirmed issue**`, les fichiers non relus et l’étendue de l’analyse. Elle est publiée à la première review publiée de la PR, après une commande, ou quand des fichiers source ont été reportés faute de places de vérification. Un push suivant sans nouvelle alerte ne publie rien, pour ne pas répéter ce message à chaque push.
 
 ## Dashboard local
 
@@ -204,6 +216,7 @@ Pour une installation conteneurisée, routée par Nook, voir la [variante Docker
 
 - NTReview lit les objets Git sans checkout ni exécution des tests du projet. Les modèles reçoivent le diff et des extraits de tests sélectionnés par heuristique. L’outil MCP de consultation travaille sur une copie en lecture seule de la révision examinée. Chaque session dispose de 20 consultations et de 60 000 caractères au total.
 - Le [skill de review](skills/review/SKILL.md) traite le code comme une donnée non fiable. Le modèle compare les mêmes entrées avant et après le changement, y compris les cas limites. Il soumet chaque alerte avec un exemple et une correction ou indique explicitement qu’il n’en a trouvé aucune. Un second avis reste une évaluation par modèle.
+- Quand le diff touche de la documentation ou une spécification (Markdown, reStructuredText, AsciiDoc, répertoires `doc/` et `docs/`), le [skill de documentation](skills/docs/SKILL.md) s’ajoute. Il cherche deux affirmations incompatibles, une affirmation contredite par le code ou les tests, un exemple dont le résultat annoncé est faux et une référence absente. Chaque alerte cite les deux côtés ou le calcul de l’exemple. Le style, la formulation et les fautes de frappe ne sont pas signalés. GLM vérifie ces alertes avec une règle adaptée à la documentation.
 - Une session reçoit au plus 400 000 caractères de diff. Au-delà, voir [Diffs volumineux](#diffs-volumineux). La copie de travail est limitée à 200 000 octets par fichier, 8 Mo et 3 000 fichiers. Le rapport liste les fichiers ignorés. Une suppression pure ne fournit aucune ligne ajoutée à commenter.
 - Les extraits consultés sont envoyés à Vibe. Protégez le compte de service, les journaux Vibe, les dépôts en cache et les rapports. Les répertoires temporaires sont supprimés après la review. L’isolation du contexte ne constitue pas un bac à sable système.
 - [ReviewProvider](src/provider.ts) permet de changer de fournisseur. Les tests hors ligne utilisent des dépôts Git temporaires, un serveur MCP réel, de faux modèles et un client GitHub simulé. Ils n’envoient aucun commentaire.

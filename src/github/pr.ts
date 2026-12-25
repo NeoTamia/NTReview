@@ -128,7 +128,7 @@ async function publishedOn(mirror: string, from: string, to: string, lines: stri
 
 export async function reviewPullRequest(
   deps: GitHubReviewDeps,
-  ref: PullRequestRef | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string }),
+  ref: PullRequestRef | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string; deep?: boolean }),
 ): Promise<PullRequestResult> {
   const fullName = `${ref.owner}/${ref.repo}`;
   const runReviewFn = deps.runReview ?? runReview;
@@ -136,15 +136,19 @@ export async function reviewPullRequest(
   const fetchRefs = deps.fetchRefs ?? defaultFetchRefs;
   const hasObject = deps.hasObject ?? defaultHasObject;
 
-  const deep = "requester" in ref;
-  if (deep) {
+  // A command from a PR comment reviews the current head in full: "deep" with
+  // both models, otherwise again, even a head already reviewed.
+  const command = "requester" in ref;
+  const deep = command && ref.deep !== false;
+  const rerun = command && !deep;
+  if (command) {
     const { data } = await deps.octokit.repos.getCollaboratorPermissionLevel({
       owner: ref.owner,
       repo: ref.repo,
       username: ref.requester,
     });
     if (data.permission !== "write" && data.permission !== "admin")
-      return { status: "skipped", reason: "deep review requires write access" };
+      return { status: "skipped", reason: "a review command requires write access" };
   }
 
   // Fresh read through Octokit; the webhook payload is only a hint.
@@ -152,7 +156,7 @@ export async function reviewPullRequest(
   const pr = await deps.octokit.pulls.get(target);
   const headSha = pr.data.head.sha;
   const baseSha = pr.data.base.sha;
-  if (!deep && headSha !== ref.headSha) {
+  if (!command && headSha !== ref.headSha) {
     return {
       status: "stale",
       reason: `head moved from ${ref.headSha} to ${headSha}; waiting for the next webhook`,
@@ -163,7 +167,7 @@ export async function reviewPullRequest(
 
   const previous = await deps.store.get(fullName, ref.number);
   const sameRevision = previous?.headSha === headSha && previous.baseSha === baseSha;
-  if (sameRevision && (!deep || previous.deep) && (!deps.publish || previous.publish)) {
+  if (sameRevision && !rerun && (!deep || previous.deep) && (!deps.publish || previous.publish)) {
     return { status: "skipped", reason: `head ${headSha} already reviewed` };
   }
 
@@ -193,7 +197,7 @@ export async function reviewPullRequest(
     ? false
     : { ...deps.reviewOptions?.repoConfig, revision: `refs/ntreview/pr-${ref.number}-base` };
   // The store only records successful reviews, so its head is the reference.
-  const previousReport = previous && !deep && !sameRevision
+  const previousReport = previous && !command && !sameRevision
     ? await deps.loadReport?.(previous.headSha)
     : undefined;
   const report = await runReviewFn({
@@ -233,12 +237,14 @@ export async function reviewPullRequest(
   ]);
   const anchor = (f: ReviewReport["findings"][number]) => `${f.file}:${f.line}`;
   const fresh = report.findings.filter((f) => !posted.has(anchor(f)));
-  // Without a new finding nothing is posted, as before, except when source
-  // files were deferred for lack of verification slots: silence would then
-  // pass for a review of the whole pull request. Omitted lock files and
-  // deletion-only files do not trigger a review on their own, since every push
-  // would repeat them; they are listed whenever a review is posted.
-  const notice = fresh.length === 0 && (report.diff.deferred?.length ?? 0) > 0;
+  // Without a new finding a short review still says what was read: on the
+  // first review of the pull request, for a command, or when source files were
+  // deferred for lack of verification slots, since silence would then pass for
+  // a review of the whole pull request. A later push without a new finding
+  // posts nothing: every push would repeat it. Omitted lock files and
+  // deletion-only files are listed whenever a review is posted.
+  const notice = fresh.length === 0 &&
+    (command || !previous?.publish || (report.diff.deferred?.length ?? 0) > 0);
   let inline = fresh.length > 0;
   if (deps.publish && (fresh.length > 0 || notice)) {
     // Persist the intent to publish BEFORE the API call. If the process
@@ -307,7 +313,7 @@ export async function reviewPullRequest(
     return { status: "dry-run", report };
   }
   if (notice) {
-    return { status: "published", reason: "no new confirmed finding, unreviewed files listed", report, comments: [] };
+    return { status: "published", reason: "no new confirmed finding", report, comments: [] };
   }
   if (!fresh.length) return { status: "ok", reason: "no confirmed finding to publish", report };
   const comments = fresh.map(anchor);

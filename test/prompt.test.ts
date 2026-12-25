@@ -137,3 +137,21 @@ describe("short findings", () => {
     }
   });
 });
+
+describe("documentation findings", () => {
+  test("the verifier gets the documentation rule only for a documentation file", () => {
+    const rule = "This finding is on a documentation or specification file";
+    for (const file of ["specs/002/spec.md", "README.MD", "docs/x.rst", "guide.adoc", "docs/conf.py"]) {
+      expect(verifyPrompt({ ...finding, file })).toContain(rule);
+    }
+    expect(verifyPrompt({ ...finding, file: "src/a.ts" })).not.toContain(rule);
+    expect(verifyPrompt({ ...finding, file: "requirements.txt" })).not.toContain(rule);
+  });
+
+  test("the docs checklist asks for both sides of a contradiction and excludes style", () => {
+    const docs = loadSkill("docs");
+    expect(docs).toContain("Quote both");
+    expect(docs).toContain("Do not report wording, style, typos");
+    expect(docs).not.toContain("\u2014");
+  });
+});

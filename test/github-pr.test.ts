@@ -257,20 +257,24 @@ describe("reviewPullRequest", () => {
     expect(reviewCalls).toHaveLength(0);
   });
 
-  test("publish with no confirmed finding posts nothing", async () => {
-    const { deps, comments, store } = await harness({
-      publish: true,
-      report: cannedReport({
-        findings: [],
-        verification: { verdicts: [], attempted: 1, confirmed: 0, rejected: 1, errors: [] },
-      }),
+  test("the first review with no confirmed finding says so, a later push without one says nothing", async () => {
+    const empty = cannedReport({
+      findings: [],
+      verification: { verdicts: [], attempted: 1, confirmed: 0, rejected: 1, errors: [] },
     });
+    const { deps, comments, store } = await harness({ publish: true, report: empty });
     const result = await reviewPullRequest(deps, REF);
-    expect(result.status).toBe("ok");
-    expect(result.reason).toContain("no confirmed finding");
-    expect(comments).toHaveLength(0);
-    // The SHA is still recorded: the review happened.
+    expect(result).toMatchObject({ status: "published", reason: "no new confirmed finding", comments: [] });
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.comments).toBeUndefined();
+    expect(String(comments[0]!.body)).toStartWith("**No confirmed issue**");
+    // The SHA is recorded: the review happened.
     expect((await store.get("octo/demo", 42))?.headSha).toBe(HEAD);
+
+    // A later push with no new finding: silence, every push would repeat it.
+    await store.set("octo/demo", 42, "c".repeat(40), BASE, true, false, []);
+    expect((await reviewPullRequest(deps, REF)).status).toBe("ok");
+    expect(comments).toHaveLength(1);
   });
 
   test("the published review names the files no model read", async () => {
@@ -487,16 +491,19 @@ describe("reviewPullRequest", () => {
     });
   });
 
-  test("omitted lock files alone do not start a review", async () => {
-    const { deps, comments } = await harness({
+  test("omitted lock files are listed by the first review, and alone do not post a later one", async () => {
+    const { deps, comments, store } = await harness({
       publish: true,
       report: cannedReport({
         findings: [],
         diff: { files: ["bun.lock"], addedLines: 1, truncated: false, chars: 100, omitted: ["bun.lock"] },
       }),
     });
+    expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+    expect(String(comments[0]!.body)).toContain("`bun.lock`");
+    await store.set("octo/demo", 42, "c".repeat(40), BASE, true, false, []);
     expect((await reviewPullRequest(deps, REF)).status).toBe("ok");
-    expect(comments).toHaveLength(0);
+    expect(comments).toHaveLength(1);
   });
 });
 
@@ -626,6 +633,25 @@ test("deep review requires repository write access before spending any quota", a
     if (allowed) expect(reviewCalls[0]).toMatchObject({ deep: true, head: HEAD, base: BASE });
     expect(comments).toHaveLength(0);
   }
+});
+
+test("a rerun command reviews a head already reviewed again, in full, and says what it found", async () => {
+  const report = cannedReport();
+  const { deps, reviewCalls, comments } = await harness({ permission: "write", publish: true, report });
+  expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+  expect((await reviewPullRequest(deps, REF)).status).toBe("skipped");
+  const rerun = { ...command, deep: false };
+  // The same finding: no inline comment again, a short review says so.
+  const result = await reviewPullRequest(deps, rerun);
+  expect(result).toMatchObject({ status: "published", comments: [] });
+  expect(String(comments[1]!.body)).toStartWith("**No new confirmed issue** (1 already posted)");
+  expect(comments[1]!.comments).toBeUndefined();
+  expect((await reviewPullRequest(deps, rerun)).status).toBe("published");
+  expect(reviewCalls.map((r) => [r.deep, r.previousReport])).toEqual([[false, undefined], [false, undefined], [false, undefined]]);
+
+  const { deps: reader, reviewCalls: none } = await harness({ permission: "read", publish: true, report });
+  expect((await reviewPullRequest(reader, rerun)).status).toBe("skipped");
+  expect(none).toHaveLength(0);
 });
 
 test("one deep upgrade per revision, without repeating inline comments", async () => {
@@ -807,8 +833,11 @@ describe("successive pushes", () => {
       // The earlier uncertain publication is kept in every case.
       expect((await store.pendingPublication("octo/demo", 42))?.lines).toEqual(repeated ? ["b.ts:1"] : ["b.ts:1", "a.ts:2"]);
       deps.octokit.pulls.createReview = createReview;
-      expect((await review(head, [at("a.ts", 2), at("b.ts", 1)])).status).toBe(repeated ? "published" : "ok");
-      expect(comments).toHaveLength(repeated ? 1 : 0);
+      // Lines of an uncertain publication count as posted: no inline comment
+      // repeats them, the review only says no new issue was found.
+      expect((await review(head, [at("a.ts", 2), at("b.ts", 1)])).status).toBe("published");
+      expect(comments).toHaveLength(1);
+      expect((comments[0]!.comments as unknown[] | undefined)?.length).toBe(repeated ? 1 : undefined);
     }
   });
 
