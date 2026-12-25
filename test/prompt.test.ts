@@ -73,6 +73,11 @@ describe("short findings", () => {
       "services:\n  web:\n    image: x\n  db:\n    image: y",
       "return items\n  .filter(ok)\n  .map(f);",
       "if (a) {\n\tb();\n}",
+      // Reported by the second review: a bracket opened on a middle line.
+      "if x is None:\n    raise ValueError(\n        \"msg\"\n    )",
+      "def f():\n    return [\n        1,\n    ]",
+      "deploy:\n  env: {\n    A: 1\n  }",
+      "promise\n  .then(() => {\n    x();\n  })",
     ]) {
       expect(unwrapCode(code)).toBe(code);
     }
@@ -87,6 +92,27 @@ describe("short findings", () => {
       expect(unwrapCode(unwrapCode(code))).toBe(unwrapCode(code));
     }
     expect(unwrapCode("    for a in b:\n        use(a)")).toBe("for a in b:\n    use(a)");
+    expect(unwrapCode("  `]`")).toBe("]");
+    expect(unwrapCode("` `")).toBe("");
+  });
+
+  test("unwrapping fuzzed code twice gives the same code as once", () => {
+    const PARTS = [" ", "  ", "    ", "\t", "\n", "\n\n", "\r\n", "\r", "`", "``", "```", "````", "~~~", "```ts\n",
+      "\n```", "(", ")", "[", "]", "{", "}", ":", ";", "a", "b()", "x = 1", "return", "if a:", "#", "@v", "  )", "\n}"];
+    let seed = 974;
+    const next = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+    };
+    const differ: string[] = [];
+    for (let i = 0; i < 50_000; i++) {
+      const code = Array.from({ length: Math.floor(next() * 14) }, () => PARTS[Math.floor(next() * PARTS.length)]).join("");
+      const once = unwrapCode(code);
+      if (unwrapCode(once) !== once) differ.push(code);
+    }
+    expect(differ.slice(0, 5)).toEqual([]);
     expect(parseFinding({ ...finding, fix_code: "x".repeat(1_501) })).toMatchObject({ ok: false });
     expect(verifyPrompt({ ...finding, fix_code: "a();" })).toContain("- code of the fix:\na();");
   });

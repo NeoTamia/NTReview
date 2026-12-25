@@ -193,33 +193,33 @@ export function unwrapCode(code: string): string {
   // A fence holding another fence is code about Markdown: kept whole, since
   // unwrapping it again on the next parse would change it.
   if (fenced && !/^[ \t]*(?:`{3,}|~{3,})/m.test(fenced[2]!)) out = fenced[2]!.replace(/^(?:[ \t]*\n)+/, "").trimEnd();
-  const span = out.match(/^`([^`\n]+)`$/);
-  return dedent(span ? span[1]! : out);
+  const span = out.trim().match(/^`([^`\n]+)`$/);
+  return dedent(span ? span[1]!.trim() : out);
 }
 
+/** Opening bracket closed by each closing one. */
+const OPENS: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+
 /**
- * Code without the indentation its lines share. Code copied from inside a
- * class often has its first line trimmed and the others not. Only then, when
- * the last line closes a bracket at the indentation the other lines share,
- * do they lose it, so the closing bracket lines up with the first line. A
- * header with an indented body (Python, YAML) keeps its indentation.
+ * Code without the indentation all its lines share. Code copied from inside a
+ * class often has its first line trimmed and the others not; when the first
+ * line ends with a bracket that the last line closes, the lines after it are
+ * inside that bracket, where indentation means nothing, and lose what they
+ * share so the closing bracket lines up with the first line. A header with an
+ * indented body (Python, YAML) keeps its indentation. Idempotent.
  */
 function dedent(code: string): string {
-  const lines = code.split("\n");
-  const indent = (some: string[]) => {
-    const used = some.filter((line) => line.trim()).map((line) => line.match(/^[ \t]*/)![0]);
-    if (!used.length) return "";
-    let common = used[0]!;
+  const strip = (lines: string[]) => {
+    const used = lines.filter((line) => line.trim()).map((line) => line.match(/^[ \t]*/)![0]);
+    let common = used[0] ?? "";
     for (const prefix of used) while (!prefix.startsWith(common)) common = common.slice(0, -1);
-    return common;
+    return lines.map((line) => line.startsWith(common) ? line.slice(common.length) : line);
   };
-  const strip = (line: string, prefix: string) => line.startsWith(prefix) ? line.slice(prefix.length) : line;
-  const all = indent(lines);
-  if (all) return lines.map((line) => strip(line, all)).join("\n");
-  const rest = indent(lines.slice(1));
-  const last = lines.at(-1)!;
-  if (!rest || !last.startsWith(rest) || !/^[)\]}]/.test(last.slice(rest.length))) return code;
-  return [lines[0]!, ...lines.slice(1).map((line) => strip(line, rest))].join("\n");
+  const lines = strip(code.split("\n"));
+  const first = lines[0]!.trimEnd();
+  const close = lines.at(-1)!.trimStart()[0] ?? "";
+  if (lines.length < 2 || !OPENS[close] || !first.endsWith(OPENS[close]!)) return lines.join("\n");
+  return [lines[0]!, ...strip(lines.slice(1))].join("\n");
 }
 
 export function parseVerdict(raw: unknown): Result<Verdict> {
