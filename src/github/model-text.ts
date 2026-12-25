@@ -39,6 +39,8 @@ export interface Piece {
 export interface InertOptions {
   /** Replace long dashes in prose, never in code (see plainDashes). */
   dashes?: boolean;
+  /** Read the text as holding a table, whatever its lines (a caller that cuts it). */
+  table?: boolean;
 }
 
 /**
@@ -63,9 +65,16 @@ const ESCAPED = /[\\`<&[~$]/g;
  * A line that could be the delimiter row of a table (|---|:-:|), also in a
  * quote or a list. Without one, GitHub makes no table and a pipe in a code
  * span is only a pipe. Its header row is not looked for: a line too many
- * only shows a few spans as prose.
+ * only shows a few spans as prose. Long dashes count as hyphens, since prose
+ * turns them into hyphens, and so does a backslash, which an escaped hyphen
+ * adds: the row is looked for in what is shown as well as in what was read.
  */
-const DELIMITER_ROW = /^(?=.*-)[\s>*+\-:|.)0-9]*$/;
+const DELIMITER_ROW = /^(?=.*[-\u2013\u2014])[\s>*+\-\u2013\u2014:|.)0-9\\]*$/;
+
+/** True when `line`, one line of model text or of its output, could be a table delimiter row. */
+export function isDelimiterRow(line: string): boolean {
+  return DELIMITER_ROW.test(line);
+}
 /** A fence line, at any indentation: the output puts every block at the start of a line. */
 const OPENING = /^(\s*)(`{3,}|~{3,})(.*)$/;
 const CLOSING = /^\s*(`{3,}|~{3,})\s*$/;
@@ -95,8 +104,18 @@ export function inertMarkdown(text: string): string {
 
 export function inertPieces(text: string, options: InertOptions = {}): Piece[] {
   const lines = text.toWellFormed().replace(/\r\n?/g, "\n").replace(UNSAFE, "\ufffd").split("\n");
+  const table = options.table ?? lines.some(isDelimiterRow);
+  const out = rebuild(lines, table, options);
+  // What prose becomes (long dashes) must not make a row that the reading
+  // did not see: the output is read again, and the safe form kept.
+  if (!table && out.map((piece) => piece.text).join("").split("\n").some(isDelimiterRow)) {
+    return rebuild(lines, true, options);
+  }
+  return out;
+}
+
+function rebuild(lines: string[], table: boolean, options: InertOptions): Piece[] {
   const out: Piece[] = [];
-  const table = lines.some((line) => DELIMITER_ROW.test(line));
   for (let i = 0; i < lines.length; i++) {
     const open = OPENING.exec(lines[i]!);
     // A backtick fence cannot have a backtick in its info string.
@@ -204,22 +223,31 @@ function proseLine(line: string, table: boolean, out: Piece[], options: InertOpt
   prose(line.slice(done), out, done === 0, options);
 }
 
+/**
+ * A long dash at the start of a line, after the markers of quotes and list
+ * items: shown as a hyphen, it would open a list item.
+ */
+const LEADING_DASH = /^([ \t]*(?:>[ \t]*|(?:[*+-]|\d{1,9}[.)])[ \t]+)*)[\u2013\u2014][ \t]*/;
+
 /** Prose: tokens become code spans, the rest is escaped. */
 function prose(text: string, out: Piece[], lineStart: boolean, options: InertOptions): void {
   let done = 0;
   // Dashes go before the tokens: a URL ends at the space of " - ". A dash
   // that starts a line becomes a hyphen escaped below, which opens no list
   // item and makes no heading of the line above.
-  const lead = options.dashes && lineStart ? /^([ \t]*)[\u2013\u2014][ \t]*/.exec(text) : null;
+  const lead = options.dashes && lineStart ? LEADING_DASH.exec(text) : null;
   if (lead) {
-    const rest = plainDashes(text.slice(lead[0].length));
+    const rest = plainDashes(text.slice(lead[0].length)).replace(/^ +/, "");
     text = `${lead[1]}-${rest ? " " + rest : ""}`;
   } else if (options.dashes) {
     text = plainDashes(text);
   }
+  // The markers before the hyphen escape nothing, so it keeps its place.
+  const at = lead ? lead[1]!.length : -1;
   const push = (from: number, to: number) => {
     const escaped = text.slice(from, to).replace(ESCAPED, "\\$&");
-    out.push({ text: lead && from === 0 ? escaped.replace(/^([ \t]*)-/, "$1\\-") : escaped, atomic: false, prose: true });
+    const shown = from === 0 && at >= 0 && to > at ? escaped.slice(0, at) + "\\" + escaped.slice(at) : escaped;
+    out.push({ text: shown, atomic: false, prose: true });
   };
   const emit = (start: number, end: number) => {
     if (start > done) push(done, start);

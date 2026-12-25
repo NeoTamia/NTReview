@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { inertMarkdown, inertPieces, plainDashes } from "../src/github/model-text.ts";
+import { inertMarkdown, inertPieces, isDelimiterRow, plainDashes } from "../src/github/model-text.ts";
 import { codeSpan } from "../src/github/review-text.ts";
 import { expectInert, problems } from "./inert.ts";
 
@@ -387,5 +387,28 @@ describe("pieces and long dashes", () => {
     expect(out("\u2014@a")).toBe("\\- `@a`");
     expect(out("see https://x.example\u2014then")).toBe("see `https://x.example` - then");
     expect(plainDashes("a\u2014b 1\u20132")).toBe("a - b 1-2");
+  });
+});
+
+describe("table rows made by long dashes", () => {
+  test("a row of long dashes is read as a row, so a span holding a pipe is shown as text", () => {
+    for (const row of ["|\u2014|\u2014|", "|\u2013|\u2013|", "\u2013|\u2013", ":\u2013|\u2013:", "> |\u2014|\u2014|"]) {
+      const text = `\`@octocat | @octocat #1 https://example.com/x\`\n${row}`;
+      for (const options of [{}, { dashes: true }]) {
+        const out = inertPieces(text, options).map((p) => p.text).join("");
+        expect(out).not.toContain("`@octocat | @octocat");
+        expectInert(out);
+      }
+    }
+  });
+
+  test("the shown text is read again: a row that only the output holds is seen", () => {
+    expect(isDelimiterRow("| - | - |")).toBe(true);
+    expect(isDelimiterRow("\\-|-")).toBe(true);
+    expect(isDelimiterRow("|\u2014|")).toBe(true);
+    expect(isDelimiterRow("a|-")).toBe(false);
+    // Forced, the table reading applies whatever the lines.
+    expect(inertPieces("`a|b`", { table: true }).map((p) => p.text).join("")).toBe("\\`a|b\\`");
+    expect(inertPieces("`a|b`").map((p) => p.text).join("")).toBe("`a|b`");
   });
 });
