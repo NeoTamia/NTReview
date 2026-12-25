@@ -297,8 +297,10 @@ export async function reviewPullRequest(
   // missing, nor when no model read anything (deleted or ignored files only).
   const said = !uncertain && report.review.passes.length > 0 && (command || !previous?.publish);
   const notice = fresh.length === 0 && (said || (report.diff.deferred?.length ?? 0) > 0);
-  // Confirmed findings remain, new or reported earlier: changes are requested.
-  const blocking = deps.requestChanges !== false && report.findings.length > 0;
+  // Confirmed findings remain, new or reported earlier: changes are requested,
+  // except on the app's own pull request, which GitHub refuses to block.
+  const own = deps.appLogin !== undefined && current.user?.login === deps.appLogin;
+  const blocking = deps.requestChanges !== false && !own && report.findings.length > 0;
   // No new finding, but the app holds no change request any more (dismissed,
   // or an earlier head left the finding unverified): a short review asks again.
   let reissue = false;

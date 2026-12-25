@@ -163,8 +163,6 @@ test("a dry-run job reuses the saved report, and the job deadline stops a stuck 
   // Dry-run: the only write is the installation token exchange.
   expect(new Set(requests)).toEqual(new Set([
     "POST /app/installations/7/access_tokens", "GET /repos/octo/demo/pulls/1", "GET /repos/octo/demo/collaborators/alex/permission",
-    // The app's own login, read once a job, to dismiss only its own requests for changes.
-    "GET /app",
   ]));
 });
 

@@ -68,7 +68,7 @@ export function appLogin(appId: string, privateKeyPem: string): Promise<string |
     login = (async () => {
       try {
         const app = new Octokit({ auth: createAppJwt(appId, privateKeyPem) });
-        const { data } = await app.request("GET /app");
+        const { data } = await app.request("GET /app", { request: { signal: AbortSignal.timeout(10_000) } });
         const slug = (data as { slug?: unknown } | null)?.slug;
         if (typeof slug === "string" && /^[a-z0-9][a-z0-9-]*$/i.test(slug)) return `${slug}[bot]`;
       } catch {

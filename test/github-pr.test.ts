@@ -640,6 +640,17 @@ describe("requested changes over successive heads", () => {
     }
   });
 
+  test("the app's own pull request gets comments, never a request for changes", async () => {
+    // Reported by review: the refused request made every later push post a comment again.
+    const data = { ...prData(), user: { login: "ntreview[bot]" } };
+    const h = await harness({ publish: true, prData: data });
+    h.deps.appLogin = "ntreview[bot]";
+    expect((await at(h, data, HEAD)).status).toBe("published");
+    expect(h.comments[0]).toMatchObject({ event: "COMMENT" });
+    expect((await at(h, data, "b".repeat(40))).status).toBe("ok");
+    expect(h.comments).toHaveLength(1);
+  });
+
   test("on the app's own pull request, the refused request for changes is sent as a comment", async () => {
     const own = Object.assign(new Error("Unprocessable Entity: Review Can not request changes on your own pull request"), {
       status: 422,
