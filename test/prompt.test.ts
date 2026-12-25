@@ -148,6 +148,8 @@ describe("documentation findings", () => {
       expect(prompt).not.toContain("requires a reachable regression");
       expect(prompt).not.toContain("comparing the same input before and after");
     }
+    // Reported by review: a reference to something absent can be confirmed.
+    expect(verifyPrompt({ ...finding, file: "spec.md" })).toContain("searched for and found absent");
     // Reported by review: code under a docs directory is code.
     for (const file of ["src/a.ts", "requirements.txt", "docs/conf.py", "docs/src/Button.tsx"]) {
       expect(verifyPrompt({ ...finding, file })).not.toContain(rule);

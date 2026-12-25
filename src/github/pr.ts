@@ -175,9 +175,11 @@ export async function reviewPullRequest(
   // A review of this head that ended after the comment was written, and
   // published if this one would, already answers a rerun: a repeated
   // comment, or one written while a review was queued.
+  // created_at counts whole seconds: so does the end of the review.
   const written = "requestedAt" in ref ? ref.requestedAt : undefined;
   if (
-    rerun && sameRevision && written !== undefined && Date.parse(previous.reviewedAt) > written &&
+    rerun && sameRevision && written !== undefined &&
+    Math.floor(Date.parse(previous.reviewedAt) / 1000) * 1000 > written &&
     (!deps.publish || previous.publish)
   ) {
     return { status: "skipped", reason: `head ${headSha} reviewed after the command` };
@@ -325,7 +327,8 @@ export async function reviewPullRequest(
     ref.number,
     headSha,
     baseSha,
-    deps.publish,
+    // A review no model ran has said nothing yet: the first notice is still due.
+    deps.publish && report.review.passes.length > 0,
     // A rerun of a head reviewed deep keeps it deep.
     (sameRevision && previous.deep === true) ||
       (!report.review.routing.secondPassSkipped && (deep || report.review.passes.length > 1)),
