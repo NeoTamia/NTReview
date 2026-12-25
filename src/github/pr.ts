@@ -128,7 +128,9 @@ async function publishedOn(mirror: string, from: string, to: string, lines: stri
 
 export async function reviewPullRequest(
   deps: GitHubReviewDeps,
-  ref: PullRequestRef | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string; deep?: boolean }),
+  ref:
+    | PullRequestRef
+    | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string; deep?: boolean; requestedAt?: number }),
 ): Promise<PullRequestResult> {
   const fullName = `${ref.owner}/${ref.repo}`;
   const runReviewFn = deps.runReview ?? runReview;
@@ -169,6 +171,18 @@ export async function reviewPullRequest(
   const sameRevision = previous?.headSha === headSha && previous.baseSha === baseSha;
   if (sameRevision && !rerun && (!deep || previous.deep) && (!deps.publish || previous.publish)) {
     return { status: "skipped", reason: `head ${headSha} already reviewed` };
+  }
+  if (rerun) {
+    // A review of this head that ended after the comment was written already
+    // answers it: a repeated comment, or one written while a review was queued.
+    const written = "requestedAt" in ref ? ref.requestedAt : undefined;
+    if (sameRevision && written !== undefined && Date.parse(previous.reviewedAt) > written) {
+      return { status: "skipped", reason: `head ${headSha} reviewed after the command` };
+    }
+    // The outcome of an earlier publication is unknown: a new one could repeat it.
+    if (await deps.store.pendingPublication(fullName, ref.number)) {
+      return { status: "skipped", reason: "an earlier publication is unresolved" };
+    }
   }
 
   const mirror = await ensureMirror(deps.cacheDir, fullName);
@@ -243,8 +257,10 @@ export async function reviewPullRequest(
   // a review of the whole pull request. A later push without a new finding
   // posts nothing: every push would repeat it. Omitted lock files and
   // deletion-only files are listed whenever a review is posted.
-  const notice = fresh.length === 0 &&
-    (command || !previous?.publish || (report.diff.deferred?.length ?? 0) > 0);
+  // Not after a publication of unknown outcome, whose findings may be
+  // missing, nor when no model read anything (deleted or ignored files only).
+  const said = !uncertain && report.review.passes.length > 0 && (command || !previous?.publish);
+  const notice = fresh.length === 0 && (said || (report.diff.deferred?.length ?? 0) > 0);
   let inline = fresh.length > 0;
   if (deps.publish && (fresh.length > 0 || notice)) {
     // Persist the intent to publish BEFORE the API call. If the process
@@ -306,7 +322,9 @@ export async function reviewPullRequest(
     headSha,
     baseSha,
     deps.publish,
-    !report.review.routing.secondPassSkipped && (deep || report.review.passes.length > 1),
+    // A rerun of a head reviewed deep keeps it deep.
+    (sameRevision && previous.deep === true) ||
+      (!report.review.routing.secondPassSkipped && (deep || report.review.passes.length > 1)),
     [...posted],
   );
   if (!deps.publish) {

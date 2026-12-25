@@ -314,6 +314,11 @@ async function defaultHandleJob(
         await mkdir(reportDir, { recursive: true, mode: 0o700 });
         const suffix = event.action === "deep" ? "-deep" : "";
         const output = join(reportDir, `${event.number}-${report.head}${suffix}.json`);
+        // A failed rerun keeps the report of the review it repeats: the next
+        // push reuses it, the dashboard shows it. The queue keeps the failure.
+        if (report.status !== "ok" && event.action === "rerun" && (await loadSavedReport(reportDir, event.number, report.head))) {
+          return;
+        }
         await writeFile(output, JSON.stringify(report, null, 2), { mode: 0o600 });
         const endTime = Date.now() / 1000;
         const timing = {
@@ -343,7 +348,11 @@ async function defaultHandleJob(
       repo,
       number: event.number,
       ...("requester" in event
-        ? { requester: event.requester, deep: event.action === "deep" }
+        ? {
+          requester: event.requester,
+          deep: event.action === "deep",
+          ...(event.requestedAt !== undefined ? { requestedAt: event.requestedAt } : {}),
+        }
         : { headSha: event.headSha, baseSha: event.baseSha }),
     },
   );

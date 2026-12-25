@@ -86,6 +86,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
       return Response.json({ token: `t${++minted}` }, { status: 201 });
     }
     tokens.push(`${init?.method ?? "GET"} ${new Headers(init?.headers).get("authorization")}`);
+    if (pathname === "/repos/octo/demo/collaborators/alex/permission") return Response.json({ permission: "write" });
     if (pathname === "/repos/octo/demo/pulls/1") {
       return Response.json({ state: "open", draft: false, head: { sha: current }, base: { sha: base, ref: "target" } });
     }
@@ -98,13 +99,20 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
   }) as typeof fetch;
 
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const push = async (delivery: string, headSha: string, jobTimeoutMs?: number, publishRepos?: string[]) => {
+  const push = async (
+    delivery: string,
+    headSha: string,
+    jobTimeoutMs?: number,
+    publishRepos?: string[],
+    command?: "rerun" | "deep",
+  ) => {
     current = headSha;
     git(repo, "update-ref", "refs/pull/1/head", headSha);
     const queue = new WebhookQueue(join(cacheDir, "queue.db"));
-    queue.enqueue(delivery, {
-      action: "synchronize", number: 1, repoFullName: "octo/demo", installationId: 7, headSha, baseSha: base, draft: false,
-    }, publish);
+    const target = { number: 1, repoFullName: "octo/demo", installationId: 7 };
+    queue.enqueue(delivery, command
+      ? { ...target, action: command, requester: "alex", requestedAt: Date.now() }
+      : { ...target, action: "synchronize", headSha, baseSha: base, draft: false }, publish);
     const finished = Promise.withResolvers<string>();
     const server = createWebhookServer({
       secret: "s", appId: "1", privateKeyPem: privateKey.export({ type: "pkcs1", format: "pem" }) as string,
@@ -144,8 +152,16 @@ test("a dry-run job reuses the saved report, and the job deadline stops a stuck 
   expect(stuck.log).toContain("dead (review_deadline)");
   expect(stuck.report).toMatchObject({ status: "error", errorCode: "review_deadline" });
 
+  // A rerun that fails keeps the saved report of the head it repeats.
+  const kept = await push("d4", second.report!.head, 1_500, undefined, "rerun");
+  expect(kept.log).toContain("dead (review_deadline)");
+  expect(kept.report).toMatchObject({ status: "ok", head: second.report!.head });
+  rmSync(hang);
+
   // Dry-run: the only write is the installation token exchange.
-  expect(new Set(requests)).toEqual(new Set(["POST /app/installations/7/access_tokens", "GET /repos/octo/demo/pulls/1"]));
+  expect(new Set(requests)).toEqual(new Set([
+    "POST /app/installations/7/access_tokens", "GET /repos/octo/demo/pulls/1", "GET /repos/octo/demo/collaborators/alex/permission",
+  ]));
 });
 
 test("a publication refused by GitHub ends the job, an unknown outcome never does", async () => {
