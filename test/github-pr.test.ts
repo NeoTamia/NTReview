@@ -644,7 +644,7 @@ test("a rerun command reviews a head already reviewed again, in full, and says w
   // The same finding: no inline comment again, a short review says so.
   const result = await reviewPullRequest(deps, rerun);
   expect(result).toMatchObject({ status: "published", comments: [] });
-  expect(String(comments[1]!.body)).toStartWith("**No new confirmed issue** (1 already posted)");
+  expect(String(comments[1]!.body)).toStartWith("**No new confirmed issue** (1 reported earlier)");
   expect(comments[1]!.comments).toBeUndefined();
   expect((await reviewPullRequest(deps, rerun)).status).toBe("published");
   expect(reviewCalls.map((r) => [r.deep, r.previousReport])).toEqual([[false, undefined], [false, undefined], [false, undefined]]);
@@ -671,6 +671,18 @@ test("a rerun written before the last review of its head, or during an unresolve
     .toMatchObject({ status: "skipped", reason: "an earlier publication is unresolved" });
   expect(reviewCalls).toHaveLength(2);
   expect(comments).toHaveLength(2);
+  // A deep command too waits for the outcome.
+  expect((await reviewPullRequest(deps, command)).status).toBe("skipped");
+  expect(reviewCalls).toHaveLength(2);
+});
+
+test("a dry-run review does not answer a rerun once the repository publishes", async () => {
+  const { deps, reviewCalls, store } = await harness({ permission: "write" });
+  expect((await reviewPullRequest(deps, REF)).status).toBe("dry-run");
+  const reviewed = Date.parse((await store.get("octo/demo", 42))!.reviewedAt);
+  deps.publish = true;
+  expect((await reviewPullRequest(deps, { ...command, deep: false, requestedAt: reviewed - 1 })).status).toBe("published");
+  expect(reviewCalls).toHaveLength(2);
 });
 
 test("no notice when no model read anything, nor after a publication of unknown outcome", async () => {
@@ -879,7 +891,7 @@ describe("successive pushes", () => {
       expect((await store.pendingPublication("octo/demo", 42))?.lines).toEqual(repeated ? ["b.ts:1"] : ["b.ts:1", "a.ts:2"]);
       deps.octokit.pulls.createReview = createReview;
       // Lines of an uncertain publication count as posted, and no review
-      // says "already posted" about findings nobody may see.
+      // says "reported earlier" about findings nobody may see.
       expect((await review(head, [at("a.ts", 2), at("b.ts", 1)])).status).toBe(repeated ? "published" : "ok");
       expect(comments).toHaveLength(repeated ? 1 : 0);
     }

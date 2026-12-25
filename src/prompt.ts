@@ -144,7 +144,8 @@ const CODE_VERDICTS = `- "confirm" requires a reachable regression violating a s
 const DOC_VERDICTS = `- This finding is on a documentation or specification file. "confirm" when the statements it quotes are in the snapshot and cannot both hold, when the code or tests contradict the statement, or when its example worked through gives another result than the document states. Give the line numbers or the worked result. At least one side must be on an added line.
 - Set evidence to "direct" only when you read both sides yourself in the snapshot, or worked the example through. A confirmation without direct evidence is automatically downgraded.
 - "unverified" when a side cannot be checked with the snapshot, for example a rule of an external standard you cannot establish. No finding is retained.
-- "reject" when both statements can hold together, when the example is right, for wording, style, a typo, missing detail or a choice of design, or when the contradiction predates the diff. Explain why.`;
+- "reject" when both statements can hold together, when the example is right, for wording, style, a typo, missing detail or a choice of design, or when the contradiction predates the diff. Explain why.
+- Do not use "compatibility" for documentation.`;
 
 export function buildVerifyPrompt(input: VerifyPromptInput): string {
   const { finding } = input;

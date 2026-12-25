@@ -508,7 +508,7 @@ function verdictLine(report: ReviewReport, findings: Finding[]): string {
   const posted = (report.findings ?? []).filter((f) => !shown.has(`${f.file}:${f.line}`)).length;
   const fresh = posted ? "new confirmed issue" : "confirmed issue";
   const count = findings.length ? `**${plural(findings.length, fresh)}**` : `**No ${fresh}**`;
-  return posted ? `${count} (${posted} already posted)` : count;
+  return posted ? `${count} (${posted} reported earlier)` : count;
 }
 
 /** One line per finding, `path:line` linked to the file, then its title. */
