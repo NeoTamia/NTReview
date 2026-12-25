@@ -17,7 +17,7 @@
 // https://github.com/ayghri/i-have-adhd).
 import { TARGET_LENGTH } from "../findings.ts";
 import type { ReviewReport } from "../pipeline.ts";
-import { INVISIBLE, inertPieces, literalSpan, type Piece } from "./model-text.ts";
+import { INVISIBLE, inertPieces, literalSpan, type InertOptions, type Piece } from "./model-text.ts";
 
 type Finding = ReviewReport["findings"][number];
 
@@ -31,8 +31,9 @@ const MAX_NAME_LENGTH = 200;
 export const MAX_BODY_LENGTH = 60_000;
 /**
  * Longest text of each field shown on GitHub, in characters: twice the length
- * the models are asked for (findings.ts). A longer text is cut on a word with
- * CUT_MARK, never refused; the report keeps it whole.
+ * the models are asked for (findings.ts). A longer text is cut after a word,
+ * with CUT_NOTE, never refused; the report keeps it whole. Code is never cut,
+ * see CODE_LENGTH.
  */
 export const DISPLAY_LENGTH = {
   problem: 2 * TARGET_LENGTH.problem,
@@ -40,10 +41,20 @@ export const DISPLAY_LENGTH = {
   suggestion: 2 * TARGET_LENGTH.suggestion,
   verification: 2 * TARGET_LENGTH.verification,
 } as const;
+/**
+ * Longest field holding a code span or block past its display length. Such a
+ * code is kept whole up to this length, or left out: a suggestion is never
+ * published as half a fix. A field holds at most 1,500 characters, plus fences.
+ */
+export const CODE_LENGTH = 2_000;
 /** Longest title in the list of the review body. */
 const LIST_TITLE_LENGTH = 160;
-/** Added where a text was cut, inside it, so a cut code block closes after it. */
-export const CUT_MARK = " [...]";
+/** Ends a field that was cut. */
+export const CUT_NOTE = "_(cut, the full text is in the NTReview report)_";
+/** Ends a title that was cut. */
+const TITLE_MARK = " \\[...]";
+/** Model text is shown without long dashes, in prose only. */
+const DASHES: InertOptions = { dashes: true };
 
 /** Characters replaced in a name: controls, and the invisible characters of model-text.ts. */
 const UNSAFE = new RegExp(`[\\u0000-\\u001f\\u007f-\\u009f]|${INVISIBLE}`, "gu");
@@ -125,55 +136,78 @@ export function unreviewedSection(report: ReviewReport): string {
   ].join("\n");
 }
 
-/**
- * Model text without long dashes: an em dash, or an en dash next to a space,
- * becomes " - "; an en dash between two words or numbers becomes "-". Code
- * too, so that nothing published holds one.
- */
-export function plainDashes(text: string): string {
-  return text
-    .replace(/[ \t]*\u2014[ \t]*/g, " - ")
-    .replace(/[ \t]+\u2013[ \t]*|[ \t]*\u2013[ \t]+/g, " - ")
-    .replace(/\u2013/g, "-");
+/** Model text with "\n" line breaks: inertPieces reads a lone "\r" as one too, so a title must. */
+export function normalizeText(text: string | undefined): string {
+  return (text ?? "").toWellFormed().replace(/\r\n?/g, "\n").trim();
 }
 
 /**
- * At most `max` units of `text`, cut after a word when one ends in the last
- * fifth, then CUT_MARK. The cut text is made inert afterwards, which closes a
- * code block the cut left open.
+ * Backtick runs of a line: the pairs that form code spans, as [start, end)
+ * ranges, and the runs left alone. Paired as model-text.ts pairs them: a run
+ * with the next one of the same length.
  */
-export function softCut(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const cut = cutText(text, max);
-  const space = cut.search(/\s\S*$/);
-  return (space >= max * 0.8 ? cut.slice(0, space) : cut).trimEnd() + CUT_MARK;
+function backtickRuns(line: string): { spans: [number, number][]; lone: [number, number][] } {
+  const runs = [...line.matchAll(/`+/g)].map((m) => [m.index, m.index + m[0].length] as [number, number]);
+  const spans: [number, number][] = [];
+  const lone: [number, number][] = [];
+  for (let k = 0; k < runs.length; k++) {
+    const [start, end] = runs[k]!;
+    const close = runs.findIndex(([s, e], j) => j > k && e - s === end - start);
+    if (close < 0) {
+      lone.push(runs[k]!);
+      continue;
+    }
+    spans.push([start, runs[close]![1]]);
+    k = close;
+  }
+  return { spans, lone };
 }
 
-/** Code spans of a line, as [start, end) ranges, for splitTitle only. */
-const CODE_SPAN = /(`+)(?:.*?[^`])?\1(?!`)/g;
 /** Abbreviations whose period does not end a sentence. */
-const ABBREVIATION = /(?:^|[\s(])(?:e\.g|i\.e|vs|cf)$/i;
+const ABBREVIATION = /(?:^|[\s(])(?:e\.g|i\.e|vs|cf|etc|dr|mr|mrs|ms)$/i;
+
+/** `text` without the parts in `ranges`, sorted [start, end) ranges. */
+function without(text: string, ranges: [number, number][]): string {
+  let out = "";
+  let done = 0;
+  for (const [start, end] of ranges) {
+    out += text.slice(done, start);
+    done = end;
+  }
+  return out + text.slice(done);
+}
 
 /**
  * The first sentence of a problem, its title, and the rest. The sentence ends
- * at a period, question or exclamation mark followed by a space or the end of
- * the first line, outside code. No title when the problem opens with a code
- * block.
+ * at a period, question or exclamation mark outside code, followed by the end
+ * of the first line or by a space and an upper case letter or a backtick. The
+ * title is shown in bold: the ** pairs of the first line are dropped, and so
+ * is a backtick that opens no code span. No title when the problem opens with
+ * a code block.
  */
 export function splitTitle(problem: string): { title: string; rest: string } {
-  const text = problem.trim();
+  const text = normalizeText(problem);
   const newline = text.indexOf("\n");
-  const first = newline < 0 ? text : text.slice(0, newline);
+  const line = newline < 0 ? text : text.slice(0, newline);
+  // "**Bug:** the limit..." would otherwise show its asterisks escaped.
+  const code = backtickRuns(line).spans;
+  const stars = [...line.matchAll(/(?<!\*)\*\*(?!\*)/g)]
+    .map((m) => [m.index, m.index + 2] as [number, number])
+    .filter(([at]) => !code.some(([start, end]) => at >= start && at < end));
+  const first = stars.length % 2 === 0 ? without(line, stars) : line;
   const after = newline < 0 ? "" : text.slice(newline + 1).replace(/^(?:[ \t]*\n)+/, "").trimEnd();
   if (/^\s*(?:`{3,}|~{3,})/.test(first)) return { title: "", rest: text };
-  const code = [...first.matchAll(CODE_SPAN)].map((m) => [m.index, m.index + m[0].length] as const);
-  for (const { index: at } of first.matchAll(/[.!?](?=\s|$)/g)) {
-    if (code.some(([start, end]) => at >= start && at < end)) continue;
+  const { spans } = backtickRuns(first);
+  let end = first.length;
+  for (const { index: at } of first.matchAll(/[.!?](?=\s+[A-Z`]|\s*$)/g)) {
+    if (spans.some(([start, stop]) => at >= start && at < stop)) continue;
     if (ABBREVIATION.test(first.slice(0, at))) continue;
-    const rest = [first.slice(at + 1).trim(), after].filter((part) => part !== "").join("\n");
-    return { title: first.slice(0, at + 1).trim(), rest };
+    end = at + 1;
+    break;
   }
-  return { title: first.trim(), rest: after };
+  const rest = [first.slice(end).trim(), after].filter((part) => part !== "").join("\n");
+  const sentence = first.slice(0, end);
+  return { title: without(sentence, backtickRuns(sentence).lone).replace(/\s+/g, " ").trim(), rest };
 }
 
 /** Owner and name of the repository, to build links to its files. */
@@ -182,7 +216,8 @@ export interface RepositoryRef {
   repo: string;
 }
 
-const NAME = /^[A-Za-z0-9_.-]{1,100}$/;
+/** An owner or repository name; "." and ".." would move a URL to another page. */
+const NAME = /^(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$/;
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** A path segment with every character but letters, digits and -_.~ percent-encoded. */
@@ -205,10 +240,15 @@ export function blobUrl(repository: RepositoryRef, sha: string, path: string, li
   return `${base}/blob/${sha}/${segments.map(encodeSegment).join("/")}#L${line}`;
 }
 
-/** `path:line` as inline code, linked to the line at `sha` when the parts allow it. */
+/**
+ * `path:line` as inline code, linked to the line at `sha` when the parts allow
+ * it. A path with a bracket or a backslash gets no link: at the start of a
+ * list item, "[`a]:1`](...)" is read as a link reference definition, whose
+ * label ignores code spans, and the item would vanish.
+ */
 export function locationLink(path: string, line: number, sha: string, repository?: RepositoryRef): string {
   const text = codeSpan(`${path}:${line}`);
-  const url = repository ? blobUrl(repository, sha, path, line) : null;
+  const url = repository && !/[[\]\\]/.test(path) ? blobUrl(repository, sha, path, line) : null;
   return url ? `[${text}](${url})` : text;
 }
 
@@ -221,14 +261,71 @@ function commitLink(sha: string, repository?: RepositoryRef): string {
 
 const label = (text: string, atomic = false): Piece => ({ text, atomic });
 
+/** Prose of at most `max` units, cut after a word, never after half an escape. */
+function cutProse(text: string, max: number): string {
+  if (max <= 0) return "";
+  let cut = cutText(text, max);
+  const space = cut.search(/\s\S*$/);
+  if (space > 0) cut = cut.slice(0, space);
+  cut = cut.trimEnd();
+  // An odd run of backslashes at the end would escape what follows.
+  return /(?:^|[^\\])(?:\\\\)*\\$/.test(cut) ? cut.slice(0, -1) : cut;
+}
+
 /**
- * A labelled field cut to its display length, then made inert: an open fence
- * ends with its field. A field that opens with a code block starts on the
- * next line, right after the label.
+ * The inert pieces of a field within `max` units. Only prose is cut, after a
+ * word. A code span or block is never cut: past `max`, it is kept whole while
+ * the field stays within CODE_LENGTH, and left out otherwise.
+ */
+function cutInert(pieces: Piece[], max: number): { pieces: Piece[]; cut: boolean } {
+  if (pieces.reduce((n, piece) => n + piece.text.length, 0) <= max) return { pieces, cut: false };
+  const out: Piece[] = [];
+  let length = 0;
+  for (const piece of pieces) {
+    const limit = piece.atomic ? Math.max(max, CODE_LENGTH) : max;
+    if (length + piece.text.length <= limit) {
+      out.push(piece);
+      length += piece.text.length;
+      continue;
+    }
+    const kept = piece.prose ? cutProse(piece.text, max - length) : "";
+    if (kept) out.push({ ...piece, text: kept });
+    break;
+  }
+  while (out.length && !out.at(-1)!.atomic && out.at(-1)!.text.trim() === "") out.pop();
+  return { pieces: out, cut: true };
+}
+
+/** CUT_NOTE after the pieces of a cut field, on its own line after a code block. */
+function cutNote(pieces: Piece[]): Piece {
+  return label(`${pieces.at(-1)?.block ? "\n" : pieces.length ? " " : ""}${CUT_NOTE}`);
+}
+
+/** Model text as inert pieces within `max` units, with CUT_NOTE when it was cut. */
+function textPieces(text: string, max: number): Piece[] {
+  const { pieces, cut } = cutInert(inertPieces(normalizeText(text), DASHES), max);
+  return cut ? [...pieces, cutNote(pieces)] : pieces;
+}
+
+/**
+ * A labelled field, made inert on its own: an open fence ends with its field.
+ * A field that opens with a code block starts on the next line, right after
+ * the label.
  */
 function fieldPieces(name: string, text: string, max: number): Piece[] {
-  const pieces = inertPieces(softCut(plainDashes(text ?? "").trim(), max));
+  const pieces = textPieces(text, max);
   return [label(`\n\n${name}:${pieces[0]?.text.startsWith("\n") ? "" : " "}`), ...pieces];
+}
+
+/**
+ * A title as inert pieces of one line within `max` units, or null when it
+ * cannot be one: a lone "\r" that model-text.ts reads as a line break, or a
+ * block, would leave the closing ** of the bold on a fence line.
+ */
+function titleLine(title: string, max: number): Piece[] | null {
+  const { pieces, cut } = cutInert(inertPieces(title, DASHES), max);
+  if (!pieces.length || pieces.some((piece) => piece.block || piece.text.includes("\n"))) return null;
+  return cut ? [...pieces, label(TITLE_MARK)] : pieces;
 }
 
 /**
@@ -238,17 +335,24 @@ function fieldPieces(name: string, text: string, max: number): Piece[] {
  * after </summary> lets GitHub render the Markdown inside.
  */
 function findingPieces(finding: Finding): Piece[] {
-  const { title, rest } = splitTitle(softCut(plainDashes(finding.problem ?? "").trim(), DISPLAY_LENGTH.problem));
-  const verification = plainDashes(finding.verification ?? "").trim();
+  const problem = normalizeText(finding.problem);
+  const { title, rest } = splitTitle(problem);
+  const line = title ? titleLine(title, DISPLAY_LENGTH.problem) : null;
+  // In the bold, * and _ of the prose would end or open emphasis.
+  const bold = line?.map((piece) => piece.prose ? { ...piece, text: piece.text.replace(/[*_]/g, "\\$&") } : piece);
+  // Without a title that fits on one line, the whole problem is its text.
+  const body = bold ? rest : problem;
+  const left = DISPLAY_LENGTH.problem - (bold ? title.length : 0);
+  const verification = normalizeText(finding.verification);
   return [
-    ...(title ? [label("**"), ...inertPieces(title), label("**")] : []),
-    ...(rest ? [label(title ? "\n\n" : ""), ...inertPieces(rest)] : []),
+    ...(bold ? [label("**"), ...bold, label("**")] : []),
+    ...(body ? [label(bold ? "\n\n" : ""), ...textPieces(body, left)] : []),
     ...fieldPieces("Example", finding.example, DISPLAY_LENGTH.example),
     ...fieldPieces("Fix", finding.suggestion, DISPLAY_LENGTH.suggestion),
     ...(verification
       ? [
         label("\n\n<details><summary>Verification</summary>\n\n", true),
-        ...inertPieces(softCut(verification, DISPLAY_LENGTH.verification)),
+        ...textPieces(verification, DISPLAY_LENGTH.verification),
         label("\n\n</details>", true),
       ]
       : []),
@@ -276,8 +380,9 @@ function verdictLine(report: ReviewReport, findings: Finding[]): string {
 function findingList(report: ReviewReport, findings: Finding[], repository?: RepositoryRef): string {
   if (!findings.length) return "";
   const lines = findings.slice(0, MAX_LISTED_FINDINGS).map((f) => {
-    const { title } = splitTitle(plainDashes(f.problem ?? ""));
-    const text = title ? inertPieces(softCut(title, LIST_TITLE_LENGTH)).map((p) => p.text).join("") : "";
+    const { title } = splitTitle(normalizeText(f.problem));
+    const line = title ? titleLine(title, LIST_TITLE_LENGTH) : null;
+    const text = line ? line.map((piece) => piece.text).join("") : "";
     return `- ${locationLink(f.file, f.line, report.head, repository)}${text ? `: ${text}` : ""}`;
   });
   if (findings.length > MAX_LISTED_FINDINGS) lines.push(`- and ${findings.length - MAX_LISTED_FINDINGS} more`);
@@ -311,7 +416,9 @@ function scopeLine(report: ReviewReport, repository?: RepositoryRef): string {
   const models = [...new Set((report.review?.passes ?? []).map((pass) => pass.model))];
   const reviewers = (models.length ? models : [report.model]).filter(Boolean).map(codeSpan);
   const by = reviewers.length ? `, by ${reviewers.join(" and ")}` : "";
-  const verified = report.verifyModel ? `, verified by ${codeSpan(report.verifyModel)}` : "";
+  // Nothing was verified when no candidate was found.
+  const checked = report.verifyModel && (report.verification?.attempted ?? 0) > 0;
+  const verified = checked ? `, verified by ${codeSpan(report.verifyModel)}` : "";
   const at = report.head ? ` at ${commitLink(report.head, repository)}` : "";
   return `${kind} of ${plural(files, "file")}${reused}${at}${by}${verified}.`;
 }
