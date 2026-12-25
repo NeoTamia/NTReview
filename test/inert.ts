@@ -20,15 +20,26 @@ const INLINE = new Set([
 const RENDERED = /^(suggestion|math|mermaid|geojson|topojson|stl|stla|asciistl)$/;
 
 /**
+ * Structure the caller built itself and allows: links with these exact URLs,
+ * HTML blocks with this exact text. Model text must never produce either, so
+ * the checks of a model text part pass nothing.
+ */
+export interface Allowed {
+  links?: string[];
+  html?: string[];
+}
+
+/**
  * What GitHub could act on in `markdown`, outside code. GitHub mentions and
  * links in text nodes of the rendered HTML: adjacent text tokens form one
  * node, any element (emphasis, code, link) ends it.
  */
-export function problems(markdown: string): string[] {
+export function problems(markdown: string, allowed: Allowed = {}): string[] {
   const found: string[] = [];
   const nodes: string[] = [];
   for (const token of md.parse(markdown, {})) {
-    if (!BLOCKS.has(token.type)) found.push(`block ${token.type}`);
+    const ours = token.type === "html_block" && (allowed.html ?? []).includes(token.content.trim());
+    if (!BLOCKS.has(token.type) && !ours) found.push(`block ${token.type}`);
     if (token.type === "fence") {
       const label = token.info.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
       if (RENDERED.test(label)) found.push(`fence label ${JSON.stringify(token.info)}`);
@@ -36,9 +47,14 @@ export function problems(markdown: string): string[] {
     if (token.type !== "inline") continue;
     let node = "";
     let link = false;
+    let built = false;
     const children = token.children ?? [];
     children.forEach((child, i) => {
       if (!INLINE.has(child.type)) found.push(`inline ${child.type} ${JSON.stringify(child.content)}`);
+      // The text of a link we built is code only.
+      if (built && child.type !== "code_inline" && child.type !== "link_close") {
+        found.push(`${child.type} in a built link ${JSON.stringify(child.content)}`);
+      }
       if (child.type === "text" || child.type === "softbreak" || child.type === "hardbreak") {
         node += child.type === "text" ? child.content : "\n";
         return;
@@ -51,10 +67,11 @@ export function problems(markdown: string): string[] {
       node = "";
       if (child.type === "link_open") {
         const href = String(child.attrGet("href") ?? "");
-        if (!href.startsWith("mailto:")) found.push(`link ${href}`);
+        built = (allowed.links ?? []).includes(href);
+        if (!href.startsWith("mailto:") && !built) found.push(`link ${href}`);
         link = true;
       }
-      if (child.type === "link_close") link = false;
+      if (child.type === "link_close") link = built = false;
     });
     if (node) nodes.push(node);
   }
@@ -73,7 +90,7 @@ export function problems(markdown: string): string[] {
   return found;
 }
 
-export function expectInert(markdown: string): void {
-  const found = problems(markdown);
+export function expectInert(markdown: string, allowed: Allowed = {}): void {
+  const found = problems(markdown, allowed);
   if (found.length) throw new Error(`${JSON.stringify(markdown)}: ${found.join("; ")}`);
 }
