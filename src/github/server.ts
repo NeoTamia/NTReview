@@ -15,7 +15,7 @@
 // after the plan renews.
 import { createServer, type Server } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { installationOctokit } from "./auth.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
@@ -225,20 +225,23 @@ function why(detail: ErrorDetail): string {
 }
 
 /**
- * Successful report saved for a head, the deep one first since it is the most
- * complete. Null when missing or unreadable: the review is then a full one.
+ * Latest successful report saved for a head: a rerun after a deep review
+ * writes the newer one. The deep one wins a tie, being the most complete.
+ * Null when missing or unreadable: the review is then a full one.
  */
 export async function loadSavedReport(dir: string, number: number, head: string): Promise<ReviewReport | null> {
+  let latest: { report: ReviewReport; at: number } | null = null;
   for (const suffix of ["-deep", ""]) {
     try {
-      const text = await readFile(join(dir, `${number}-${head}${suffix}.json`), "utf8");
-      const report = JSON.parse(text) as ReviewReport;
-      if (report.status === "ok" && report.head === head) return report;
+      const path = join(dir, `${number}-${head}${suffix}.json`);
+      const report = JSON.parse(await readFile(path, "utf8")) as ReviewReport;
+      const at = (await stat(path)).mtimeMs;
+      if (report.status === "ok" && report.head === head && (!latest || at > latest.at)) latest = { report, at };
     } catch {
       // Try the next file.
     }
   }
-  return null;
+  return latest?.report ?? null;
 }
 
 /**

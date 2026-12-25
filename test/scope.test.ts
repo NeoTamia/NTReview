@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Finding } from "../src/findings.ts";
@@ -626,7 +626,7 @@ describe("saved reports", () => {
   let dir = "";
   afterAll(() => rm(dir, { recursive: true, force: true }));
 
-  test("the deep report wins, failed and unreadable ones are ignored", async () => {
+  test("the latest report wins, the deep one on a tie, failed and unreadable ones are ignored", async () => {
     dir = await mkdtemp(join(tmpdir(), "ntreview-saved-"));
     await mkdir(dir, { recursive: true });
     const head = "a".repeat(40);
@@ -637,6 +637,13 @@ describe("saved reports", () => {
     await save("-deep", "{broken");
     expect((await loadSavedReport(dir, 7, head))?.model).toBe("simple");
     await save("-deep", { status: "ok", head, model: "deep" });
+    await utimes(join(dir, `7-${head}-deep.json`), 2_000, 2_000);
+    await utimes(join(dir, `7-${head}.json`), 1_000, 1_000);
+    expect((await loadSavedReport(dir, 7, head))?.model).toBe("deep");
+    // Reported by review: a rerun after a deep review writes the newer report.
+    await utimes(join(dir, `7-${head}.json`), 3_000, 3_000);
+    expect((await loadSavedReport(dir, 7, head))?.model).toBe("simple");
+    await utimes(join(dir, `7-${head}.json`), 2_000, 2_000);
     expect((await loadSavedReport(dir, 7, head))?.model).toBe("deep");
     await save("-deep", { status: "error", head });
     await save("", { status: "ok", head: "b".repeat(40) });

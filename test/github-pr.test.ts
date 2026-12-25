@@ -659,7 +659,7 @@ test("a rerun written before the last review of its head, or during an unresolve
   expect((await reviewPullRequest(deps, REF)).status).toBe("published");
   const reviewed = Date.parse((await store.get("octo/demo", 42))!.reviewedAt);
   // Written while the review ran, or a second identical comment.
-  expect(await reviewPullRequest(deps, { ...command, deep: false, requestedAt: reviewed - 1 }))
+  expect(await reviewPullRequest(deps, { ...command, deep: false, requestedAt: reviewed - 1_000 }))
     .toMatchObject({ status: "skipped", reason: `head ${HEAD} reviewed after the command` });
   expect(reviewCalls).toHaveLength(1);
   // Written after it: a new review.
@@ -674,6 +674,30 @@ test("a rerun written before the last review of its head, or during an unresolve
   // A deep command too waits for the outcome.
   expect((await reviewPullRequest(deps, command)).status).toBe("skipped");
   expect(reviewCalls).toHaveLength(2);
+});
+
+test("a rerun written in the second its head's review ended runs", async () => {
+  // Reported by review: created_at counts whole seconds, reviewedAt milliseconds.
+  const { deps, reviewCalls, store } = await harness({ permission: "write", publish: true });
+  expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+  const entry = (await store.get("octo/demo", 42))!;
+  await store.set("octo/demo", 42, HEAD, BASE, true, false, entry.publishedLines);
+  const second = Math.floor(Date.parse((await store.get("octo/demo", 42))!.reviewedAt) / 1000) * 1000;
+  expect((await reviewPullRequest(deps, { ...command, deep: false, requestedAt: second })).status).toBe("published");
+  expect(reviewCalls).toHaveLength(2);
+});
+
+test("a first review no model ran keeps the notice due for the next push", async () => {
+  // Reported by review: a deletion-only first push recorded the PR as published.
+  const nothing = cannedReport({ findings: [], diff: { files: [], addedLines: 0, truncated: false, chars: 10 } });
+  nothing.review.passes = [];
+  const { deps, comments, store } = await harness({ publish: true, report: nothing });
+  expect((await reviewPullRequest(deps, REF)).status).toBe("ok");
+  expect((await store.get("octo/demo", 42))?.publish).toBe(false);
+  nothing.review.passes = [{ model: "m", inspections: 1, submissions: 0 }];
+  nothing.diff.files = ["a.ts"];
+  expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+  expect(String(comments[0]!.body)).toStartWith("**No confirmed issue**");
 });
 
 test("a dry-run review does not answer a rerun once the repository publishes", async () => {
