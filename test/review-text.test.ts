@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import MarkdownIt from "markdown-it";
-import { inertMarkdown, inertPieces } from "../src/github/model-text.ts";
+import { inertMarkdown, inertPieces, plainDashes } from "../src/github/model-text.ts";
 import {
   blobUrl,
   codeSpan,
-  CUT_MARK,
+  CODE_LENGTH,
+  CUT_NOTE,
   cutPieces,
   DISPLAY_LENGTH,
   formatComment,
@@ -12,7 +13,6 @@ import {
   MAX_BODY_LENGTH,
   MAX_LISTED_FILES,
   MAX_LISTED_FINDINGS,
-  plainDashes,
   reviewBody,
   splitTitle,
   unreviewedSection,
@@ -34,6 +34,18 @@ function report(diff: Partial<ReviewReport["diff"]>, unanchoredFiles?: string[])
       ? { incremental: { previousHead: "h", mode: "incremental", reusedFiles: [], carriedFindings: 0, unanchoredFiles } }
       : {}),
   } as ReviewReport;
+}
+
+/**
+ * Every link of `markdown`, in order, as markdown-it reads them, but the
+ * mailto: links GitHub makes of an email address left as text (model-text.ts).
+ */
+function links(markdown: string): string[] {
+  return new MarkdownIt({ html: true, linkify: true }).parse(markdown, {})
+    .flatMap((token) => token.children ?? [])
+    .filter((token) => token.type === "link_open")
+    .map((token) => String(token.attrGet("href")))
+    .filter((href) => !href.startsWith("mailto:"));
 }
 
 /** A finding written the way the review skill asks for. */
@@ -170,18 +182,27 @@ describe("compact inline comment", () => {
     expect(formatComment({ ...realistic, verification: "  " })).not.toContain("<details>");
   });
 
-  test("a field past its display length is cut on a word, marked, and a cut code block still closes", () => {
-    const long = {
-      ...realistic,
-      problem: "Bad. " + "word ".repeat(400),
-      example: "```ts\n" + "call(); ".repeat(200),
-    };
+  test("a field past its display length is cut after a word, never inside code, and says so", () => {
+    const long = { ...realistic, problem: "Bad. More " + "word ".repeat(400), example: "`call()` ".repeat(100) };
     const comment = formatComment(long);
     expectInert(comment, DETAILS);
-    // In prose the mark is escaped, in code it is kept as is.
-    expect(comment).toContain(`word${inertMarkdown(CUT_MARK)}\n\nExample:`);
-    expect(comment).toContain(`call();${CUT_MARK}\n\`\`\`\n\nFix:`);
+    expect(comment).toContain(`word ${CUT_NOTE}\n\nExample:`);
+    // Whole code spans only, then the note.
+    expect(comment).toMatch(/Example: (`call\(\)` )+`call\(\)` _\(cut, the full text is in the NTReview report\)_\n\nFix:/);
     expect(comment.length).toBeLessThan(DISPLAY_LENGTH.problem + DISPLAY_LENGTH.example + 600);
+  });
+
+  test("a fix longer than its display length keeps its code whole", () => {
+    const code = "```ts\n" + "const value = compute(input);\n".repeat(30) + "```";
+    const comment = formatComment({ ...realistic, suggestion: `${code}\nThen run ${"the tests ".repeat(10)}` });
+    expect(comment).toContain(`Fix:\n${code}\n${CUT_NOTE}\n\n<details>`);
+    expectInert(comment, DETAILS);
+    // Past CODE_LENGTH the code is left out rather than cut.
+    const huge = "```ts\n" + "x;\n".repeat(CODE_LENGTH) + "```";
+    expect(formatComment({ ...realistic, suggestion: huge })).toContain(`Fix: ${CUT_NOTE}\n\n<details>`);
+    // Inline code past the display length stays whole too.
+    const span = "`" + "a + ".repeat(200) + "b`";
+    expect(formatComment({ ...realistic, suggestion: `${span} and more` })).toContain(`Fix: ${span} ${CUT_NOTE}`);
   });
 });
 
@@ -195,10 +216,48 @@ describe("titles", () => {
     expect(splitTitle("```ts\ncode\n```")).toEqual({ title: "", rest: "```ts\ncode\n```" });
   });
 
+  test("a sentence ends before an upper case letter or a backtick only, and not after an abbreviation", () => {
+    expect(splitTitle("Dr. Smith's parser fails. More.").title).toBe("Dr. Smith's parser fails.");
+    expect(splitTitle("Returns null, etc. for empty input. More.").title).toBe("Returns null, etc. for empty input.");
+    expect(splitTitle("Off by one. `limit` is 4.").title).toBe("Off by one.");
+    expect(splitTitle("Use v2. then v3 fails").title).toBe("Use v2. then v3 fails");
+  });
+
+  test("a lone backtick and the model's own bold leave the title", () => {
+    expect(splitTitle("Use `foo. Bar baz.")).toEqual({ title: "Use foo.", rest: "Bar baz." });
+    expect(splitTitle("**Bug:** the limit is off. More.").title).toBe("Bug: the limit is off.");
+    expect(splitTitle("**Off by one.** The limit is wrong.")).toEqual({ title: "Off by one.", rest: "The limit is wrong." });
+    // In code, and when unpaired, the asterisks stay.
+    expect(splitTitle("`a ** b` is wrong.").title).toBe("`a ** b` is wrong.");
+    expect(splitTitle("**kwargs is lost.").title).toBe("**kwargs is lost.");
+  });
+
+  test("* and _ in a bold title are escaped, code is not", () => {
+    expect(formatComment({ ...realistic, problem: "Fails on *.ts globs. More." })).toStartWith("**Fails on \\*.ts globs.**");
+    expect(formatComment({ ...realistic, problem: "__init__.py and *args break `a_b*c`." }))
+      .toStartWith("**\\_\\_init\\_\\_.py and \\*args break `a_b*c`.**\n\n");
+    const html = new MarkdownIt().render(formatComment({ ...realistic, problem: "__init__.py and *args break." }));
+    expect(html).toStartWith("<p><strong>__init__.py and *args break.</strong></p>");
+  });
+
   test("a problem that opens with code has no bold title", () => {
     const comment = formatComment({ ...realistic, problem: "```ts\n@x\n```" });
     expect(comment).toStartWith("\n```ts\n@x\n```\n\nExample:");
     expectInert(comment, DETAILS);
+  });
+
+  test("a lone or Windows carriage return is a line break for the title too", () => {
+    // Reported by review: the title held a fenced block, its closing fence
+    // got the ** of the bold, and code and prose swapped from there on.
+    const finding = {
+      ...realistic,
+      problem: "Bug here\r```\rx\r```",
+      example: "```\n@octocat see <img src=\"https://example.com/p.png\"> and https://example.com/x #1\n```",
+    };
+    const comment = formatComment(finding);
+    expect(comment).toStartWith("**Bug here**\n\n\n```\nx\n```\n\nExample:\n```\n@octocat");
+    expectInert(comment, DETAILS);
+    for (const problem of ["a\r\nb", "a\rb", "a. B\r```\r@x"]) expectInert(formatComment({ ...finding, problem }), DETAILS);
   });
 });
 
@@ -207,16 +266,24 @@ describe("long dashes", () => {
     expect(plainDashes("a\u2014b, c \u2014 d, e \u2013 f, pages 1\u20135")).toBe("a - b, c - d, e - f, pages 1-5");
   });
 
-  test("nothing published holds one, prose or code", () => {
-    const dashed = "x \u2014 y \u2013 z";
+  test("prose loses them, code keeps the model's bytes", () => {
     const finding = {
-      file: "a.ts", line: 1, problem: `Wrong \u2014 badly. ${dashed}`, example: "`a\u2014b`",
-      suggestion: "```ts\nconst s = \"\u2014\";\n```", verification: dashed,
+      file: "a.ts", line: 1, problem: "Wrong \u2014 badly. x \u2013 y", example: "`s.replace(/\u2014/g, \"-\")`",
+      suggestion: "```py\nif a:\n    \u2014 b\n```", verification: "see https://x.example\u2014then",
     };
     for (const text of [formatComment(finding), reviewBody(report({}), [finding], { inline: false })]) {
-      expect(text).not.toMatch(/[\u2013\u2014]/);
-      expect(text).toContain("Wrong - badly.");
+      expect(text).toContain("Wrong - badly. x - y");
+      expect(text).toContain("`s.replace(/\u2014/g, \"-\")`");
+      expect(text).toContain("```py\nif a:\n    \u2014 b\n```");
+      expect(text).toContain("`https://x.example` - then");
     }
+  });
+
+  test("a dash that starts a line opens no list item and makes no heading", () => {
+    const comment = formatComment({ ...realistic, verification: "Title\n\u2014\nrest\n  \u2014 more" });
+    expect(comment).toContain("Title\n\\-\nrest\n  \\- more");
+    const html = new MarkdownIt({ html: true }).render(comment);
+    expect(html).toContain("<p>Title\n-\nrest\n- more</p>");
   });
 });
 
@@ -228,10 +295,10 @@ describe("links built from trusted data", () => {
   });
 
   test("every character of a hostile path that a URL could read is percent-encoded", () => {
-    const path = "dir/we ird (1)#?&[]`<>\"'\\%2e%2e/@octocat).ts";
+    const path = "dir/we ird (1)#?&{}`<>\"'%2e%2e/@octocat).ts";
     const url = blobUrl(REPO, HEAD, path, 7)!;
     expect(url).toBe(
-      `${BLOB}/dir/we%20ird%20%281%29%23%3F%26%5B%5D%60%3C%3E%22%27%5C%252e%252e/%40octocat%29.ts#L7`,
+      `${BLOB}/dir/we%20ird%20%281%29%23%3F%26%7B%7D%60%3C%3E%22%27%252e%252e/%40octocat%29.ts#L7`,
     );
     expect(new URL(url).pathname).toStartWith(`/NeoTamia/ntreview-sandbox/blob/${HEAD}/dir/`);
     const link = locationLink(path, 7, HEAD, REPO);
@@ -239,6 +306,15 @@ describe("links built from trusted data", () => {
     const tokens = new MarkdownIt().parseInline(link, {})[0]!.children!;
     expect(tokens.map((t) => t.type)).toEqual(["link_open", "code_inline", "link_close"]);
     expect(tokens[0]!.attrGet("href")).toBe(url);
+  });
+
+  test("no link for a path with a bracket or a backslash, which could make a reference definition", () => {
+    for (const path of ["\u{1f600}`]", "a[b", "a\\]b"]) {
+      expect(blobUrl(REPO, HEAD, path, 60)).not.toBeNull();
+      const item = `- ${locationLink(path, 60, HEAD, REPO)}`;
+      expect(item).toBe(`- ${codeSpan(`${path}:60`)}`);
+      expect(new MarkdownIt().render(item)).toContain("<li><code>");
+    }
   });
 
   test("no link when a part is not a GitHub name or the path could resolve elsewhere", () => {
@@ -251,6 +327,11 @@ describe("links built from trusted data", () => {
     expect(blobUrl(REPO, "main", "a.ts", 1)).toBeNull();
     expect(blobUrl(REPO, HEAD, "a.ts", 0)).toBeNull();
     expect(blobUrl(REPO, HEAD, "a".repeat(1_001), 1)).toBeNull();
+    for (const name of [".", ".."]) {
+      expect(blobUrl({ owner: name, repo: "r" }, HEAD, "a.ts", 1)).toBeNull();
+      expect(blobUrl({ owner: "o", repo: name }, HEAD, "a.ts", 1)).toBeNull();
+    }
+    expect(blobUrl({ owner: ".github", repo: "a..b" }, HEAD, "a.ts", 1)).not.toBeNull();
   });
 });
 
@@ -273,6 +354,7 @@ describe("review summary", () => {
     },
     verification: {
       verdicts: [{ verdict: "confirm" }, { verdict: "confirm" }, { verdict: "reject" }, { verdict: "unverified" }],
+      attempted: 4,
       rejected: 1,
     },
     compatibilityRisks: [],
@@ -299,10 +381,17 @@ describe("review summary", () => {
         "[`aaaaaaa`](https://github.com/NeoTamia/ntreview-sandbox/commit/" + "a".repeat(40) + "), not read again) " +
         `at [\`37ef90a\`](${COMMIT}), by \`mistral-5-0-flash\` and \`deepseek-v4\`, verified by \`zai-glm-5-3\`.`,
     ].join("\n"));
-    expectInert(body, {
-      links: [`${BLOB}/src/rate-limit.ts#L61`, `${BLOB}/src/duration.ts#L21`, COMMIT,
-        "https://github.com/NeoTamia/ntreview-sandbox/commit/" + "a".repeat(40)],
-    });
+    const built = [`${BLOB}/src/rate-limit.ts#L61`, `${BLOB}/src/duration.ts#L21`,
+      "https://github.com/NeoTamia/ntreview-sandbox/commit/" + "a".repeat(40), COMMIT];
+    expectInert(body, { links: built });
+    // Exactly the links we built, so that no forged one slips in.
+    expect(links(body)).toEqual(built);
+  });
+
+  test("no verifier is named when no candidate was verified", () => {
+    const none = { ...full, verification: { ...full.verification, attempted: 0 } } as ReviewReport;
+    expect(reviewBody(none, [])).toEndWith("by `mistral-5-0-flash` and `deepseek-v4`.");
+    expect(reviewBody(full, [])).toEndWith(", verified by `zai-glm-5-3`.");
   });
 
   test("findings posted on an earlier head are counted, not listed", () => {
@@ -333,9 +422,10 @@ describe("review summary", () => {
         "![i](https://t.example/p.png) `@a`$`b`$. Rest @b.",
     };
     const body = reviewBody({ ...full, findings: [hostile] } as ReviewReport, [hostile], { repository: REPO });
-    expectInert(body, {
-      links: [`${BLOB}/src/rate-limit.ts#L61`, COMMIT, "https://github.com/NeoTamia/ntreview-sandbox/commit/" + "a".repeat(40)],
-    });
+    const built = [`${BLOB}/src/rate-limit.ts#L61`, "https://github.com/NeoTamia/ntreview-sandbox/commit/" + "a".repeat(40),
+      COMMIT];
+    expectInert(body, { links: built });
+    expect(links(body)).toEqual(built);
     expect(body).not.toContain("Rest");
     // The model text alone is checked with no link allowed at all.
     const item = body.split("\n").find((line) => line.includes("octocat"))!;
@@ -421,5 +511,71 @@ describe("model text sent to GitHub", () => {
     formatComment(finding);
     reviewBody(report({}), [finding], { inline: false });
     expect(finding).toEqual(hostile);
+  });
+});
+
+describe("seeded fuzz of everything published", () => {
+  // Pieces that open, close or confuse Markdown, line breaks of every kind,
+  // fences, long fields, dashes and paths a URL could read.
+  const PARTS = [
+    "`", "``", "```", "````", "~~~", "```ts", "~~~suggestion", "```mermaid", "@v", "@v/t", "\uff20v", "#9", "o/r#2",
+    "GH-1", "abc1234@v", "a@b.co", "https://x.y", "www.x`y", "github.com/o/r/issues/1", "![i](u)", "[x](u)", "[x]: u",
+    `[\`a:1\`](${BLOB}/x#L1)`, "_", "__", "*", "**", "\\", "$", "$`", "&", "&#64;", "<b>", "<!--", "</details>",
+    "<details>", "<summary>", ">", "|", "|-|-|", " ", "    ", "\t", "\n", "\n\n", "\r", "\r\n", "\r```\r", "> ", "- ",
+    "# ", "===", "---", "a", "A", ".", ". ", ". B", "! ", "? ", "e.g. ", "\u200b", "\u202e", "\n|-|-|\n", "`a|b`",
+    "_@v_", "\u2014", "\u2013", " \u2014 ", "1\u20132", "\n\u2014 ", "word ".repeat(40), "`code span` ".repeat(15),
+    "x".repeat(200), "```\n" + "line of code\n".repeat(25) + "```", "```\n" + "y".repeat(700),
+  ];
+  const PATHS = ["a", "src", "/", "..", ".", "%2e%2e", "#", "?", " ", ")", "]", "(", "`", "\n", "\r", "\u202e", "@v",
+    "#1", "https://evil.example", "\\", "|", "*", "_", "x".repeat(90), "\u{1f600}"];
+
+  test("comments and bodies, inline or not, hold only our links and tags", () => {
+    let seed = 20261225;
+    const next = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+    };
+    const pick = (parts: string[], max: number) =>
+      Array.from({ length: Math.floor(next() * max) }, () => parts[Math.floor(next() * parts.length)]).join("");
+    const previous = "b".repeat(40);
+    const linkOf = (file: string, line: number) => /[[\]\\]/.test(file) ? null : blobUrl(REPO, HEAD, file, line);
+    let checked = 0;
+    for (let round = 0; round < 250; round++) {
+      const findings = Array.from({ length: Math.floor(next() * 3) + (next() < 0.1 ? 11 : 0) }, (_, k) => ({
+        file: next() < 0.5 ? `src/f${k}.ts` : pick(PATHS, 8) || "a",
+        line: 1 + Math.floor(next() * 500),
+        problem: pick(PARTS, 14), example: pick(PARTS, 10), suggestion: pick(PARTS, 10),
+        verification: next() < 0.2 ? "" : pick(PARTS, 10),
+      }));
+      const incremental = next() < 0.3;
+      const fuzzed = {
+        ...report({ files: ["a"], deferred: next() < 0.3 ? [pick(PATHS, 6)] : [] }),
+        head: HEAD, model: pick(PATHS, 3), verifyModel: pick(PATHS, 3), findings,
+        verification: { attempted: findings.length, rejected: Math.floor(next() * 3), verdicts: [] },
+        compatibilityRisks: [],
+        review: { invalid: [], droppedByCap: 0, routing: { deep: next() < 0.2 }, passes: [{ model: pick(PATHS, 3) }] },
+        ...(incremental ? { incremental: { mode: "incremental", reusedFiles: ["a"], previousHead: previous } } : {}),
+      } as unknown as ReviewReport;
+      const blobs = findings.map((f) => linkOf(f.file, f.line)).filter((url) => url !== null);
+      const commits = [...(incremental ? [`https://github.com/NeoTamia/ntreview-sandbox/commit/${previous}`] : []), COMMIT];
+      const allowed = { links: [...blobs, ...commits], html: DETAILS.html };
+      for (const finding of findings) {
+        const comment = formatComment(finding);
+        expectInert(comment, DETAILS);
+        expect(links(comment)).toEqual([]);
+        checked++;
+      }
+      const inline = reviewBody(fuzzed, findings, { repository: REPO });
+      expectInert(inline, allowed);
+      const listed = findings.slice(0, MAX_LISTED_FINDINGS).map((f) => linkOf(f.file, f.line));
+      expect(links(inline)).toEqual([...listed.filter((url) => url !== null), ...commits]);
+      const body = reviewBody(fuzzed, findings, { inline: false, repository: REPO });
+      expectInert(body, allowed);
+      expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
+      checked += 2;
+    }
+    expect(checked).toBeGreaterThan(500);
   });
 });
