@@ -223,13 +223,25 @@ describe("titles", () => {
     expect(splitTitle("Use v2. then v3 fails").title).toBe("Use v2. then v3 fails");
   });
 
-  test("a lone backtick and the model's own bold leave the title", () => {
-    expect(splitTitle("Use `foo. Bar baz.")).toEqual({ title: "Use foo.", rest: "Bar baz." });
+  test("only the ** pairs GitHub reads as strong emphasis leave the title", () => {
     expect(splitTitle("**Bug:** the limit is off. More.").title).toBe("Bug: the limit is off.");
     expect(splitTitle("**Off by one.** The limit is wrong.")).toEqual({ title: "Off by one.", rest: "The limit is wrong." });
-    // In code, and when unpaired, the asterisks stay.
-    expect(splitTitle("`a ** b` is wrong.").title).toBe("`a ** b` is wrong.");
-    expect(splitTitle("**kwargs is lost.").title).toBe("**kwargs is lost.");
+    // In code, unpaired, or not emphasis, the asterisks stay and are escaped.
+    for (const title of ["`a ** b` is wrong.", "**kwargs is lost.", "Passing **kwargs and **opts drops keys.",
+      "Globs **/*.ts and **/*.tsx are not matched.", "2**3 equals 2**3 here.", "a ** b ** c."]) {
+      expect(splitTitle(title).title).toBe(title);
+    }
+    expect(formatComment({ ...realistic, problem: "2**3 equals 2**3 here." }))
+      .toStartWith("**2\\*\\*3 equals 2\\*\\*3 here.**\n");
+    const html = new MarkdownIt().render(formatComment({ ...realistic, problem: "Globs **/*.ts and **/*.tsx fail." }));
+    expect(html).toStartWith("<p><strong>Globs **/*.ts and **/*.tsx fail.</strong></p>");
+  });
+
+  test("a lone backtick in a title is escaped, and initials do not end it", () => {
+    expect(splitTitle("Use `foo. Bar baz.")).toEqual({ title: "Use `foo.", rest: "Bar baz." });
+    expect(formatComment({ ...realistic, problem: "The ` character is lost. More." }))
+      .toStartWith("**The \\` character is lost.**\n");
+    expect(splitTitle("The U.S. Army fails. More.").title).toBe("The U.S. Army fails.");
   });
 
   test("* and _ in a bold title are escaped, code is not", () => {
@@ -308,12 +320,22 @@ describe("links built from trusted data", () => {
     expect(tokens[0]!.attrGet("href")).toBe(url);
   });
 
-  test("no link for a path with a bracket or a backslash, which could make a reference definition", () => {
-    for (const path of ["\u{1f600}`]", "a[b", "a\\]b"]) {
+  test("no link for a path whose ] could end a link label, or with a backslash", () => {
+    for (const path of ["\u{1f600}`]", "a]b[c", "a\\]b", "a\\b", "[a]]"]) {
       expect(blobUrl(REPO, HEAD, path, 60)).not.toBeNull();
       const item = `- ${locationLink(path, 60, HEAD, REPO)}`;
       expect(item).toBe(`- ${codeSpan(`${path}:60`)}`);
       expect(new MarkdownIt().render(item)).toContain("<li><code>");
+    }
+  });
+
+  test("a path with balanced brackets keeps its link", () => {
+    for (const path of ["x/[id]/page.tsx", "a[b", "[[a]]/b.ts"]) {
+      const url = blobUrl(REPO, HEAD, path, 3)!;
+      const item = `- ${locationLink(path, 3, HEAD, REPO)}`;
+      expect(item).toBe(`- [${codeSpan(`${path}:3`)}](${url})`);
+      expect(links(item)).toEqual([url]);
+      expectInert(item, { links: [url] });
     }
   });
 
@@ -524,6 +546,7 @@ describe("seeded fuzz of everything published", () => {
     "<details>", "<summary>", ">", "|", "|-|-|", " ", "    ", "\t", "\n", "\n\n", "\r", "\r\n", "\r```\r", "> ", "- ",
     "# ", "===", "---", "a", "A", ".", ". ", ". B", "! ", "? ", "e.g. ", "\u200b", "\u202e", "\n|-|-|\n", "`a|b`",
     "_@v_", "\u2014", "\u2013", " \u2014 ", "1\u20132", "\n\u2014 ", "word ".repeat(40), "`code span` ".repeat(15),
+    "|", "|", ":", "\u2014", "\u2013", "|\u2014|\u2014|", "\n|\u2013|\u2013|\n", ":\u2013|\u2013:", "`@v | #9`", "`<b>|x`",
     "x".repeat(200), "```\n" + "line of code\n".repeat(25) + "```", "```\n" + "y".repeat(700),
   ];
   const PATHS = ["a", "src", "/", "..", ".", "%2e%2e", "#", "?", " ", ")", "]", "(", "`", "\n", "\r", "\u202e", "@v",
@@ -577,5 +600,103 @@ describe("seeded fuzz of everything published", () => {
       checked += 2;
     }
     expect(checked).toBeGreaterThan(500);
+  });
+});
+
+describe("tables that a long dash could make", () => {
+  // Reported by review: detection read the raw line "|—|—|", the output
+  // showed "| - | - |", a delimiter row, and a code span holding a pipe was
+  // split into cells, its mention, link and reference live.
+  const hostile = "`@octocat | @octocat #1 https://example.com/x | <img src=x>`";
+  const rows = ["|\u2014|\u2014|", "|\u2013|\u2013|", "\u2013|\u2013", ":\u2013|\u2013:", "> |\u2014|\u2014|", " \u2014 | \u2014 "];
+
+  test("every field, the verification and the summary stay inert", () => {
+    for (const row of rows) {
+      const text = `${hostile}\n${row}`;
+      const quoted = row.startsWith(">") ? `> ${hostile}\n${row}` : text;
+      for (const finding of [
+        { ...realistic, example: quoted }, { ...realistic, suggestion: `${text}\nrow | row` },
+        { ...realistic, problem: `Bug here.\n${text}` }, { ...realistic, verification: `x\n\n${text}` },
+      ]) {
+        const comment = formatComment(finding);
+        expectInert(comment, DETAILS);
+        // The span holding a pipe is shown as text: a cell cannot split it.
+        expect(comment).not.toContain("`@octocat | @octocat");
+        expectInert(reviewBody(report({}), [finding], { inline: false }), DETAILS);
+      }
+    }
+  });
+
+  test("a cut never leaves a delimiter row as the last line", () => {
+    const finding = { ...realistic, suggestion: `\`@a | @b\`\n|-|-| ${"w".repeat(700)}` };
+    const comment = formatComment(finding);
+    expect(comment).toContain(`Fix: \`@a | @b\` ${CUT_NOTE}\n\n<details>`);
+    expectInert(comment, DETAILS);
+    const pieces = inertPieces("`@a | @b`\n|-|-| words");
+    expect(cutPieces(pieces, pieces.map((p) => p.text).join("").length - 6)).toBe("`@a | @b`");
+  });
+
+  test("targeted fuzz: a header row of spans holding pipes over a delimiter row of mixed dashes", () => {
+    let seed = 974;
+    const next = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+    };
+    const one = <T>(parts: T[]) => parts[Math.floor(next() * parts.length)]!;
+    const SPANS = ["`@v | #9`", "`a|b`", "`<b>|https://x.y`", "`@v|`", "`|@v`", "@v", "#9", "x", "`x`"];
+    const DASHES = ["-", "\u2014", "\u2013"];
+    // GitHub makes a table when both rows have as many cells: the rows are
+    // built that way, then the pipes between the spans line up with them.
+    const row = (cells: string[], edge: boolean) => (edge ? "| " : "") + cells.join(" | ") + (edge ? " |" : "");
+    for (let round = 0; round < 3_000; round++) {
+      const width = 1 + Math.floor(next() * 3);
+      const header = Array.from({ length: width }, () => one(SPANS));
+      const delimiter = Array.from({ length: width + (next() < 0.8 ? 0 : 1) }, () =>
+        (next() < 0.3 ? ":" : "") + Array.from({ length: 1 + Math.floor(next() * 3) }, () => one(DASHES)).join("") +
+        (next() < 0.3 ? ":" : ""));
+      const quote = next() < 0.15 ? "> " : "";
+      const text = [quote + row(header, next() < 0.5), quote + row(delimiter, next() < 0.5)]
+        .join(next() < 0.2 ? "\r\n" : "\n");
+      const field = Math.floor(next() * 4);
+      const finding = {
+        ...realistic,
+        ...(field === 0 ? { problem: `Bug here.\n${text}` } : field === 1 ? { example: text }
+          : field === 2 ? { suggestion: text + " word".repeat(Math.floor(next() * 200)) } : { verification: text }),
+      };
+      expectInert(formatComment(finding), DETAILS);
+      expectInert(reviewBody(report({}), [finding, { ...finding, line: 2 }], { inline: false }), DETAILS);
+    }
+  });
+});
+
+describe("cuts that keep code", () => {
+  test("no cut note when every piece was kept, only code went past the display length", () => {
+    const code = "```ts\n" + "const value = compute(input);\n".repeat(22) + "```";
+    expect(formatComment({ ...realistic, suggestion: code })).toContain(`Fix:\n${code}\n\n<details>`);
+    expect(formatComment({ ...realistic, example: "`" + "x".repeat(450) + "`" })).not.toContain(CUT_NOTE);
+  });
+
+  test("a second code block is kept while the field fits CODE_LENGTH", () => {
+    const two = "```\n" + "a".repeat(650) + "\n```\n```\n" + "b".repeat(100) + "\n```";
+    const comment = formatComment({ ...realistic, suggestion: two });
+    expect(comment).toContain(`Fix:\n${two}\n\n<details>`);
+    expect(comment).not.toContain(CUT_NOTE);
+  });
+
+  test("summary titles escape * and _ too", () => {
+    const starred = { ...realistic, problem: "Delay lands in [backoff, 2*backoff] and reaches 2*maxDelayMs, see snake_case." };
+    const body = reviewBody({ ...report({}), findings: [starred] } as ReviewReport, [starred]);
+    expect(body).toContain("in \\[backoff, 2\\*backoff] and reaches 2\\*maxDelayMs, see snake\\_case.");
+    expect(new MarkdownIt().render(body)).not.toContain("<em>");
+  });
+
+  test("a dash after a list or quote marker opens no nested item", () => {
+    const comment = formatComment({ ...realistic, verification: "1. \u2014 x\n> \u2014 y\n- \u2013 z" });
+    expect(comment).toContain("1. \\- x\n> \\- y\n- \\- z");
+    const html = new MarkdownIt().render(comment);
+    expect(html).toContain("<li>- x</li>");
+    expect(html).not.toMatch(/<li>\s*<ul>/);
   });
 });
