@@ -163,6 +163,19 @@ describe("backends", () => {
     expect(calls).toContain(`rm -f ${sandboxName("k")}`);
   });
 
+  test("releasing a sandbox that was never created succeeds, other removal errors still fail", async () => {
+    // Seen live: every job without a run left a removal retried forever.
+    const dir = await tempDir();
+    const cli = join(dir, "sbx");
+    await writeFile(cli, `#!/bin/sh\necho "error: sandbox '$3' not found" >&2\nexit 1\n`);
+    await chmod(cli, 0o755);
+    await new SbxBackend({ command: cli }).release("never-ran");
+    for (const message of ["daemon unreachable", "sandbox '$3' container not found", "volume \\\"v\\\" not found"]) {
+      await writeFile(cli, `#!/bin/sh\necho "error: ${message}" >&2\nexit 1\n`);
+      await expect(new SbxBackend({ command: cli }).release("k")).rejects.toThrow("sbx rm failed");
+    }
+  });
+
   test("docker runs without network, capability or privilege, on gVisor by default", async () => {
     const dir = await tempDir();
     expect(() => new DockerBackend({ runtime: "" })).toThrow("runtime name");

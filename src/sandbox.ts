@@ -253,10 +253,16 @@ export class SbxBackend implements SandboxBackend {
     }
   }
 
-  /** Throws when sbx could not remove it: the runner tries again later. */
+  /**
+   * Throws when sbx could not remove it: the runner tries again later. A
+   * sandbox that does not exist (a job that ran nothing) is already released.
+   */
   async release(key: string): Promise<void> {
     this.ready.delete(key);
-    const removed = await execFileCapped(this.sbx, ["rm", "-f", sandboxName(key)], { timeoutMs: 60_000 });
+    const name = sandboxName(key);
+    const removed = await execFileCapped(this.sbx, ["rm", "-f", name], { timeoutMs: 60_000 });
+    // Only this message: "container not found" or "volume not found" are still failures.
+    if (!removed.timedOut && removed.code !== 0 && removed.stderr.includes(`sandbox '${name}' not found`)) return;
     if (removed.code !== 0 || removed.timedOut) throw new Error(`sbx rm failed: ${removed.stderr.trim().slice(0, 200)}`);
   }
 
