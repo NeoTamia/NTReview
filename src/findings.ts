@@ -9,7 +9,8 @@ export interface Finding {
   suggestion: string;
   /**
    * Code of the fix alone, shown in a fenced block. Empty when the fix is not
-   * code; missing from reports written before the field.
+   * code; missing from reports written before the field, whose suggestion may
+   * hold the code instead.
    */
   fix_code?: string;
 }
@@ -151,7 +152,8 @@ export function parseFinding(raw: unknown): Result<Finding> {
   const record = raw as Record<string, unknown>;
   const keysError = exactKeys(record, ["file", "line", "problem", "example", "suggestion"], ["fix_code"]);
   if (keysError) return { ok: false, error: keysError };
-  const code = record.fix_code;
+  // A model may send null for "not code".
+  const code = record.fix_code === null ? "" : record.fix_code;
   if (code !== undefined && typeof code !== "string") return { ok: false, error: "fix_code must be a string" };
   if (typeof code === "string" && code.length > MAX_TEXT) {
     return { ok: false, error: `fix_code exceeds ${MAX_TEXT} characters: shorten it and submit again` };
@@ -175,27 +177,32 @@ export function parseFinding(raw: unknown): Result<Finding> {
       problem: text(record.problem),
       example: text(record.example),
       suggestion: text(record.suggestion),
-      ...(typeof code === "string" && unwrapCode(code) ? { fix_code: unwrapCode(code) } : {}),
+      ...(typeof code === "string" ? { fix_code: unwrapCode(code) } : {}),
     },
   };
 }
 
 /**
  * Code with "\n" line breaks, without blank lines around it, nor the fence or
- * the backticks a model may wrap it in anyway. Indentation is kept.
+ * the backticks a model may wrap it in anyway, nor shared indentation (see
+ * dedent). Idempotent: a finding is parsed more than once.
  */
 export function unwrapCode(code: string): string {
   let out = code.replace(/\r\n?/g, "\n").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
   const fenced = out.match(/^[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$/);
-  if (fenced) out = fenced[2]!.replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+  // A fence holding another fence is code about Markdown: kept whole, since
+  // unwrapping it again on the next parse would change it.
+  if (fenced && !/^[ \t]*(?:`{3,}|~{3,})/m.test(fenced[2]!)) out = fenced[2]!.replace(/^(?:[ \t]*\n)+/, "").trimEnd();
   const span = out.match(/^`([^`\n]+)`$/);
   return dedent(span ? span[1]! : out);
 }
 
 /**
  * Code without the indentation its lines share. Code copied from inside a
- * function often has its first line trimmed and the others not: those lose
- * the indentation they share, so the closing brace lines up with the first.
+ * class often has its first line trimmed and the others not. Only then, when
+ * the last line closes a bracket at the indentation the other lines share,
+ * do they lose it, so the closing bracket lines up with the first line. A
+ * header with an indented body (Python, YAML) keeps its indentation.
  */
 function dedent(code: string): string {
   const lines = code.split("\n");
@@ -210,7 +217,9 @@ function dedent(code: string): string {
   const all = indent(lines);
   if (all) return lines.map((line) => strip(line, all)).join("\n");
   const rest = indent(lines.slice(1));
-  return rest ? [lines[0]!, ...lines.slice(1).map((line) => strip(line, rest))].join("\n") : code;
+  const last = lines.at(-1)!;
+  if (!rest || !last.startsWith(rest) || !/^[)\]}]/.test(last.slice(rest.length))) return code;
+  return [lines[0]!, ...lines.slice(1).map((line) => strip(line, rest))].join("\n");
 }
 
 export function parseVerdict(raw: unknown): Result<Verdict> {

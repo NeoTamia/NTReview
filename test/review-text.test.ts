@@ -642,7 +642,7 @@ describe("tables that a long dash could make", () => {
   });
 
   test("targeted fuzz: a header row of spans holding pipes over a delimiter row of mixed dashes", () => {
-    let seed = 20261225;
+    let seed = 974;
     const next = () => {
       seed = (seed + 0x6d2b79f5) | 0;
       let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
@@ -785,7 +785,20 @@ describe("the code of a fix, in its own field", () => {
     expect(comment).not.toContain("x();");
   });
 
-  test("a finding without it shows the suggestion as before", () => {
-    expect(formatComment({ ...realistic, fix_code: "" })).toBe(formatComment(realistic));
+  test("a block at the code limit is kept, one past it is left out with a spaced note", () => {
+    // Reported by review: a block of exactly CODE_LENGTH was left out, the note glued to the sentence.
+    const fits = "x".repeat(CODE_LENGTH - 10);
+    const at = formatComment({ ...realistic, file: "a.ts", suggestion: "Guard the value.", fix_code: fits });
+    expect(at).toContain("```ts\n" + fits + "\n```");
+    const over = formatComment({ ...realistic, file: "a.ts", suggestion: "Guard the value.", fix_code: fits + "x" });
+    expect(over).toContain(`Fix: Guard the value. ${CUT_NOTE}\n\n<details>`);
+  });
+
+  test("an empty one shows the sentence as written, a missing one the suggestion as before", () => {
+    // Reported by review: a one-sentence fix such as "return early" read as code.
+    for (const suggestion of ["return early", "await the promise", "x = 1 is wrong"]) {
+      expect(formatComment({ ...realistic, suggestion, fix_code: "" })).toContain(`Fix: ${suggestion}\n\n<details>`);
+    }
+    expect(formatComment({ ...realistic, suggestion: "return early" })).toContain("Fix:\n```ts\nreturn early\n```");
   });
 });

@@ -149,7 +149,7 @@ async function compare(input: IncrementalInput): Promise<IncrementalPlan> {
   };
   const prior: Finding[] = [];
   for (const { file, line, problem, example, suggestion, fix_code } of previous.review.candidates) {
-    const parsed = parseFinding({ file, line, problem, example, suggestion, ...(fix_code ? { fix_code } : {}) });
+    const parsed = parseFinding({ file, line, problem, example, suggestion, ...(fix_code !== undefined ? { fix_code } : {}) });
     if (!parsed.ok) return full("invalid_report");
     prior.push(parsed.value);
   }
