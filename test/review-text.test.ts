@@ -519,14 +519,17 @@ describe("model text sent to GitHub", () => {
     const spans = " @octocat `@Override` #12".repeat(60);
     const filler = { ...hostile, problem: spans, example: spans, suggestion: spans, verification: spans };
     const fillers = Array.from({ length: 40 }, (_, i) => ({ ...filler, line: i + 10 }));
-    for (let shift = 0; shift < 400; shift += 3) {
+    // A step of 7, prime with the 25-character period of the spans, still
+    // puts the cut on every position of a span.
+    for (let shift = 0; shift < 400; shift += 7) {
       const first = { ...filler, problem: "y".repeat(shift) + spans };
       const body = reviewBody(report({}), [first, ...fillers], { inline: false });
       expect(body.length).toBeLessThanOrEqual(MAX_BODY_LENGTH);
       expect(body).toContain("They are cut to fit GitHub's limit");
       expectInert(body, DETAILS);
     }
-  });
+    // Each body is rendered by markdown-it: a slow CI runner needs more than 5 s.
+  }, 30_000);
 
   test("the local report keeps the raw model text", () => {
     const finding = { ...hostile };
