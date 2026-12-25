@@ -85,6 +85,55 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 
 **Par défaut, aucun commentaire n’est publié.** Le rapport est enregistré localement, même si la publication est activée, dans `<cache>/reports/<organisation>/<dépôt>/<numéro>-<sha>.json`. Après activation, seule une nouvelle livraison avec un identifiant distinct peut demander une publication. Les commentaires sont regroupés dans une seule review de type `COMMENT`, sans approbation ni blocage de la PR. Son texte nomme les fichiers non relus, voir [les réserves](#avant-dactiver-la-publication).
 
+### Texte publié
+
+Chaque alerte confirmée devient un commentaire court sur sa ligne, écrit pour être lu et appliqué vite :
+
+```markdown
+**retryAfterMs returns seconds, not milliseconds.**
+
+Line 61 divides the deficit by a per-second rate.
+
+Example: `retryAfterMs(4, 0)` after draining returns 2, expected 2000.
+
+Fix: `return (deficit / this.refillPerSec) * 1000;`
+
+<details><summary>Verification</summary>
+
+Reproduced: `retryAfterMs(4, 0)` returns 2, so the wait is 2000 ms.
+
+</details>
+```
+
+- La première ligne, en gras, est la première phrase du problème : elle nomme le défaut. Pas d’en-tête, l’auteur de la review est déjà le bot NTReview.
+- Suivent le reste du problème, `Example:`, `Fix:` (le code reste du code), puis la vérification de GLM, repliée. Seules les balises `<details>` et `<summary>` viennent de NTReview : le texte des modèles qu’elles entourent reste neutralisé, et une ligne vide après `</summary>` laisse GitHub rendre son Markdown. Les libellés sont en anglais, comme le texte des modèles.
+- Le skill de review, les prompts et la description des outils MCP demandent des alertes courtes : problème en une ou deux phrases dont la première nomme le défaut (300 caractères au plus), exemple concret en une ligne (200), correction avec le code d’abord (300), vérification en une ou deux phrases sur ce qui a été reproduit, sans répéter le problème (250).
+- Ce sont des cibles, pas des limites : une alerte plus longue n’est jamais refusée, car une alerte refusée peut faire perdre un vrai bug. L’outil refuse seulement un champ de plus de 1 500 caractères, avec un message qui demande au modèle de raccourcir et de soumettre à nouveau. À l’affichage, chaque champ est coupé au double de sa cible, après un mot, avec la marque `[...]`. Un bloc de code coupé est refermé. Le rapport local garde le texte entier.
+- Les tirets longs écrits par les modèles (U+2014, et U+2013 employé comme tiret) deviennent ` - `, code compris : aucun texte publié n’en contient. Entre deux mots ou deux nombres, comme dans une plage de pages, U+2013 devient `-`.
+
+Le texte de la review résume l’analyse, en une vingtaine de lignes pour une review courante :
+
+```markdown
+**3 confirmed issues**
+
+- [`src/rate-limit.ts:61`](https://github.com/…/blob/<sha>/src/rate-limit.ts#L61): retryAfterMs returns seconds, not milliseconds.
+- …
+
+Not posted: 1 rejected by verification, 1 set aside as invalid.
+
+**Not reviewed.** …
+
+Full review of 4 files at [`37ef90a`](https://github.com/…/commit/<sha>), by `mistral-5-0-flash`, verified by `zai-glm-5-3`.
+```
+
+- D’abord le verdict : le nombre d’alertes confirmées, ou `No confirmed issue`, et celui des alertes déjà publiées sur une révision précédente.
+- Puis dix alertes au plus, suivies de `and N more` : `fichier:ligne`, lié à la ligne dans la révision relue, et le titre.
+- Une ligne compte ce qui n’est pas publié, quand ce n’est pas nul : rejets de la vérification, vérifications impossibles, risques de compatibilité, soumissions écartées (`review.invalid`) et candidates au-delà du plafond de vérification.
+- Enfin les fichiers non relus et la portée : review complète, incrémentale (avec le nombre de fichiers inchangés repris de la révision précédente) ou approfondie, nombre de fichiers, révision et modèles.
+- Ces liens sont les seuls de la review, et NTReview les construit lui-même à partir de données sûres : organisation et dépôt de la livraison, SHA, numéro de ligne, et chemin dont chaque segment est encodé (`encodeURIComponent`, plus `!'()*`). Un chemin avec un segment vide, `.` ou `..` n’a pas de lien, car le navigateur le résoudrait vers une autre page, même encodé. Le texte du lien est du code. Les titres passent par `src/github/model-text.ts` comme tout le texte des modèles : ils ne contiennent ni lien ni mention.
+
+Ces règles d’écriture s’inspirent du skill [i-have-adhd](https://github.com/ayghri/i-have-adhd) d’Ayoub Ghriss, sous licence MIT : le défaut et l’action d’abord, ni préambule ni rappel de ce que le diff montre déjà, un exemple concret, la correction en code, un ton factuel. Elles sont adaptées aux alertes de review, sans reprendre le texte du skill.
+
 Le serveur vérifie la signature HMAC-SHA256 et accepte les actions `opened`, `synchronize` et `ready_for_review`. Il relit la PR via Octokit avant et après l’analyse, ignore les brouillons, les PR fermées et les révisions périmées, puis mémorise les analyses réussies. Le jeton d’installation sert à lire les références GitHub, y compris pour les dépôts privés. Git ne le stocke pas dans l’URL du dépôt. Le diff commence à l’ancêtre commun des deux branches.
 
 ### Commande facultative `/review deep`
@@ -220,18 +269,18 @@ Les points bloquants relevés jusqu’ici sont traités :
 - **Issue inconnue.** Erreur réseau, 5xx, 408, 409, autre code 4xx ou arrêt du processus pendant l’appel : un 408 peut venir d’un proxy après la réception par GitHub, un 409 signale un conflit avec une modification concurrente. Dans tous ces cas, le job reste en `publishing` avec `publishing_uncertain:<catégorie>` et demande un contrôle manuel. Il n’est jamais renvoyé.
 - **Écritures durables.** `reviewed.json`, ainsi que les fichiers du dashboard, passent par un fichier temporaire synchronisé (`fsync`) avant le renommage, puis le répertoire est synchronisé. Les fichiers temporaires laissés par un arrêt brutal sont supprimés au démarrage du webhook. `queue.db` fixe `PRAGMA synchronous = FULL` : le statut `publishing` est sur le disque avant l’appel à GitHub.
 - **Jeton d’installation.** Un jeton GitHub vaut une heure, un job jusqu’à `NTREVIEW_JOB_TIMEOUT_MINUTES`. Un nouveau jeton est demandé après la review, pour la relecture de la PR et la publication.
-- **Texte écrit par les modèles.** Une PR malveillante peut pousser un modèle à écrire une mention (`@utilisateur`, `@org/équipe`), qui notifie, ou une référence (`#12`, `owner/repo#12`, `GH-12`, une URL d’issue), qui ajoute un événement au fil d’une autre issue. Le problème, l’exemple, la correction proposée et la vérification de chaque alerte passent donc par `src/github/model-text.ts` avant les commentaires en ligne et le texte d’une review après un 422. Le texte n’est pas corrigé à partir d’une lecture du Markdown du modèle, qui contrôle aussi les délimiteurs : il est réécrit avec trois formes au rendu connu.
+- **Texte écrit par les modèles.** Une PR malveillante peut pousser un modèle à écrire une mention (`@utilisateur`, `@org/équipe`), qui notifie, ou une référence (`#12`, `owner/repo#12`, `GH-12`, une URL d’issue), qui ajoute un événement au fil d’une autre issue. Le problème, l’exemple, la correction proposée et la vérification de chaque alerte passent donc par `src/github/model-text.ts` avant les commentaires en ligne, les titres de la liste du résumé et le texte d’une review après un 422. Le texte n’est pas corrigé à partir d’une lecture du Markdown du modèle, qui contrôle aussi les délimiteurs : il est réécrit avec trois formes au rendu connu.
   - Le **code** écrit par le modèle (bloc délimité, `~~~` compris, ou code en ligne) est réécrit avec un délimiteur plus long que toute suite d’accents graves qu’il contient, un bloc toujours en début de ligne et fermé. GitHub ne notifie personne depuis du code : il reste octet pour octet, et une correction proposée peut être copiée telle quelle. Un bloc ne garde son étiquette que si c’est un simple nom de langage (`ts`, `c++`) : une étiquette avec une espace, ou que GitHub affiche autrement (`suggestion`, `math`, `mermaid`, `geojson`, `topojson`, `stl` et ses alias), est retirée. Un code en ligne contenant `|` (`a || b`, `string | null`) reste tel quel, sauf si une ligne du champ peut servir de ligne de séparation d’un tableau (seulement `-`, `:`, `|`, espaces et marques de citation ou de liste) : une cellule de tableau couperait ce code, qui est alors réécrit comme du texte.
   - Hors code, une **mention**, une **référence** ou un mot contenant une **URL** (y compris `mailto:` et `xmpp:`) devient du code en ligne : lisible et exact, mais sans notification, sans lien et sans référence. `GH-12` compte aussi après `_`, que l’italique retire, et les `_` qui l’entourent restent hors du code : `_GH-12_` reste en italique. Deux morceaux de code côte à côte n’en font qu’un (`` `x`@a `` devient `` `x@a` ``) : leurs délimiteurs formeraient sinon une seule suite d’accents graves, et GitHub les apparierait autrement. Une adresse e-mail (`user@example.com`) n’est pas une mention pour GitHub : son texte reste tel quel, et GitHub en fait un lien `mailto:`. Elle doit commencer un mot, après une espace ou du code. Une arobase après une autre adresse (`a@b.co@v`), après un SHA possible (`abc1234@v`) ou collée à une ponctuation (`(user@example.com)`) est traitée comme une mention, car GitHub peut lier ce qui précède et lire la suite seule. Un décorateur ou une balise JSDoc écrits hors code (`@Override`, `@param`) deviennent du code.
   - Le reste est du **texte**, où `\`, `` ` ``, `<`, `&`, `[`, `~` et `$` sont échappés : ni HTML, ni commentaire HTML qui cache la suite, ni entité, ni lien, ni image (pixel de suivi), ni bloc `~~~`, ni formule. GitHub les affiche tels quels. Gras, italique, listes, titres et tableaux restent. Un espace sépare `$` d’un code qui le suit, puisque ``$`…`$`` est une formule sur GitHub. Que GitHub respecte `\$` n’a pas été vérifié en ligne.
 
-  Le texte ne pouvant rien ouvrir, chaque morceau de code de la sortie s’affiche comme du code, quoi qu’ait écrit le modèle : un bloc non fermé est fermé à la fin de son champ et ne cache plus le champ suivant. Une lecture différente de celle de GitHub ne coûte que l’affichage, par exemple un bloc indenté de quatre espaces montré avec ses échappements. Les tests le vérifient avec un vrai moteur CommonMark (markdown-it, liens automatiques et HTML actifs), sur des cas fixes et des textes aléatoires. Une relecture l’a aussi vérifié hors des tests avec cmark-gfm, le moteur de GitHub, sur plusieurs millions de textes. Aucun caractère invisible n’est ajouté. Les caractères qui ne s’affichent pas ou retournent le texte sont remplacés dans les noms de fichiers comme dans le texte des modèles, code compris, sauf tabulation et retour à la ligne : tous les points de code ignorables par défaut d’Unicode (marques bidirectionnelles, caractères de largeur nulle, opérateurs invisibles, trait d’union conditionnel, caractères de remplissage, sélecteurs de variante et caractères d’étiquette, qui peuvent épeler des instructions cachées), les séparateurs de ligne et les annotations interlinéaires. U+FE0F reste après un caractère, car il donne sa couleur à un emoji comme ⚠️ ; une suite de U+FE0F est remplacée. Chaque champ est coupé à 20 000 caractères avant d’être réécrit, en le signalant ; un modèle n’en écrit pas plus de 1 500. La coupe sous la limite de GitHub ne tombe jamais dans un morceau de code en ligne. Le rapport local, la CLI et le dashboard gardent le texte brut. Les mots-clés de fermeture (`fixes #12`) n’ont pas d’effet dans une review, et la référence est de toute façon neutralisée. Les risques de compatibilité ne sont pas publiés sur GitHub.
+  Le texte ne pouvant rien ouvrir, chaque morceau de code de la sortie s’affiche comme du code, quoi qu’ait écrit le modèle : un bloc non fermé est fermé à la fin de son champ et ne cache plus le champ suivant. Une lecture différente de celle de GitHub ne coûte que l’affichage, par exemple un bloc indenté de quatre espaces montré avec ses échappements. Les tests le vérifient avec un vrai moteur CommonMark (markdown-it, liens automatiques et HTML actifs), sur des cas fixes et des textes aléatoires. Une relecture l’a aussi vérifié hors des tests avec cmark-gfm, le moteur de GitHub, sur plusieurs millions de textes. Aucun caractère invisible n’est ajouté. Les caractères qui ne s’affichent pas ou retournent le texte sont remplacés dans les noms de fichiers comme dans le texte des modèles, code compris, sauf tabulation et retour à la ligne : tous les points de code ignorables par défaut d’Unicode (marques bidirectionnelles, caractères de largeur nulle, opérateurs invisibles, trait d’union conditionnel, caractères de remplissage, sélecteurs de variante et caractères d’étiquette, qui peuvent épeler des instructions cachées), les séparateurs de ligne et les annotations interlinéaires. U+FE0F reste après un caractère, car il donne sa couleur à un emoji comme ⚠️ ; une suite de U+FE0F est remplacée. Chaque champ est coupé au double de sa cible avant d’être réécrit, avec la marque `[...]` (voir [le texte publié](#texte-publié)) ; un modèle n’en écrit pas plus de 1 500. La coupe sous la limite de GitHub ne tombe jamais dans un morceau de code en ligne. Le rapport local, la CLI et le dashboard gardent le texte brut. Les mots-clés de fermeture (`fixes #12`) n’ont pas d’effet dans une review, et la référence est de toute façon neutralisée. Les risques de compatibilité ne sont pas publiés sur GitHub.
 
 Commencez par un dépôt de test avec `NTREVIEW_PUBLISH_REPOS=organisation/dépôt-de-test` : la ligne de démarrage affiche alors `publish=ON for organisation/dépôt-de-test, dry-run elsewhere`. Chaque job reçoit un jeton limité à son dépôt. Celui d’un job qui ne publie pas est en lecture seule (`contents`, `metadata`, `pull_requests`) : GitHub refuserait toute écriture.
 
 Reste à savoir avant d’activer `NTREVIEW_PUBLISH=1` :
 
-- Le texte des alertes reste celui d’un modèle qu’une PR peut influencer : il ne notifie plus personne, mais peut toujours mentir, par exemple imiter l’en-tête de NTReview ou conseiller une mauvaise correction. Les commandes d’autres bots écrites sans mention (`/approve`) ne sont pas filtrées.
+- Le texte des alertes reste celui d’un modèle qu’une PR peut influencer : il ne notifie plus personne, mais peut toujours mentir, par exemple imiter le texte statique de NTReview ou conseiller une mauvaise correction. Les commandes d’autres bots écrites sans mention (`/approve`) ne sont pas filtrées.
 - Les tests rendent le texte avec markdown-it, qui suit CommonMark comme GitHub : le code y passe avant l’italique et le gras. Un moteur qui ferait l’inverse, comme marked, lirait certains textes autrement. Le rendu de GitHub lui-même n’a pas été vérifié en ligne.
 - Les références à un commit (SHA, `owner/repo@sha`) restent des liens : elles ne notifient personne et n’ajoutent rien au fil d’une issue.
 - Les lignes d’une publication à l’issue inconnue comptent comme publiées : un commentaire peut manquer, jamais être répété.
