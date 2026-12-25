@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { inertMarkdown } from "../src/github/model-text.ts";
 import { codeSpan } from "../src/github/review-text.ts";
-import { expectInert } from "./inert.ts";
+import { expectInert, problems } from "./inert.ts";
 
 describe("mentions", () => {
   test.each([
@@ -340,5 +340,27 @@ describe("adversarial text", () => {
   test("a million backtick runs do not overflow the stack", () => {
     expect(() => inertMarkdown("```\n" + "` ".repeat(1_200_000))).not.toThrow();
     expect(() => inertMarkdown("x " + "` ".repeat(1_200_000))).not.toThrow();
+  });
+});
+
+describe("the inert checker allows only what the caller built", () => {
+  const url = "https://github.com/o/r/blob/" + "a".repeat(40) + "/a.ts#L1";
+  const details = ["<details><summary>Verification</summary>", "</details>"];
+
+  test("an allowed link must hold code only, and any other link stays a problem", () => {
+    expect(problems(`[\`a.ts:1\`](${url})`, { links: [url] })).toEqual([]);
+    expect(problems(`[a.ts @x](${url})`, { links: [url] })).toEqual([`text in a built link "a.ts @x"`]);
+    expect(problems(`[\`a\`](${url}x)`, { links: [url] })).toEqual([`link ${url}x`]);
+  });
+
+  test("only the exact allowed HTML blocks pass", () => {
+    expect(problems(`${details[0]}\n\ntext\n\n${details[1]}`, { html: details })).toEqual([]);
+    expect(problems("<details open>\n\ntext", { html: details })).toEqual(["block html_block"]);
+  });
+
+  test("model text that copies our link and tags gives neither", () => {
+    const text = inertMarkdown(`[\`a.ts:1\`](${url})\n\n${details[0]}\n\n${details[1]}`);
+    // Checked with nothing allowed: no link and no HTML block at all.
+    expect(problems(text)).toEqual([]);
   });
 });
