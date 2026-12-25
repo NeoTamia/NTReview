@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -61,15 +62,43 @@ async function recorder(dir: string): Promise<string> {
 
 describe("staging and limits", () => {
   test("a path that would leave the copy is skipped", async () => {
-    const root = await stageFiles({
+    const staged = await stageFiles({
       language: "python",
       code: "print(1)",
       files: { "src/a.py": "x", "../evil": "x", "/etc/passwd2": "x", "a/../../b": "x", "ok\0no": "x", "": "x" },
     });
-    dirs.push(root);
-    expect((await readdir(root)).sort()).toEqual([".ntreview-run.py", "src"]);
-    expect(await readFile(join(root, "src/a.py"), "utf8")).toBe("x");
-    expect(existsSync(join(root, "..", "evil"))).toBe(false);
+    dirs.push(staged.owner);
+    expect((await readdir(staged.root)).sort()).toEqual([staged.script, "src"].sort());
+    expect(await readFile(join(staged.root, "src/a.py"), "utf8")).toBe("x");
+    expect(existsSync(join(staged.root, "..", "evil"))).toBe(false);
+  });
+
+  test("the copy is readable by any user whatever the umask, inside a private directory", async () => {
+    // Reported by review: under UMask=0077 the container user could not read it.
+    const mask = process.umask(0o077);
+    try {
+      const staged = await stageFiles({ language: "python", code: "1", files: { "a/b/c.py": "x" } });
+      dirs.push(staged.owner);
+      const mode = (path: string) => statSync(path).mode & 0o777;
+      expect(mode(staged.owner)).toBe(0o700);
+      for (const dir of ["", "a", "a/b"]) expect(mode(join(staged.root, dir))).toBe(0o755);
+      expect(mode(join(staged.root, "a/b/c.py"))).toBe(0o644);
+      expect(mode(join(staged.root, staged.script))).toBe(0o644);
+    } finally {
+      process.umask(mask);
+    }
+  });
+
+  test("the script never replaces a repository file, and a failed copy leaves nothing", async () => {
+    // Reported by review: a repository file named like the script was overwritten.
+    const staged = await stageFiles({ language: "python", code: "mine", files: { ".ntreview-run.py": "theirs" } });
+    dirs.push(staged.owner);
+    expect(staged.script).toMatch(/^\.ntreview-run-[0-9a-f]{12}\.py$/);
+    expect(await readFile(join(staged.root, ".ntreview-run.py"), "utf8")).toBe("theirs");
+    expect(await readFile(join(staged.root, staged.script), "utf8")).toBe("mine");
+    const before = (await readdir(tmpdir())).filter((e) => e.startsWith("ntreview-run-")).length;
+    await expect(stageFiles({ language: "python", code: "1", files: { a: "x", "a/b": "y" } })).rejects.toThrow();
+    expect((await readdir(tmpdir())).filter((e) => e.startsWith("ntreview-run-"))).toHaveLength(before);
   });
 
   test("a run request is checked before anything runs", () => {
@@ -90,6 +119,12 @@ describe("staging and limits", () => {
     expect(cutOutput("a".repeat(10), 4)).toBe("aaaa\n[output cut at 4 characters]");
   });
 
+  test("a command that stops reading its input does not break the pipe of the runner", async () => {
+    // Reported by review: an unhandled EPIPE stopped the process.
+    const big = Readable.from([Buffer.alloc(8 * 1024 * 1024)]);
+    expect((await execFileCapped("true", [], { stdin: big, timeoutMs: 10_000 })).code).toBe(0);
+  });
+
   test("a sandbox name is a hash of its key, never the key", () => {
     expect(sandboxName("o/r#1:job-2")).toMatch(/^ntreview-[0-9a-f]{16}$/);
     expect(sandboxName("a")).not.toBe(sandboxName("b"));
@@ -106,7 +141,8 @@ describe("backends", () => {
     expect(args.slice(0, 2)).toEqual(["exec", "-w"]);
     expect(args).toContain("env");
     expect(args.slice(args.indexOf("env"), args.indexOf("env") + 2)).toEqual(["env", "-i"]);
-    expect(args.slice(-7)).toEqual(["timeout", "-k", "5", "60", "bun", "run", ".ntreview-run.ts"]);
+    expect(args.slice(-7, -1)).toEqual(["timeout", "-k", "5", "60", "bun", "run"]);
+    expect(args.at(-1)).toMatch(/^\.ntreview-run-[0-9a-f]{12}\.ts$/);
   });
 
   test("sbx create denies all network and uses the template", async () => {
@@ -140,7 +176,8 @@ describe("backends", () => {
       expect(args[args.indexOf(flag!) + 1]).toBe(value!);
     }
     expect(args).toContain("--read-only");
-    expect(args.slice(-6)).toEqual(["timeout", "-k", "5", "60", "python3", ".ntreview-run.py"]);
+    expect(args.slice(-6, -1)).toEqual(["timeout", "-k", "5", "60", "python3"]);
+    expect(args.at(-1)).toMatch(/^\.ntreview-run-[0-9a-f]{12}\.py$/);
   });
 });
 
@@ -190,6 +227,28 @@ describe("runner", () => {
     } finally {
       await handle.stop();
     }
+  });
+
+  test("a released job runs nothing more, and a failed removal is reported and tried again", async () => {
+    const backend = new FakeBackend();
+    let failures = 1;
+    backend.release = async (key: string) => {
+      backend.released.push(key);
+      if (failures-- > 0) throw new Error("sbx rm failed");
+    };
+    const { handle, access, socket, token } = await runner(backend);
+    try {
+      await runRemote(access, { language: "python", code: "1", files: {} });
+      const answer = await fetch("http://runner/sandbox", {
+        unix: socket, method: "DELETE", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ key: access.key }),
+      } as RequestInit);
+      expect([answer.status, await answer.json()]).toEqual([502, { released: false }]);
+      await expect(runRemote(access, { language: "python", code: "2", files: {} })).rejects.toThrow("409");
+    } finally {
+      await handle.stop();
+    }
+    // stop() tried the failed removal again.
+    expect(backend.released).toEqual([access.key, access.key]);
   });
 
   test("runs of one job go one after the other", async () => {

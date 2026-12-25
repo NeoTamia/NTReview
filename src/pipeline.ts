@@ -1,6 +1,6 @@
 // Verify candidates individually and retain decisions even when a later session fails.
 // Publishable findings and compatibility risks require the whole batch to succeed.
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -30,7 +30,7 @@ import {
   type SessionMode,
 } from "./provider.ts";
 import { isDocFile, isTestFile, type TraceEntry } from "./snapshot.ts";
-import type { RunnerAccess } from "./sandbox.ts";
+import { RUN_LIMITS, type RunnerAccess } from "./sandbox.ts";
 import {
   compileIgnore,
   ignorePathspecs,
@@ -434,21 +434,35 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     timeoutMs: number,
     snapshotJson: string,
   ) {
+    // The run budget is one verification's, across its attempts.
+    let runsLeft: number = RUN_LIMITS.perSession;
     for (let attempt = 0; ; attempt++) {
       assertOpen();
       options.checkQuota?.();
       await options.checkPlan?.();
       const workDir = await mkdtemp(join(work, `${req.mode}-`));
       await writeFile(join(workDir, "snapshot.json"), snapshotJson, { mode: 0o600 });
-      if (req.mode === "verify" && execution) {
-        await writeFile(join(workDir, "execution.json"), JSON.stringify(execution), { mode: 0o600 });
+      const executes = req.mode === "verify" && execution !== undefined;
+      if (executes) {
+        await writeFile(join(workDir, "execution.json"), JSON.stringify({ ...execution, maxRuns: runsLeft }), { mode: 0o600 });
       }
+      /** Runs of this attempt, whatever its outcome, counted once it ended. */
+      const countRuns = async () => {
+        if (!executes) return;
+        const text = await readFile(join(workDir, "runs.jsonl"), "utf8").catch(() => "");
+        const runs = text.split("\n").filter((line: string) => line.trim()).length;
+        report.verification.runs = (report.verification.runs ?? 0) + runs;
+        runsLeft = Math.max(0, runsLeft - runs);
+      };
       const timeout = AbortSignal.timeout(timeoutMs);
       const stops = [options.signal, options.deadline].filter((s) => s !== undefined);
       started = true;
       try {
-        return await runAttempt({ ...req, workDir, signal: AbortSignal.any([...stops, timeout]) });
+        const result = await runAttempt({ ...req, workDir, signal: AbortSignal.any([...stops, timeout]) });
+        await countRuns();
+        return result;
       } catch (error) {
+        await countRuns();
         // Our own signals first: they kill the child, and the provider may then
         // report anything, a closed connection most of the time.
         assertOpen();
@@ -836,7 +850,6 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
           options.verifyTimeoutMs ?? 240_000,
           snapshotJson,
         );
-        if (execution) report.verification.runs = (report.verification.runs ?? 0) + (verifySession.runs?.length ?? 0);
       } catch (error) {
         if (isPause(error)) throw error;
         report.verification.errors.push(`${finding.file}:${finding.line}: ${message(error)}`);

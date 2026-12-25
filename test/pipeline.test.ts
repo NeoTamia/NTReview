@@ -753,7 +753,7 @@ describe("sandboxed execution", () => {
   test("a repository opts in from its base branch, and the verifier gets the runner and the tool", async () => {
     const on = await run("version: 1\nexecution: true\n", { access });
     expect(on.report.status).toBe("ok");
-    expect(JSON.parse(on.seen[0]!.execution!)).toEqual(access);
+    expect(JSON.parse(on.seen[0]!.execution!)).toEqual({ ...access, maxRuns: 3 });
     expect(on.seen[0]!.prompt).toContain("ntreview__run_code");
     expect(on.report.verification.runs).toBe(2);
   });
@@ -769,6 +769,29 @@ describe("sandboxed execution", () => {
       expect(seen[0]!.prompt).not.toContain("ntreview__run_code");
       expect(report.verification.runs).toBeUndefined();
     }
+  });
+
+  test("the run budget is the verification's, across its retries, and every attempt's runs count", async () => {
+    // Reported by review: a retried session started again at three runs.
+    const { dir, base, head } = await makeRepo(LIMITS_BASE, LIMITS_HEAD);
+    const budgets: number[] = [];
+    let attempt = 0;
+    const provider = new FakeProvider({
+      review: () => [VALID_FINDING],
+      verify: () => (attempt === 1 ? new Error("ACP connection closed") : confirm()),
+      runs: (req) => (req.mode === "verify" ? [{ language: "python", exitCode: 0 }, { language: "python", exitCode: 0 }] : []),
+      onSession: async (req) => {
+        if (req.mode !== "verify") return;
+        attempt++;
+        budgets.push(JSON.parse(await readFile(join(req.workDir, "execution.json"), "utf8")).maxRuns);
+      },
+    });
+    const report = await runReview({
+      repo: dir, base, head, providerFactory: () => provider, execution: { access, force: true }, sleep: async () => {},
+    });
+    expect(report.status).toBe("ok");
+    expect(budgets).toEqual([3, 1]);
+    expect(report.verification.runs).toBe(4);
   });
 
   test("the local CLI forces it without a repository setting", async () => {
