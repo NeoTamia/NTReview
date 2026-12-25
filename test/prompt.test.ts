@@ -38,6 +38,19 @@ describe("short findings", () => {
       .toMatchObject({ ok: true });
   });
 
+  test("the fix is asked as inline code or a fenced block, never as bare text", () => {
+    expect(loadSkill()).toContain("in `inline code` or a fenced block, never as bare text");
+    expect(reviewPrompt()).toContain("always in `inline code` or a fenced block, never as bare text");
+    expect(findingInputSchema.properties.suggestion.description).toContain("in `inline code` or a fenced block");
+  });
+
+  test("a lone or Windows carriage return becomes a line feed in every text field", () => {
+    const parsed = parseFinding({ ...finding, problem: "a\rb\r\nc", example: "e\r", suggestion: "s\rt" });
+    expect(parsed).toEqual({ ok: true, value: { ...finding, problem: "a\nb\nc", example: "e", suggestion: "s\nt" } });
+    expect(parseVerdict({ file: "a.ts", line: 2, verdict: "reject", reason: "r\rs" }))
+      .toEqual({ ok: true, value: { file: "a.ts", line: 2, verdict: "reject", reason: "r\ns" } });
+  });
+
   test("past the hard bound, the error tells the model to shorten and submit again", () => {
     expect(parseFinding({ ...finding, problem: "x".repeat(1_501) })).toEqual({
       ok: false, error: "problem exceeds 1500 characters: shorten it and submit again",

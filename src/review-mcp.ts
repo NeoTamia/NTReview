@@ -69,7 +69,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       description:
         mode === "review"
           ? "Submit one finding on an added line of the new file. Keep it short: the problem in one or two " +
-            "sentences whose first names the defect, one concrete example, the fix as code first."
+            "sentences whose first names the defect, one concrete example, the fix as code first, in " +
+            "inline code or a fenced block."
           : "Submit the verification verdict (confirm, compatibility, reject or unverified) and whether its " +
             "central premise has direct evidence. The reason says in one or two sentences what you reproduced, " +
             "without restating the finding.",
