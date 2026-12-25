@@ -43,6 +43,8 @@ export interface WebhookConfig {
   appId: string;
   /** Name a PR comment mentions to run a command (@ntreview review). */
   appSlug?: string;
+  /** Request changes while confirmed findings remain (default), or only comment. */
+  requestChanges?: boolean;
   privateKeyPem: string;
   cacheDir: string;
   statePath: string;
@@ -162,6 +164,7 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     secret,
     appId,
     appSlug,
+    requestChanges: env.NTREVIEW_REQUEST_CHANGES !== "0",
     privateKeyPem,
     cacheDir,
     statePath: env.NTREVIEW_STATE_PATH ?? join(process.cwd(), ".ntreview", "reviewed.json"),
@@ -301,6 +304,8 @@ async function defaultHandleJob(
       store,
       cacheDir: config.cacheDir,
       publish: effectivePublish,
+      appLogin: `${config.appSlug ?? DEFAULT_APP_SLUG}[bot]`,
+      requestChanges: config.requestChanges !== false,
       reviewOptions: {
         model: config.model,
         verifyModel: config.verifyModel,

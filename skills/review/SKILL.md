@@ -25,5 +25,8 @@ Write each finding for a busy reader who sees it inline, next to the diff, and a
   wait to milliseconds.
 - fix_code: the code of the fix alone, as it should read in the file, a few lines with no backticks,
   no fence and no prose: return (deficit / this.refillPerSec) * 1000; Use "" when the fix is not code.
+- severity: critical for a security hole, data loss, or a crash or wrong result on the main path; major
+  for a wrong result or a failure on a reachable, ordinary input; minor for a rare input, an edge case
+  or a defect of the documentation.
 Use plain, matter-of-fact words: no hedges, no idioms, no lists of alternatives. Write a hyphen, never an
 em dash.

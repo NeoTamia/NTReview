@@ -15,7 +15,7 @@
 // one example, then the fix, nothing the diff already shows. These rules are
 // adapted from the i-have-adhd skill by Ayoub Ghriss (MIT license,
 // https://github.com/ayghri/i-have-adhd).
-import { TARGET_LENGTH } from "../findings.ts";
+import { TARGET_LENGTH, type Severity } from "../findings.ts";
 import type { ReviewReport } from "../pipeline.ts";
 import { INVISIBLE, inertPieces, isDelimiterRow, literalSpan, type InertOptions, type Piece } from "./model-text.ts";
 
@@ -479,8 +479,11 @@ function findingPieces(finding: Finding): Piece[] {
   const body = bold ? rest : problem;
   const left = DISPLAY_LENGTH.problem - (bold ? title.length : 0);
   const verification = normalizeText(finding.verification);
+  const severity = severityOf(finding);
   return [
-    ...(bold ? [label("**"), ...bold, label("**")] : []),
+    ...(bold
+      ? [label(`**${severity ? `${severity}: ` : ""}`), ...bold, label("**")]
+      : severity ? [label(`**${severity}**\n\n`)] : []),
     ...(body ? [label(bold ? "\n\n" : ""), ...textPieces(body, left)] : []),
     ...fieldPieces("Example", finding.example, DISPLAY_LENGTH.example),
     ...fixPieces(finding),
@@ -503,12 +506,29 @@ function plural(count: number, one: string, many = one + "s"): string {
 }
 
 /** First line of the body: how many issues this review posts. */
+/** Label of a severity, from the trusted enum only: never model text. */
+const SEVERITY_LABEL: Record<Severity, string> = { critical: "Critical", major: "Major", minor: "Minor" };
+const severityOf = (f: Finding): string | undefined => f.severity ? SEVERITY_LABEL[f.severity] : undefined;
+
+/**
+ * Risk of merging, from the confirmed findings still present (new or reported
+ * earlier): High with a critical one, Moderate with a major one or one of an
+ * older report without severity, Low otherwise.
+ */
+export function riskOf(report: ReviewReport): "High" | "Moderate" | "Low" {
+  const all = report.findings ?? [];
+  if (all.some((f) => f.severity === "critical")) return "High";
+  if (all.some((f) => f.severity !== "minor")) return "Moderate";
+  return "Low";
+}
+
 function verdictLine(report: ReviewReport, findings: Finding[]): string {
   const shown = new Set(findings.map((f) => `${f.file}:${f.line}`));
   const posted = (report.findings ?? []).filter((f) => !shown.has(`${f.file}:${f.line}`)).length;
   const fresh = posted ? "new confirmed issue" : "confirmed issue";
   const count = findings.length ? `**${plural(findings.length, fresh)}**` : `**No ${fresh}**`;
-  return posted ? `${count} (${posted} reported earlier)` : count;
+  const risk = `Risk: ${riskOf(report)}`;
+  return posted ? `${count} (${posted} reported earlier) · ${risk}` : `${count} · ${risk}`;
 }
 
 /** One line per finding, `path:line` linked to the file, then its title. */
@@ -518,7 +538,8 @@ function findingList(report: ReviewReport, findings: Finding[], repository?: Rep
     const { title } = splitTitle(normalizeText(f.problem));
     const line = title ? titleLine(title, LIST_TITLE_LENGTH) : null;
     const text = line ? line.map((piece) => piece.text).join("") : "";
-    return `- ${locationLink(f.file, f.line, report.head, repository)}${text ? `: ${text}` : ""}`;
+    const severity = severityOf(f);
+    return `- ${severity ? `**${severity}** ` : ""}${locationLink(f.file, f.line, report.head, repository)}${text ? `: ${text}` : ""}`;
   });
   if (findings.length > MAX_LISTED_FINDINGS) lines.push(`- and ${findings.length - MAX_LISTED_FINDINGS} more`);
   return lines.join("\n");

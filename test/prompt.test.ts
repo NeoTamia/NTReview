@@ -41,7 +41,7 @@ describe("short findings", () => {
   test("the code of the fix is asked alone in fix_code, the sentence in suggestion", () => {
     expect(loadSkill()).toContain("- fix_code: the code of the fix alone");
     expect(reviewPrompt()).toContain('"fix_code" the code of the fix alone, a few lines with no backticks, fence or prose');
-    expect(reviewPrompt()).toContain("({ file, line, problem, example, suggestion, fix_code })");
+    expect(reviewPrompt()).toContain("({ file, line, problem, example, suggestion, fix_code, severity })");
     expect(findingInputSchema.required).toContain("fix_code");
     expect(findingInputSchema.properties.suggestion.description).toContain("without its code");
     expect(findingInputSchema.properties.fix_code.description).toContain("no backticks");
@@ -162,5 +162,17 @@ describe("documentation findings", () => {
     expect(docs).toContain("Quote both");
     expect(docs).toContain("Do not report wording, style, typos");
     expect(docs).not.toContain("\u2014");
+  });
+});
+
+describe("severity", () => {
+  test("is asked from the model, optional in older reports, and checked", () => {
+    expect(findingInputSchema.required).toContain("severity");
+    expect(findingInputSchema.properties.severity.enum).toEqual(["critical", "major", "minor"]);
+    expect(loadSkill()).toContain("- severity: critical for a security hole");
+    expect(parseFinding({ ...finding, severity: "major" })).toEqual({ ok: true, value: { ...finding, severity: "major" } });
+    expect(parseFinding(finding)).toEqual({ ok: true, value: finding });
+    expect(parseFinding({ ...finding, severity: "blocker" }))
+      .toEqual({ ok: false, error: "severity must be one of critical, major, minor" });
   });
 });
