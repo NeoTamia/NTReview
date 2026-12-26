@@ -321,7 +321,7 @@ Avec un plafond de tokens actif, une session coupée avant toute mesure est auss
 
 ## Durée maximale d’un job
 
-`NTREVIEW_JOB_TIMEOUT_MINUTES` borne un job du webhook, 90 minutes par défaut, de 10 à 1 440. Ce délai est partagé entre la préparation du dépôt, les lots, les deux passes éventuelles, les vérifications et les nouvelles tentatives. Une grosse PR peut l’atteindre même si chaque session respecte son délai. À l’échéance, la session ou l’attente en cours s’arrête et le job passe en `dead` avec `review_deadline`, sans nouvel essai. Une publication commencée n’est jamais interrompue. La CLI n’a pas cette limite. Une valeur invalide bloque le démarrage.
+`NTREVIEW_JOB_TIMEOUT_MINUTES` borne chaque tentative de traitement d’un job par le webhook, 90 minutes par défaut, de 10 à 1 440. La préparation du dépôt, les lots, les deux passes éventuelles, les vérifications et les relances de sessions partagent ce délai. Si une erreur transitoire remet le job en file, la tentative suivante dispose d’un nouveau délai complet. La durée cumulée peut donc dépasser la valeur configurée. Une grosse PR peut l’atteindre même si chaque session respecte son délai. À l’échéance, la session ou l’attente en cours s’arrête et le job passe en `dead` avec `review_deadline`, sans nouvel essai. Une publication commencée n’est jamais interrompue. La CLI n’a pas cette limite. Une valeur invalide bloque le démarrage.
 
 ## Intégration continue
 

@@ -352,6 +352,9 @@ export class WebhookQueue {
     if (!columns.some((c) => c.name === "feedback_id")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN feedback_id INTEGER");
     }
+    if (!columns.some((c) => c.name === "feedback_retry_at")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN feedback_retry_at INTEGER NOT NULL DEFAULT 0");
+    }
     if (!columns.some((c) => c.name === "admin_retries")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN admin_retries INTEGER NOT NULL DEFAULT 0");
     }
@@ -443,13 +446,19 @@ export class WebhookQueue {
   }
 
   /** A zero records the intent to post. Never retry a POST with an unknown outcome. */
-  feedbackId(id: number): number | null {
-    return (this.db.query("SELECT feedback_id FROM jobs WHERE id = ?").get(id) as { feedback_id: number | null }).feedback_id;
+  feedback(id: number): { commentId: number | null; retryAt: number } {
+    return this.db.query("SELECT feedback_id AS commentId, feedback_retry_at AS retryAt FROM jobs WHERE id = ?")
+      .get(id) as { commentId: number | null; retryAt: number };
   }
 
   reserveFeedback(id: number): boolean {
-    return this.db.query("UPDATE jobs SET feedback_id = 0 WHERE id = ? AND feedback_id IS NULL AND publish = 1")
-      .run(id).changes === 1;
+    return this.db.query(`UPDATE jobs SET feedback_id = 0 WHERE id = ? AND feedback_id IS NULL
+      AND feedback_retry_at <= ? AND publish = 1`).run(id, Date.now()).changes === 1;
+  }
+
+  releaseFeedback(id: number, retryAt: number): void {
+    this.db.query("UPDATE jobs SET feedback_id = NULL, feedback_retry_at = ? WHERE id = ? AND feedback_id = 0")
+      .run(retryAt, id);
   }
 
   recordFeedback(id: number, commentId: number): void {

@@ -423,7 +423,7 @@ export function createWebhookServer(
   const adminPath = config.adminPath;
 
   async function dispose() {
-    await feedback.drain();
+    await feedback.close();
     if (adminTimer) clearInterval(adminTimer);
     admin?.close();
     if (!options.usageMonitor) usage?.close();
@@ -463,8 +463,7 @@ export function createWebhookServer(
           log(`admin command ${command.id}: ${command.action} job ${command.jobId} applied`);
           if (command.action === "cancel" && current?.id === command.jobId) {
             current.controller.abort(new JobCancelledError());
-          }
-          if (command.action === "cancel" && current?.id !== command.jobId) {
+          } else {
             void feedback.update(queue.job(command.jobId));
           }
           if (command.action === "retry") wake();

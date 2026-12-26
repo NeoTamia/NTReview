@@ -489,7 +489,7 @@ export async function reviewPullRequest(
  * request, a 409 reports a conflict with a concurrent change: neither proves
  * that nothing was posted, so they count as unknown outcomes, like other 4xx.
  */
-const REFUSALS = new Set([400, 401, 403, 404, 422, 429]);
+export const REFUSALS: ReadonlySet<number> = new Set([400, 401, 403, 404, 422, 429]);
 
 function httpStatus(error: unknown): number | undefined {
   const status = (error as { status?: unknown } | null)?.status;
@@ -497,7 +497,7 @@ function httpStatus(error: unknown): number | undefined {
 }
 
 /** Only the headers the queue reads to schedule a retry, never the others. */
-function rateLimitHeaders(error: unknown): Record<string, string> {
+export function rateLimitHeaders(error: unknown): Record<string, string> {
   const headers = (error as { response?: { headers?: Record<string, unknown> } } | null)?.response?.headers ?? {};
   const kept: Record<string, string> = {};
   for (const name of ["retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"]) {

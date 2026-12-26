@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import type { Octokit } from "@octokit/rest";
 import { CommandFeedback, commandBody } from "../src/github/command-feedback.ts";
 import { WebhookQueue } from "../src/github/queue.ts";
@@ -7,7 +7,7 @@ const command = {
   action: "rerun", requester: "alex", number: 7, repoFullName: "octo/demo", installationId: 4, commentId: 81,
 } as const;
 
-function setup(options: { permission?: string; enabled?: boolean; failPost?: boolean; failEyes?: boolean } = {}) {
+function setup(options: { permission?: string; enabled?: boolean; failPost?: boolean; failEyes?: boolean; refusal?: { status: number; response?: { headers: Record<string, string> } } } = {}) {
   const queue = new WebhookQueue(":memory:");
   const calls: string[] = [];
   const api = {
@@ -20,6 +20,11 @@ function setup(options: { permission?: string; enabled?: boolean; failPost?: boo
     issues: {
       createComment: async (req: { issue_number: number; body: string }) => {
         calls.push(`post ${req.issue_number} ${req.body}`);
+        if (options.refusal) {
+          const refusal = options.refusal;
+          delete options.refusal;
+          throw refusal;
+        }
         if (options.failPost) throw new Error("connection lost");
         return { data: { id: 82 } };
       },
@@ -85,4 +90,42 @@ test("public progress reports stale and timeout outcomes without quoting errors"
   expect(commandBody({ ...job, status: "quota_wait" })).toContain("Paused");
   expect(commandBody({ ...job, status: "publishing" })).toContain("unconfirmed");
   queue.close();
+});
+
+test("a confirmed refusal allows a later creation, an uncertain response does not", async () => {
+  for (const status of [401, 403, 422, 408, 409, 502]) {
+    const { queue, calls, make } = setup({ refusal: { status } });
+    queue.enqueue("d", command, true);
+    await make().update(queue.job("d"));
+    await make().update(queue.claimNext());
+    expect(calls.filter(s => s.startsWith("post "))).toHaveLength([401, 403, 422].includes(status) ? 2 : 1);
+    queue.close();
+  }
+});
+
+test("after a rate limit only the latest status is posted, once the delay has elapsed", async () => {
+  jest.useFakeTimers();
+  try {
+    for (const status of [403, 429]) {
+      const headers: Record<string, string> = status === 429
+        ? { "retry-after": "5" }
+        : { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.ceil(Date.now() / 1000) + 5) };
+      const { queue, calls, make } = setup({ refusal: { status, response: { headers } } });
+      const feedback = make();
+      queue.enqueue("d", command, true);
+      await feedback.update(queue.job("d"));
+      await feedback.update(queue.claimNext());
+      queue.complete(1, "skipped");
+      await feedback.update(queue.job(1));
+      jest.advanceTimersByTime(4999);
+      expect(calls).toHaveLength(2);
+      jest.advanceTimersByTime(1001);
+      await feedback.drain();
+      expect(calls.filter(s => s.startsWith("post "))).toHaveLength(2);
+      expect(calls.at(-1)).toContain("Skipped");
+      queue.close();
+    }
+  } finally {
+    jest.useRealTimers();
+  }
 });
