@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { CommandFeedback } from "../src/github/command-feedback.ts";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -271,6 +272,35 @@ describe("webhook worker applies dashboard commands", () => {
       server.close();
       channel.close();
       inspect.close();
+    }
+  });
+
+  test("an admin retry reports queued while a different job occupies the worker", async () => {
+    const config = makeConfig();
+    const channel = new QueueAdminChannel(config.adminPath!);
+    queue.enqueue("first", event, false);
+    queue.enqueue("command", { action: "rerun", commentId: 81, installationId: 1,
+      requester: "alex", number: 7, repoFullName: "octo/demo" }, true);
+    queue.cancel(2);
+    const held = Promise.withResolvers<void>();
+    const feedback = spyOn(CommandFeedback.prototype, "update").mockResolvedValue(undefined);
+    const server = createWebhookServer(config, {
+      queue, adminPollMs: 20, log: () => {},
+      handleJob: async () => { await held.promise; return "ok"; },
+    });
+    server.listen(0, "127.0.0.1");
+    try {
+      await waitFor(() => queue.status(1) === "running");
+      expect(channel.request(2, "retry", "local").ok).toBe(true);
+      await waitFor(() => queue.status(2) === "pending");
+      expect(feedback.mock.calls.some(([job]) => job?.id === 2 && job.status === "pending")).toBe(true);
+    } finally {
+      const drained = new Promise(resolve => server.once("drained", resolve));
+      server.close();
+      held.resolve();
+      await drained;
+      feedback.mockRestore();
+      channel.close();
     }
   });
 

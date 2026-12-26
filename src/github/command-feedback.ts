@@ -1,6 +1,7 @@
 import type { Octokit } from "@octokit/rest";
 import type { ReviewReport } from "../pipeline.ts";
-import type { QueuedJob, WebhookQueue } from "./queue.ts";
+import { REFUSALS, rateLimitHeaders } from "./pr.ts";
+import { categorizeError, type QueuedJob, type WebhookQueue } from "./queue.ts";
 import { reviewedInFull, riskOf, riskText } from "./review-text.ts";
 
 export interface ReviewSummary {
@@ -37,9 +38,23 @@ export function commandBody(job: QueuedJob, summary?: ReviewSummary): string {
     `**${count || "No"} confirmed issue${count === 1 ? "" : "s"}**${revision} · ${riskText(riskOf(report))}${link}`);
 }
 
+function retryAt(error: unknown): number {
+  const { category } = categorizeError(error);
+  if (category !== "http_429" && category !== "rate_limit") return 0;
+  const headers = rateLimitHeaders(error);
+  const delay = Number(headers["retry-after"]);
+  const reset = Number(headers["x-ratelimit-reset"]) * 1000;
+  const now = Date.now();
+  if (Number.isSafeInteger(delay * 1000) && delay > 0) return now + delay * 1000;
+  if (headers["x-ratelimit-remaining"] === "0" && Number.isSafeInteger(reset) && reset > now) return reset;
+  return now + 60_000;
+}
+
 /** Serialize edits per request, independently of other reviews and webhook delivery. */
 export class CommandFeedback {
   private readonly pending = new Map<number, Promise<void>>();
+  private readonly delayed = new Map<number, ReturnType<typeof setTimeout>>();
+  private closing = false;
 
   constructor(
     private readonly queue: WebhookQueue,
@@ -48,11 +63,11 @@ export class CommandFeedback {
     private readonly log: (message: string) => void,
   ) {}
 
-  update(job: QueuedJob | null, summary?: ReviewSummary): Promise<void> {
+  update(job: QueuedJob | null, summary?: ReviewSummary, allowRetry = true): Promise<void> {
     if (!job || !job.publish || !this.allowed(job.event.repoFullName) ||
       !("requester" in job.event) || !job.event.commentId) return Promise.resolve();
     const previous = this.pending.get(job.id) ?? Promise.resolve();
-    const next = previous.then(() => this.send(job, summary))
+    const next = previous.then(() => this.send(job, summary, allowRetry))
       .catch(() => this.log(`command status unavailable for job ${job.id}`))
       .finally(() => { if (this.pending.get(job.id) === next) this.pending.delete(job.id); });
     this.pending.set(job.id, next);
@@ -63,12 +78,34 @@ export class CommandFeedback {
     await Promise.all(this.pending.values());
   }
 
-  private async send(job: QueuedJob, summary?: ReviewSummary) {
+  async close() {
+    this.closing = true;
+    for (const timer of this.delayed.values()) clearTimeout(timer);
+    this.delayed.clear();
+    await this.drain();
+  }
+
+  private async send(job: QueuedJob, summary: ReviewSummary | undefined, allowRetry: boolean) {
     const { event } = job;
     if (!("requester" in event) || !event.commentId) return;
     const [owner, repo] = event.repoFullName.split("/");
     if (!owner || !repo) return;
-    const id = this.queue.feedbackId(job.id);
+    // Keep only the newest update during a rate limit. One delayed attempt
+    // per transition, independent of the worker and its retry budget.
+    clearTimeout(this.delayed.get(job.id));
+    this.delayed.delete(job.id);
+    const defer = (until: number) => {
+      const ms = until - Date.now();
+      if (this.closing || !allowRetry || ms <= 0 || ms > 2_147_483_647) return;
+      const timer = setTimeout(() => {
+        this.delayed.delete(job.id);
+        void this.update(job, summary, false);
+      }, ms);
+      timer.unref();
+      this.delayed.set(job.id, timer);
+    };
+    const { commentId: id, retryAt: until } = this.queue.feedback(job.id);
+    if (until > Date.now()) return defer(until);
     if (id === 0 || (id === null && job.status === "cancelled")) return;
     const api = await this.client(event.installationId, repo);
     const target = () => ({ owner, repo, request: { signal: AbortSignal.timeout(5000) } });
@@ -84,7 +121,18 @@ export class CommandFeedback {
     await api.reactions.createForIssueComment({ ...target(), comment_id: event.commentId, content: "eyes" })
       .catch(() => this.log(`command reaction unavailable for job ${job.id}`));
     if (!this.queue.reserveFeedback(job.id)) return;
-    const created = await api.issues.createComment({ ...target(), issue_number: event.number, body });
+    let created;
+    try {
+      created = await api.issues.createComment({ ...target(), issue_number: event.number, body });
+    } catch (error) {
+      const { status } = categorizeError(error);
+      if (status !== undefined && REFUSALS.has(status)) {
+        const until = retryAt(error);
+        this.queue.releaseFeedback(job.id, until);
+        defer(until);
+      }
+      throw error;
+    }
     this.queue.recordFeedback(job.id, created.data.id);
   }
 }
