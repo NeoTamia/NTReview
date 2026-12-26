@@ -299,17 +299,19 @@ test("a comment that is only a command mentioning the app, or /review, asks for 
   expect(commandOf("@ntreview review", "my-reviewer")).toBeNull();
 });
 
-test("the owner of the repository can be mentioned with a verb, since GitHub links it", () => {
+test("the organization owning the repository can be mentioned with a verb, since GitHub links it", () => {
   for (const [body, command] of [
     ["@neotamia review", "rerun"], ["@NeoTamia  deep", "deep"], ["@neotamia review deep", "deep"],
     ["@neotamia", null], ["hi @neotamia review", null], ["@neotamia please review", null], ["@other review", null],
   ] as const) {
     expect(commandOf(body, DEFAULT_APP_SLUG, "NeoTamia")).toBe(command);
-    const payload = { ...deepPayload, repository: { full_name: "NeoTamia/NTSchema" } };
+    const payload = { ...deepPayload, repository: { full_name: "NeoTamia/NTSchema", owner: { type: "Organization" } } };
     expect(parseCommentCommand({ ...payload, comment: { ...deepPayload.comment, body } })?.action ?? null).toBe(command);
   }
-  // Another owner's name is not a command.
+  // Another owner's name is not a command, nor a person who owns the repository.
   expect(parseCommentCommand({ ...deepPayload, comment: { ...deepPayload.comment, body: "@neotamia review" } })).toBeNull();
+  const personal = { ...deepPayload, repository: { full_name: "alwyn974/notes", owner: { type: "User" } } };
+  expect(parseCommentCommand({ ...personal, comment: { ...deepPayload.comment, body: "@alwyn974 review" } })).toBeNull();
 });
 
 test("the runner is set by its socket and token file together", async () => {
