@@ -72,6 +72,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
   let current = head;
   const requests: string[] = [];
   const reviews: Record<string, unknown>[] = [];
+  const feedback: string[] = [];
   const replies: Reply[] = [];
   /** Installation token of each GitHub call, by call. */
   const tokens: string[] = [];
@@ -89,6 +90,13 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
     if (pathname === "/app") return Response.json({ message: "unexpected" }, { status: 404 });
     tokens.push(`${init?.method ?? "GET"} ${new Headers(init?.headers).get("authorization")}`);
     if (pathname === "/repos/octo/demo/collaborators/alex/permission") return Response.json({ permission: "write" });
+    if (pathname === "/repos/octo/demo/issues/comments/321/reactions") {
+      return Response.json({ id: 17 }, { status: 201 });
+    }
+    if (pathname === "/repos/octo/demo/issues/1/comments" || pathname === "/repos/octo/demo/issues/comments/456") {
+      feedback.push(JSON.parse(String(init?.body)).body);
+      return Response.json({ id: 456 });
+    }
     if (pathname === "/repos/octo/demo/pulls/1") {
       return Response.json({ state: "open", draft: false, head: { sha: current }, base: { sha: base, ref: "target" } });
     }
@@ -113,7 +121,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
     const queue = new WebhookQueue(join(cacheDir, "queue.db"));
     const target = { number: 1, repoFullName: "octo/demo", installationId: 7 };
     queue.enqueue(delivery, command
-      ? { ...target, action: command, requester: "alex", requestedAt: Date.now() }
+      ? { ...target, action: command, requester: "alex", commentId: 321, requestedAt: Date.now() }
       : { ...target, action: "synchronize", headSha, baseSha: base, draft: false }, publish);
     const finished = Promise.withResolvers<string>();
     const server = createWebhookServer({
@@ -131,7 +139,7 @@ async function setup(publish: boolean, finding?: Record<string, unknown>) {
     const job = readQueueView(join(cacheDir, "queue.db")).jobs[0]!;
     return { log, job, report: existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as ReviewReport) : null };
   };
-  return { repo, head, hang, requests, reviews, replies, tokens, mints, push, cacheDir };
+  return { repo, head, hang, requests, reviews, replies, tokens, mints, push, cacheDir, feedback };
 }
 
 test("a dry-run job reuses the saved report, and the job deadline stops a stuck one", async () => {
@@ -254,4 +262,19 @@ test("a dead job keeps its category, a redacted detail and logs the same line", 
     canRetry: true,
   });
   expect(dead.report).toMatchObject({ status: "error", errorCode: "invalid_submission" });
+});
+
+test("a recovered command reacts, posts once and edits with the actual review link", async () => {
+  const { head, push, requests, feedback } = await setup(true);
+  const done = await push("cmd", head, undefined, undefined, "rerun");
+  expect(done.job.status).toBe("done");
+  expect(requests).toContain("POST /repos/octo/demo/issues/comments/321/reactions");
+  expect(requests.filter(r => r === "POST /repos/octo/demo/issues/1/comments")).toHaveLength(1);
+  expect(requests).toContain("PATCH /repos/octo/demo/issues/comments/456");
+  expect(feedback).toHaveLength(2);
+  expect(feedback[0]).toContain("Reviewing");
+  expect(feedback[1]).toContain("No confirmed issues");
+  expect(feedback[1]).toContain("Risk: 1/5");
+  expect(feedback[1]).toContain("#pullrequestreview-1");
+  expect(feedback[1]).toContain(head.slice(0, 7));
 });

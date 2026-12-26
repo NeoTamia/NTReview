@@ -17,6 +17,7 @@ import { createServer, type Server } from "node:http";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { CommandFeedback, type ReviewSummary } from "./command-feedback.ts";
 import { appLogin, installationOctokit } from "./auth.ts";
 import { releaseRemote } from "../sandbox.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
@@ -83,7 +84,7 @@ export interface WebhookConfig {
 }
 
 /** Per-job context handed to the job handler. */
-export interface JobContext {
+export interface JobContext extends ReviewSummary {
   /** Aborted when an administrator cancels the running job. */
   signal: AbortSignal;
   /** Throws when the job is no longer active (cancelled). */
@@ -393,6 +394,8 @@ async function defaultHandleJob(
   // Handle result objects with error status. QuotaExceededError propagates
   // from the pipeline. Classify other failures using the queue retry policy.
   if (result.status === "error") throw reviewFailure(result);
+  context.reviewId = result.reviewId;
+  context.report = result.report;
   return result.inline === false ? "published:body" : result.status;
 }
 
@@ -403,6 +406,9 @@ export function createWebhookServer(
   const log = options.log ?? ((message: string) => console.error(message));
   const queue =
     options.queue ?? new WebhookQueue(config.queuePath ?? join(config.cacheDir, "queue.db"));
+  const feedback = new CommandFeedback(queue, (repo) => publishesTo(config, repo),
+    async (installation, repo) => (await installationOctokit(config.appId, config.privateKeyPem, installation,
+      { repository: repo, publish: true }, AbortSignal.timeout(5000))).octokit, log);
   let usage = options.usageMonitor;
   let plan: PlanGate | undefined;
   let releaseWorker: (() => void) | undefined;
@@ -416,7 +422,8 @@ export function createWebhookServer(
   let adminTimer: ReturnType<typeof setInterval> | null = null;
   const adminPath = config.adminPath;
 
-  function dispose() {
+  async function dispose() {
+    await feedback.drain();
     if (adminTimer) clearInterval(adminTimer);
     admin?.close();
     if (!options.usageMonitor) usage?.close();
@@ -456,6 +463,9 @@ export function createWebhookServer(
           log(`admin command ${command.id}: ${command.action} job ${command.jobId} applied`);
           if (command.action === "cancel" && current?.id === command.jobId) {
             current.controller.abort(new JobCancelledError());
+          }
+          if (command.action === "cancel" && current?.id !== command.jobId) {
+            void feedback.update(queue.job(command.jobId));
           }
           if (command.action === "retry") wake();
         } else {
@@ -500,6 +510,7 @@ export function createWebhookServer(
           },
         };
         try {
+          void feedback.update(job);
           const result = await handleJob(job, config, context);
           if (queue.complete(job.id, result)) log(`job ${job.id} (${job.deliveryId}): ${result}`);
           else log(`job ${job.id}: cancelled, result discarded`);
@@ -529,6 +540,9 @@ export function createWebhookServer(
           }
         } finally {
           current = null;
+          if ("requester" in job.event && job.event.commentId) {
+            void feedback.update(queue.job(job.id), context);
+          }
         }
       }
     } finally {
@@ -612,6 +626,7 @@ export function createWebhookServer(
 
       res.writeHead(202);
       res.end("accepted");
+      if ("requester" in event && event.commentId) void feedback.update(queue.job(deliveryId));
       // Kick the worker for the new job.
       wake();
     } catch (error) {
