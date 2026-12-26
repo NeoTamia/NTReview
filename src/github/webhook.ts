@@ -81,10 +81,10 @@ export const DEFAULT_APP_SLUG = "ntreview";
 /**
  * The command a whole comment holds, case and spacing aside: "/review deep",
  * "@ntreview deep" or "@ntreview review deep" for a deep review, "/review",
- * "@ntreview" or "@ntreview review" for a new review. The owner of the
- * repository works too, as "@neotamia review" or "@neotamia deep": GitHub links
- * an existing account, never a bare app name. It needs the verb, so that a
- * comment mentioning only the organization runs nothing. Null otherwise.
+ * "@ntreview" or "@ntreview review" for a new review. The organization that
+ * owns the repository works too, as "@neotamia review" or "@neotamia deep":
+ * GitHub links an existing account, never a bare app name. It needs the verb,
+ * so that a comment mentioning only the organization runs nothing. Null otherwise.
  */
 export function commandOf(body: string, slug = DEFAULT_APP_SLUG, owner?: string): "deep" | "rerun" | null {
   let text = body.trim().replace(/\s+/g, " ").toLowerCase();
@@ -110,8 +110,11 @@ export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): 
     user?: { login?: unknown; type?: unknown };
   };
   const requester = comment?.user?.login;
-  const fullName = (record.repository as { full_name?: unknown })?.full_name;
-  const owner = typeof fullName === "string" ? fullName.split("/")[0] : undefined;
+  const repository = record.repository as { full_name?: unknown; owner?: { type?: unknown } } | undefined;
+  // An organization only: "@alwyn974 review" may ask a person for a review.
+  const owner = typeof repository?.full_name === "string" && repository.owner?.type === "Organization"
+    ? repository.full_name.split("/")[0]
+    : undefined;
   if (
     record.action !== "created" ||
     !issue?.pull_request ||
