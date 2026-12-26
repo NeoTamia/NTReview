@@ -45,11 +45,13 @@ export async function installationOctokit(
   privateKeyPem: string,
   installationId: number,
   scope?: { repository: string; publish: boolean },
+  signal?: AbortSignal,
 ): Promise<{ octokit: Octokit; gitToken: string }> {
   const app = new Octokit({ auth: createAppJwt(appId, privateKeyPem) });
   const response = await app.request("POST /app/installations/{installation_id}/access_tokens", {
     installation_id: installationId,
     ...tokenRequestBody(scope),
+    ...(signal ? { request: { signal } } : {}),
   });
   const gitToken = response.data.token;
   return { octokit: new Octokit({ auth: gitToken }), gitToken };

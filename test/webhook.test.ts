@@ -290,9 +290,9 @@ test("a comment that is only a command mentioning the app, or /review, asks for 
   expect(commandOf("@ntreview[bot]x review")).toBeNull();
   const written = parseCommentCommand({
     ...deepPayload,
-    comment: { ...deepPayload.comment, body: "@ntreview", created_at: "2026-12-25T09:06:31Z" },
+    comment: { ...deepPayload.comment, id: 8098335225, body: "@ntreview", created_at: "2026-12-25T09:06:31Z" },
   });
-  expect(written).toMatchObject({ action: "rerun", requestedAt: Date.parse("2026-12-25T09:06:31Z") });
+  expect(written).toMatchObject({ action: "rerun", commentId: 8098335225, requestedAt: Date.parse("2026-12-25T09:06:31Z") });
   expect(parseCommentCommand({ ...deepPayload, comment: { ...deepPayload.comment, created_at: "soon" } }))
     .not.toHaveProperty("requestedAt");
   expect(commandOf("@my-reviewer review", "my-reviewer")).toBe("rerun");

@@ -68,6 +68,8 @@ export interface PullRequestResult {
   errorCode?: ReviewErrorCode;
   report?: ReviewReport;
   comments?: string[];
+  /** GitHub review ID for the command status link. */
+  reviewId?: number;
   /**
    * The createReview call failed. `refused`: GitHub answered with one of the
    * REFUSALS, so nothing was posted. Otherwise the outcome is unknown.
@@ -362,6 +364,7 @@ export async function reviewPullRequest(
     const latest = await latestVerdict(github, target, deps.appLogin);
     reapprove = latest !== null && latest !== "APPROVED";
   }
+  let reviewId: number | undefined;
   let inline = fresh.length > 0;
   let event: "REQUEST_CHANGES" | "APPROVE" | "COMMENT" = blocking ? "REQUEST_CHANGES" : approving ? "APPROVE" : "COMMENT";
   if (deps.publish && (fresh.length > 0 || notice || reissue || reapprove)) {
@@ -375,8 +378,8 @@ export async function reviewPullRequest(
     });
     // The summary links each finding to its line at the reviewed head.
     const repository = { owner: ref.owner, repo: ref.repo };
-    const createReview = () =>
-      github.pulls.createReview({
+    const createReview = async () => {
+      const response = await github.pulls.createReview({
         ...target,
         commit_id: headSha,
         event,
@@ -392,6 +395,8 @@ export async function reviewPullRequest(
           }
           : {}),
       });
+      reviewId = response?.data?.id;
+    };
     try {
       try {
         await createReview();
@@ -467,14 +472,14 @@ export async function reviewPullRequest(
     return { status: "dry-run", report };
   }
   if (notice || reissue || reapprove) {
-    return { status: "published", reason: "no new confirmed finding", report, comments: [] };
+    return { status: "published", reviewId, reason: "no new confirmed finding", report, comments: [] };
   }
   if (!fresh.length) return { status: "ok", reason: "no confirmed finding to publish", report };
   const comments = fresh.map(anchor);
   if (!inline) {
-    return { status: "published", reason: "inline comments refused, findings posted in the review body", report, comments, inline };
+    return { status: "published", reviewId, reason: "inline comments refused, findings posted in the review body", report, comments, inline };
   }
-  return { status: "published", report, comments };
+  return { status: "published", reviewId, report, comments };
 }
 
 /**

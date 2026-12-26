@@ -31,7 +31,7 @@ export type PullRequestEvent = EventTarget &
     // new full review of the current head.
     // requestedAt: when the comment was written, in ms, missing from jobs
     // queued before the field.
-    | { action: "deep" | "rerun"; requester: string; requestedAt?: number }
+    | { action: "deep" | "rerun"; requester: string; requestedAt?: number; commentId?: number }
   );
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -105,6 +105,7 @@ export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): 
   const record = payload as Record<string, unknown>;
   const issue = record.issue as { number?: unknown; pull_request?: unknown };
   const comment = record.comment as {
+    id?: unknown;
     body?: unknown;
     created_at?: unknown;
     user?: { login?: unknown; type?: unknown };
@@ -127,7 +128,11 @@ export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): 
     return null;
   const ref = target(record, issue.number);
   const written = typeof comment.created_at === "string" ? Date.parse(comment.created_at) : NaN;
-  return ref
-    ? { ...ref, action: commandOf(comment.body, slug, owner)!, requester, ...(Number.isFinite(written) ? { requestedAt: written } : {}) }
-    : null;
+  if (!ref) return null;
+  return {
+    ...ref, action: commandOf(comment.body, slug, owner)!, requester,
+    ...(Number.isFinite(written) ? { requestedAt: written } : {}),
+    ...(typeof comment.id === "number" && Number.isSafeInteger(comment.id) && comment.id > 0
+      ? { commentId: comment.id } : {}),
+  };
 }
