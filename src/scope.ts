@@ -25,8 +25,8 @@ import type { ReviewReport } from "./pipeline.ts";
 
 /** Diff characters given to one session. */
 export const MAX_SESSION_DIFF_CHARS = 400_000;
-/** Sessions per review pass, so a pass reads at most 1.2 M diff characters. */
-export const MAX_DIFF_BATCHES = 3;
+/** Sessions per review pass, so a pass reads at most 6 M diff characters. */
+export const MAX_DIFF_BATCHES = 15;
 
 /** Earlier candidates worth verifying again. Beyond that, a full review is cheaper. */
 export const MAX_CARRIED = 20;
