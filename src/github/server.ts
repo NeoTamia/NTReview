@@ -100,9 +100,8 @@ export class JobCancelledError extends Error {
 const MAX_BODY_BYTES = 1_000_000;
 
 /**
- * Time limit of a job. The longest review without retry takes 56 minutes with
- * the default settings: six review sessions of 6 minutes, five verifications
- * of 4 minutes. The default leaves room for a few replaced sessions.
+ * Shared deadline for all batches, passes, retries and verifications.
+ * Large diffs may exhaust it even when individual sessions are healthy.
  */
 export const DEFAULT_JOB_TIMEOUT_MS = 90 * 60_000;
 

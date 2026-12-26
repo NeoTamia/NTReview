@@ -17,6 +17,8 @@ export interface ProviderSessionRequest {
   /** Isolated directory containing snapshot.json; submissions and trace land here. */
   workDir: string;
   signal: AbortSignal;
+  /** New model output or a tool call in the current turn. */
+  onProgress?: () => void;
   /** Set in verify mode: the candidate finding under verification. */
   finding?: Finding;
   /**

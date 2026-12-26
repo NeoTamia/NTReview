@@ -35,7 +35,7 @@ Le rapport JSON est envoyé sur la sortie standard ou dans le fichier indiqué p
 | `--model` | `mistral-5-0-flash` |
 | `--deep` | Désactivé. Force une seconde passe DeepSeek après une première analyse valide |
 | `--verify-model` | `zai-glm-5-3` |
-| `--review-timeout` | 360 000 ms par passe |
+| `--review-timeout` | Délai fixe par session si précisé. Par défaut, 360 000 ms d’inactivité et 600 000 ms au total |
 | `--verify-timeout` | 240 000 ms par alerte |
 | `--max-findings` | 5 alertes à vérifier |
 
@@ -311,13 +311,15 @@ Reste à savoir avant d’activer `NTREVIEW_PUBLISH=1` :
 
 Si la connexion à `vibe-acp` se ferme ou si le transport échoue, seule la session interrompue recommence, après 2 puis 10 secondes, soit trois tentatives au maximum. Chaque tentative contrôle les quotas, dispose de son propre délai et part d’un répertoire vide : les propositions de la session perdue ne sont pas reprises, mais ses tokens mesurés sont comptés. `review.sessionRetries` indique le nombre de reprises. Une annulation interrompt aussi l’attente.
 
-Une session arrêtée par `--review-timeout` ou `--verify-timeout` ferme également la connexion. Elle est signalée par `errorCode: "session_timeout"`. **Ni la session ni le job ne sont relancés**, car la review repartirait du début au même prix. Le job passe en `dead` et peut être relancé depuis le dashboard ou par un nouveau push. Les erreurs de modèle, de protocole ou de contenu ne sont pas relancées non plus : le job passe en `dead` avec une catégorie précise, par exemple `invalid_submission` ou `acp_protocol`. Une connexion perdue précise comment `vibe-acp` s’est arrêté, avec son code de sortie ou son signal, et reste une coupure ordinaire (`vibe_acp`). Si les trois tentatives perdent la connexion, la file applique sa propre politique, avec cinq tentatives au maximum par job. **Chacune reprend la review au premier lot** et consomme à nouveau les sessions déjà réussies.
+Par défaut, une session de review peut durer **10 minutes**. Elle s’arrête après **6 minutes sans activité**. Seuls les appels d’outils et les nouveaux fragments de texte ou de raisonnement de la session en cours réinitialisent ce délai. Les notifications de consommation seules ne suffisent pas. L’option `--review-timeout` remplace ces deux limites par un délai fixe en millisecondes. Chaque vérification conserve son propre délai fixe de 4 minutes, réglable avec `--verify-timeout`.
+
+Une session qui dépasse son délai ferme également la connexion. Elle est signalée par `errorCode: "session_timeout"`. **Ni la session ni le job ne sont relancés**, car la review repartirait du début au même prix. Le job passe en `dead` et peut être relancé depuis le dashboard ou par un nouveau push. Les erreurs de modèle, de protocole ou de contenu ne sont pas relancées non plus : le job passe en `dead` avec une catégorie précise, par exemple `invalid_submission` ou `acp_protocol`. Une connexion perdue précise comment `vibe-acp` s’est arrêté, avec son code de sortie ou son signal, et reste une coupure ordinaire (`vibe_acp`). Si les trois tentatives perdent la connexion, la file applique sa propre politique, avec cinq tentatives au maximum par job. **Chacune reprend la review au premier lot** et consomme à nouveau les sessions déjà réussies.
 
 Avec un plafond de tokens actif, une session coupée avant toute mesure est aussi remplacée. Sa consommation reste inconnue : la review en cours se termine, puis les autres appels soumis à ce plafond sont suspendus, comme pour toute mesure manquante.
 
 ## Durée maximale d’un job
 
-`NTREVIEW_JOB_TIMEOUT_MINUTES` borne un job du webhook, 90 minutes par défaut, de 10 à 1 440. Six sessions de review de 6 minutes et cinq vérifications de 4 minutes, les limites par défaut, font 56 minutes. Ce total ne compte ni les sessions relancées après une coupure, ni la préparation du dépôt : une review ralentie par plusieurs coupures peut atteindre la limite. À l’échéance, la session ou l’attente en cours s’arrête et le job passe en `dead` avec `review_deadline`, sans nouvel essai. Une publication commencée n’est jamais interrompue. La CLI n’a pas cette limite. Une valeur invalide bloque le démarrage.
+`NTREVIEW_JOB_TIMEOUT_MINUTES` borne un job du webhook, 90 minutes par défaut, de 10 à 1 440. Ce délai est partagé entre la préparation du dépôt, les lots, les deux passes éventuelles, les vérifications et les nouvelles tentatives. Une grosse PR peut l’atteindre même si chaque session respecte son délai. À l’échéance, la session ou l’attente en cours s’arrête et le job passe en `dead` avec `review_deadline`, sans nouvel essai. Une publication commencée n’est jamais interrompue. La CLI n’a pas cette limite. Une valeur invalide bloque le démarrage.
 
 ## Intégration continue
 

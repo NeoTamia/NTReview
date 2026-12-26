@@ -130,6 +130,7 @@ export interface OpenAcpSessionOptions {
   workDir: string;
   mode: SessionMode;
   signal: AbortSignal;
+  onProgress?: ProviderSessionRequest["onProgress"];
   command?: string;
 }
 
@@ -195,6 +196,11 @@ export async function openAcpSession(options: OpenAcpSessionOptions): Promise<Ac
   let lastUsage: SessionUsage | undefined;
   const app = client({ name: "ntreview" })
     .onNotification(methods.client.session.update, ({ params: { update, sessionId } }) => {
+      if (sessionId === activeSession && (
+        update.sessionUpdate === "tool_call" ||
+        ((update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
+          update.content.type === "text" && update.content.text.length > 0)
+      )) options.onProgress?.();
       // One prompt per session. Keep only the latest nonempty cumulative
       // notification for this session, never add it to the final delta.
       if (sessionId === activeSession && String(update.sessionUpdate) === "usage_update") {
@@ -379,6 +385,7 @@ export class VibeAcpProvider implements ReviewProvider {
       workDir: req.workDir,
       mode: req.mode,
       signal: req.signal,
+      onProgress: req.onProgress,
       command: this.options.command,
     });
     try {

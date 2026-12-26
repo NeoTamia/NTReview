@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, jest, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -73,6 +73,69 @@ describe("session retry", () => {
     expect(provider.requests).toHaveLength(1);
     expect(delays).toEqual([]);
     expect(report.review.sessionRetries).toBeUndefined();
+  });
+
+  test("an active review can finish after six minutes without being replayed", async () => {
+    jest.useFakeTimers();
+    try {
+      const provider = new FakeProvider({
+        onSession: (req) => {
+          jest.advanceTimersByTime(5 * 60_000);
+          req.onProgress?.();
+          jest.advanceTimersByTime(65_000);
+        },
+      });
+      const { report } = await run(provider);
+      expect(report.status).toBe("ok");
+      expect(provider.requests).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("a stalled review and a continuously active review have separate limits", async () => {
+    jest.useFakeTimers();
+    try {
+      for (const active of [false, true]) {
+        const provider = new FakeProvider({
+          onSession: (req) => {
+            for (let minute = 1; minute <= 10; minute++) {
+              jest.advanceTimersByTime(60_000);
+              if (req.signal.aborted) break;
+              if (active) req.onProgress?.();
+            }
+          },
+        });
+        const { report } = await run(provider);
+        expect(report.errorCode).toBe("session_timeout");
+        expect(report.error).toContain(active ? "session timeout after 600000 ms" : "session idle timeout after 360000 ms");
+        expect(provider.requests).toHaveLength(1);
+      }
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("progress cannot override a fixed limit, even if the provider returns a late result", async () => {
+    jest.useFakeTimers();
+    try {
+      const provider = new FakeProvider();
+      const { report } = await run(provider, {
+        reviewTimeoutMs: 100,
+        providerFactory: () => ({
+          id: "late",
+          async runSession(req) {
+            jest.advanceTimersByTime(75);
+            req.onProgress?.();
+            jest.advanceTimersByTime(30);
+            return { model: req.model, submissions: [], trace: [] };
+          },
+        }),
+      });
+      expect(report).toMatchObject({ status: "error", errorCode: "session_timeout", findings: [] });
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("a session killed by its own time budget is a timeout, not a lost connection", async () => {

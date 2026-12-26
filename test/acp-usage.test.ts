@@ -25,6 +25,15 @@ for await (const line of console) {
       send({method:"session/update", params:{sessionId:sid, update:{
         sessionUpdate:"usage_update", used:100, size:99999, _meta:{totalTokens, cachedTokens}}}});
     }
+    if (prompt === "progress") {
+      const notify = (sid, update) => send({method:"session/update", params:{sessionId:sid, update}});
+      const text = (value) => ({type:"text", text:value});
+      notify("other", {sessionUpdate:"agent_thought_chunk", content:text("unrelated")});
+      notify(sessionId, {sessionUpdate:"agent_message_chunk", content:text("")});
+      notify(sessionId, {sessionUpdate:"agent_thought_chunk", content:text("thinking")});
+      notify(sessionId, {sessionUpdate:"tool_call", toolCallId:"one", title:"inspect"});
+      notify(sessionId, {sessionUpdate:"agent_message_chunk", content:text("done")});
+    }
     update(sessionId, 0, 0);
     if (prompt !== "missing") {
       update(sessionId, 150, 100);
@@ -63,6 +72,23 @@ test("one measurement per turn, latest same-session fallback and allowlisted acc
     expect(snapshots[0]).toEqual({
       usagePercentage: 23, resetAt: null, paygEnabled: false, snapshotsAt: expect.any(String),
     });
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("only output and tool calls from the active ACP session renew the idle timer", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "ntreview-acp-progress-"));
+  try {
+    const command = join(workDir, "agent.ts");
+    await writeFile(command, agent, { mode: 0o700 });
+    let progress = 0;
+    await new VibeAcpProvider({ command }).runSession({
+      model: "mistral-5-0-flash", mode: "review", prompt: "progress", workDir,
+      signal: AbortSignal.timeout(3000),
+      onProgress: () => { progress++; },
+    });
+    expect(progress).toBe(3);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

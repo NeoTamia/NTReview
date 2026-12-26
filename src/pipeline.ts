@@ -330,6 +330,9 @@ function fail(report: ReviewReport, error: string, cause?: unknown, code?: Revie
 
 export const COMPLEX_CHANGE_LINES = 300;
 
+export const REVIEW_IDLE_MS = 6 * 60_000;
+export const DEFAULT_REVIEW_TIMEOUT_MS = 10 * 60_000;
+
 /** Waits before the second and third attempt of a session. */
 export const SESSION_RETRY_DELAYS_MS = [2_000, 10_000];
 
@@ -457,10 +460,22 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         runsLeft = Math.max(0, runsLeft - runs);
       };
       const timeout = AbortSignal.timeout(timeoutMs);
+      // An explicit CLI time budget remains a fixed limit. Only default
+      // review sessions can earn extra time by making progress.
+      const idle = new AbortController();
+      const timer = req.mode === "review" && options.reviewTimeoutMs === undefined
+        ? setTimeout(() => idle.abort(), REVIEW_IDLE_MS)
+        : undefined;
       const stops = [options.signal, options.deadline].filter((s) => s !== undefined);
+      const signal = AbortSignal.any([...stops, timeout, idle.signal]);
       started = true;
       try {
-        const result = await runAttempt({ ...req, workDir, signal: AbortSignal.any([...stops, timeout]) });
+        const result = await runAttempt({
+          ...req, workDir, signal,
+          onProgress: timer ? () => timer.refresh() : undefined,
+        });
+        // The provider may finish reading its result after the abort.
+        signal.throwIfAborted();
         await countRuns();
         return result;
       } catch (error) {
@@ -468,6 +483,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         // Our own signals first: they kill the child, and the provider may then
         // report anything, a closed connection most of the time.
         assertOpen();
+        if (idle.signal.aborted) throw new ReviewStoppedError("session_timeout", `session idle timeout after ${REVIEW_IDLE_MS} ms`);
         if (timeout.aborted) throw new ReviewStoppedError("session_timeout", `session timeout after ${timeoutMs} ms`);
         if (!isTransportFailure(error)) throw error;
         const delay = SESSION_RETRY_DELAYS_MS[attempt];
@@ -475,6 +491,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         report.review.sessionRetries = (report.review.sessionRetries ?? 0) + 1;
         // An abort ends the wait early; the next turn of the loop reports it.
         await sleep(delay, AbortSignal.any(stops)).catch(() => {});
+      } finally {
+        clearTimeout(timer);
       }
     }
   }
@@ -763,7 +781,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
                 head: headSha,
               }),
             },
-            options.reviewTimeoutMs ?? 360_000,
+            options.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS,
             snapshotJson,
           );
         } catch (error) {

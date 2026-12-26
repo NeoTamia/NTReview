@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { WebhookQueue } from "../src/github/queue.ts";
 import { createWebhookServer, DEFAULT_JOB_TIMEOUT_MS, jobTimeoutFromEnv } from "../src/github/server.ts";
 import { estimateTokens, metering, QuotaExceededError } from "../src/metering.ts";
-import { runReview, type RunReviewOptions } from "../src/pipeline.ts";
+import { DEFAULT_REVIEW_TIMEOUT_MS, runReview, type RunReviewOptions } from "../src/pipeline.ts";
 import { decidePlan, PlanGate, planHooks, PlanPausedError } from "../src/plan.ts";
 import { usageFromAcp, UsageMonitor, type AccountBudget, type QuotaConfig } from "../src/usage.ts";
 import { FakeProvider, LIMITS_BASE, LIMITS_HEAD, makeRepo, VALID_FINDING, type FakeBehavior } from "./helpers.ts";
@@ -197,7 +197,7 @@ describe("worker", () => {
     expect(jobTimeoutFromEnv({})).toBe(DEFAULT_JOB_TIMEOUT_MS);
     expect(jobTimeoutFromEnv({ NTREVIEW_JOB_TIMEOUT_MINUTES: "120" })).toBe(120 * 60_000);
     // Above six review sessions and five verifications at their own limits.
-    expect(DEFAULT_JOB_TIMEOUT_MS).toBeGreaterThan(6 * 360_000 + 5 * 240_000);
+    expect(DEFAULT_JOB_TIMEOUT_MS).toBeGreaterThan(6 * DEFAULT_REVIEW_TIMEOUT_MS + 5 * 240_000);
     for (const value of ["9", "1441", "1.5", "-20", "abc"]) {
       expect(() => jobTimeoutFromEnv({ NTREVIEW_JOB_TIMEOUT_MINUTES: value })).toThrow("NTREVIEW_JOB_TIMEOUT_MINUTES");
     }
