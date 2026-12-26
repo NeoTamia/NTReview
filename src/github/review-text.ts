@@ -543,8 +543,10 @@ export interface Risk {
  * Risk of merging, from the confirmed findings still present (new or reported
  * earlier): 5 Critical with a critical one, 4 High with a major one or one of
  * an older report without severity, 3 Moderate with minor ones only. Without a
- * finding, 1 Minimal up to SMALL_CHANGE_LINES changed lines and 2 Low beyond,
- * but only for a review that settled everything: otherwise it is Unknown.
+ * finding, 1 Minimal up to SMALL_CHANGE_LINES changed lines of the whole pull
+ * request and 2 Low beyond or with a compatibility risk, but only for a review
+ * that settled everything: otherwise it is Unknown. A level from findings of a
+ * partial review says so.
  */
 export function riskOf(report: ReviewReport, listed: Finding[] = []): Risk {
   const all = [...new Map([...(report.findings ?? []), ...listed].map((f) => [`${f.file}:${f.line}`, f])).values()];
@@ -556,12 +558,17 @@ export function riskOf(report: ReviewReport, listed: Finding[] = []): Risk {
     [unrated, "without severity"],
     [count("minor"), "minor"],
   ].filter(([n]) => (n as number) > 0).map(([n, name]) => `${n} ${name}`).join(", ");
-  if (count("critical")) return { level: 5, label: "Critical", why };
-  if (count("major") || unrated) return { level: 4, label: "High", why };
-  if (all.length) return { level: 3, label: "Moderate", why };
-  if (!reviewedInFull(report)) return { level: null, label: "Unknown", why: "partial review" };
-  const lines = report.review?.routing?.changedLines ?? 0;
+  const full = reviewedInFull(report);
+  const partly = full ? "" : ", partial review";
+  if (count("critical")) return { level: 5, label: "Critical", why: why + partly };
+  if (count("major") || unrated) return { level: 4, label: "High", why: why + partly };
+  if (all.length) return { level: 3, label: "Moderate", why: why + partly };
+  if (!full) return { level: null, label: "Unknown", why: "partial review" };
+  // The whole pull request, even when only a push was read.
+  const lines = report.diff?.changedLines ?? report.review?.routing?.changedLines ?? 0;
   const size = `no confirmed issue in ${plural(lines, "changed line")}`;
+  const advisory = report.compatibilityRisks?.length ?? 0;
+  if (advisory) return { level: 2, label: "Low", why: `${size}, ${plural(advisory, "compatibility risk")}` };
   return lines <= SMALL_CHANGE_LINES ? { level: 1, label: "Minimal", why: size } : { level: 2, label: "Low", why: size };
 }
 

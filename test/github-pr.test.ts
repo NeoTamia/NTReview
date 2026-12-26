@@ -307,7 +307,7 @@ describe("reviewPullRequest", () => {
     expect((await reviewPullRequest(deps, REF)).status).toBe("published");
     expect(comments).toHaveLength(1);
     const body = comments[0]!.body as string;
-    expect(body).toStartWith("**1 confirmed issue** · Risk: 4/5 High (1 without severity)\n\n- [`src/limits.ts:2`](");
+    expect(body).toStartWith("**1 confirmed issue** · Risk: 4/5 High (1 without severity, partial review)\n\n- [`src/limits.ts:2`](");
     expect(body).toContain("Rejects the last seat\n\n**Not reviewed.**");
     expect(body).toContain("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
     expect(body).toContain("- 1 file(s) deferred, every verification slot was already taken: `src/other.ts`");
@@ -692,6 +692,33 @@ describe("requested changes over successive heads", () => {
     }) as never;
     expect((await reviewPullRequest(deps, REF)).status).toBe("published");
     expect(calls.map((c) => [c.event, "comments" in c])).toEqual([["REQUEST_CHANGES", true], ["COMMENT", true]]);
+  });
+
+  test("an approval is withdrawn by a later head with a finding, a partial review or a compatibility risk", async () => {
+    // Reported by review: with requests turned off, a critical finding left the approval in force.
+    const approved = [{ id: 1, state: "APPROVED", user: { login: "ntreview[bot]" } }, { id: 2, state: "APPROVED", user: { login: "alex" } }];
+    const withdrawn = async (report: ReviewReport, setup: (h: Awaited<ReturnType<typeof harness>>) => void = () => {}) => {
+      const h = await harness({ publish: true, report, reviews: approved.map((r) => ({ ...r })) });
+      h.deps.appLogin = "ntreview[bot]";
+      setup(h);
+      await reviewPullRequest(h.deps, REF);
+      return h;
+    };
+    const finding = await withdrawn(full(cannedReport()), (h) => { h.deps.requestChanges = false; });
+    expect(finding.comments[0]).toMatchObject({ event: "COMMENT" });
+    expect(finding.dismissed).toEqual([{
+      owner: "octo", repo: "demo", pull_number: 42, review_id: 1, message: `Approval withdrawn at ${HEAD}: 1 confirmed issue.`,
+    }]);
+    const partial = await withdrawn(full(cannedReport({ findings: [], diff: { ...cannedReport().diff, deferred: ["src/other.ts"] } })));
+    expect(partial.dismissed.map((d) => [d.review_id, d.message])).toEqual([[1, `Approval withdrawn at ${HEAD}: not reviewed in full.`]]);
+    const risky = await withdrawn(full(cannedReport({ findings: [], compatibilityRisks: [cannedReport().findings[0]!] as never })));
+    expect(risky.comments[0]).toMatchObject({ event: "COMMENT" });
+    expect(risky.dismissed.map((d) => d.review_id)).toEqual([1]);
+    // A clean head reviewed in full keeps it, and a head no model read says nothing.
+    expect((await withdrawn(full(cannedReport({ findings: [] })))).dismissed).toEqual([]);
+    const unread = cannedReport({ findings: [] });
+    unread.review.passes = [];
+    expect((await withdrawn(unread)).dismissed).toEqual([]);
   });
 
   test("on the app's own pull request, a clean review comments, and a refused approval is sent as a comment", async () => {

@@ -111,7 +111,7 @@ describe("unreviewed files in the review body", () => {
   test("nothing is added when every file was read", () => {
     expect(unreviewedSection(report({}))).toBe("");
     expect(reviewBody(report({}), [{ file: "a.ts", line: 1, problem: "Bad." } as never]))
-      .toBe("**1 confirmed issue** · Risk: 4/5 High (1 without severity)\n\n- `a.ts:1`: Bad.\n\nFull review of 0 files.");
+      .toBe("**1 confirmed issue** · Risk: 4/5 High (1 without severity, partial review)\n\n- `a.ts:1`: Bad.\n\nFull review of 0 files.");
   });
 
   test("each cause has its own line, with its count", () => {
@@ -391,7 +391,7 @@ describe("review summary", () => {
   test("a realistic summary: verdict, linked list, what was not posted, unreviewed files, scope", () => {
     const body = reviewBody(full, full.findings, { repository: REPO });
     expect(body).toBe([
-      "**2 confirmed issues** · Risk: 4/5 High (2 without severity)",
+      "**2 confirmed issues** · Risk: 4/5 High (2 without severity, partial review)",
       "",
       `- [\`src/rate-limit.ts:61\`](${BLOB}/src/rate-limit.ts#L61): retryAfterMs returns seconds, not milliseconds.`,
       `- [\`src/duration.ts:21\`](${BLOB}/src/duration.ts#L21): parseDuration accepts "1h30" and drops the 30.`,
@@ -421,8 +421,8 @@ describe("review summary", () => {
   });
 
   test("findings posted on an earlier head are counted, not listed", () => {
-    expect(reviewBody(full, [second], { repository: REPO })).toStartWith("**1 new confirmed issue** (1 reported earlier) · Risk: 4/5 High (2 without severity)\n");
-    expect(reviewBody(full, [], { repository: REPO })).toStartWith("**No new confirmed issue** (2 reported earlier) · Risk: 4/5 High (2 without severity)\n");
+    expect(reviewBody(full, [second], { repository: REPO })).toStartWith("**1 new confirmed issue** (1 reported earlier) · Risk: 4/5 High (2 without severity, partial review)\n");
+    expect(reviewBody(full, [], { repository: REPO })).toStartWith("**No new confirmed issue** (2 reported earlier) · Risk: 4/5 High (2 without severity, partial review)\n");
   });
 
   test("a deep review says so", () => {
@@ -818,9 +818,16 @@ describe("severity and risk", () => {
   test("the summary lists the severity and gives the risk of the findings still present, from 1 to 5", () => {
     const base = report({});
     const at = (severity?: "critical" | "major" | "minor", line = 61) => ({ ...realistic, line, ...(severity ? { severity } : {}) });
-    const of = (...findings: ReturnType<typeof at>[]) => riskOf({ ...base, findings } as ReviewReport);
+    // A review that read and settled everything, so that the level says no more.
+    const settled = {
+      ...base, review: { ...base.review, passes: [{ model: "m" }], droppedByCap: 0, routing: {} },
+      verification: { verdicts: [], errors: [] },
+    } as unknown as ReviewReport;
+    const of = (...findings: ReturnType<typeof at>[]) => riskOf({ ...settled, findings } as ReviewReport);
     // No finding: a level only for a review that read and settled everything.
-    expect(of()).toEqual({ level: null, label: "Unknown", why: "partial review" });
+    expect(riskOf({ ...base, findings: [] } as ReviewReport)).toEqual({ level: null, label: "Unknown", why: "partial review" });
+    // Findings of a partial review keep their level and say the review was partial.
+    expect(riskOf({ ...base, findings: [at("minor")] } as ReviewReport).why).toBe("1 minor, partial review");
     const full = (extra: Record<string, unknown> = {}, changedLines = 42) => riskOf({
       ...base, findings: [], review: { ...base.review, passes: [{ model: "m" }], droppedByCap: 0, routing: { changedLines } },
       verification: { verdicts: [], errors: [] }, ...extra,
@@ -830,13 +837,21 @@ describe("severity and risk", () => {
     expect(full({ verification: { verdicts: [{ verdict: "unverified" }], errors: [] } }).level).toBeNull();
     expect(full({ diff: { ...base.diff, deferred: ["a.ts"] } }).level).toBeNull();
     expect(full({ diff: { ...base.diff, omitted: ["bun.lock"] } }).level).toBe(1);
+    // The size is the whole pull request's, even when an incremental review read one push.
+    expect(full({ diff: { ...base.diff, changedLines: 5000 } }, 10)).toEqual({
+      level: 2, label: "Low", why: "no confirmed issue in 5000 changed lines",
+    });
+    // A compatibility risk is no confirmed issue, but not a minimal risk either.
+    expect(full({ compatibilityRisks: [realistic] })).toEqual({
+      level: 2, label: "Low", why: "no confirmed issue in 42 changed lines, 1 compatibility risk",
+    });
     expect(of(at("minor", 1), at("minor", 2))).toEqual({ level: 3, label: "Moderate", why: "2 minor" });
     expect(of(at("minor", 1), at("major", 2))).toEqual({ level: 4, label: "High", why: "1 major, 1 minor" });
     expect(of(at("minor", 1), at(undefined, 2)).level).toBe(4);
     expect(of(at("major", 1), at("critical", 2))).toEqual({ level: 5, label: "Critical", why: "1 critical, 1 major" });
     // A finding both in the report and listed counts once.
-    expect(riskOf({ ...base, findings: [at("minor")] } as ReviewReport, [at("minor")]).why).toBe("1 minor");
-    const body = reviewBody({ ...base, findings: [at("minor")] } as ReviewReport, [at("minor")]);
+    expect(riskOf({ ...settled, findings: [at("minor")] } as ReviewReport, [at("minor")]).why).toBe("1 minor");
+    const body = reviewBody({ ...settled, findings: [at("minor")] } as ReviewReport, [at("minor")]);
     expect(body).toStartWith("**1 confirmed issue** · Risk: 3/5 Moderate (1 minor)\n\n- **Minor** `src/rate-limit.ts:61`: retryAfterMs");
     expect(riskText({ level: null, label: "Unknown", why: "partial review" })).toBe("Risk: Unknown (partial review)");
   });

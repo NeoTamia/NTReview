@@ -162,6 +162,27 @@ async function latestVerdict(github: Octokit, target: Target, login: string): Pr
 }
 
 /**
+ * Withdraw the app's approvals of a pull request: a later head has a confirmed
+ * finding or was not settled in full. A failure is left for the next review.
+ */
+async function dismissApprovals(github: Octokit, target: Target, login: string, head: string, why: string): Promise<void> {
+  let ids: number[];
+  try {
+    const reviews = await github.paginate(github.pulls.listReviews, { ...target, per_page: 100 });
+    ids = reviews.filter((r) => r.state === "APPROVED" && r.user?.login === login).map((r) => r.id);
+  } catch {
+    return;
+  }
+  for (const review_id of ids) {
+    try {
+      await github.pulls.dismissReview({ ...target, review_id, message: `Approval withdrawn at ${head}: ${why}.` });
+    } catch {
+      // Retried by the next review of the pull request.
+    }
+  }
+}
+
+/**
  * Dismiss the requests for changes of the app on a pull request. A failure is
  * left for the next review: it changes nothing posted.
  */
@@ -333,7 +354,9 @@ export async function reviewPullRequest(
   // reviewer would. Without anything else to post, a short review approves
   // again when the app's latest verdict is not an approval (changes requested
   // earlier, approval dismissed by a push). Never on the app's own pull request.
-  const approving = deps.approve !== false && !own && report.findings.length === 0 && reviewedInFull(report);
+  // A compatibility risk is advisory, yet not something to approve.
+  const approving = deps.approve !== false && !own && report.findings.length === 0 && reviewedInFull(report) &&
+    !(report.compatibilityRisks?.length);
   let reapprove = false;
   if (deps.publish && approving && fresh.length === 0 && !notice && !uncertain && deps.appLogin) {
     const latest = await latestVerdict(github, target, deps.appLogin);
@@ -428,6 +451,17 @@ export async function reviewPullRequest(
   // call must not hold the pending publication.
   if (deps.publish && deps.appLogin && report.findings.length === 0 && reviewedInFull(report)) {
     await dismissChangeRequests(github, target, deps.appLogin, headSha);
+  }
+  // An approval of an earlier head no longer holds when this one has a
+  // confirmed finding or was not settled in full: GitHub would keep counting
+  // it, with or without a request for changes. A head no model read (deleted
+  // or ignored files only) says nothing either way.
+  const unsettled = report.findings.length > 0 || !reviewedInFull(report) || (report.compatibilityRisks?.length ?? 0) > 0;
+  if (deps.publish && deps.appLogin && unsettled && report.review.passes.length > 0) {
+    const why = report.findings.length
+      ? `${report.findings.length} confirmed issue${report.findings.length === 1 ? "" : "s"}`
+      : report.compatibilityRisks?.length ? "compatibility risk to check" : "not reviewed in full";
+    await dismissApprovals(github, target, deps.appLogin, headSha, why);
   }
   if (!deps.publish) {
     return { status: "dry-run", report };
