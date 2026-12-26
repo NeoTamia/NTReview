@@ -52,6 +52,8 @@ export interface GitHubReviewDeps {
   appLogin?: string;
   /** Request changes while confirmed findings remain; otherwise every review is a comment. */
   requestChanges?: boolean;
+  /** Approve a pull request reviewed in full with no confirmed issue left. */
+  approve?: boolean;
   /**
    * Throws when the queued job was cancelled meanwhile. Checked after the
    * review and before any publication or dedup-state write.
@@ -137,6 +139,23 @@ async function changeRequests(github: Octokit, target: Target, login: string): P
   try {
     const reviews = await github.paginate(github.pulls.listReviews, { ...target, per_page: 100 });
     return reviews.filter((r) => r.state === "CHANGES_REQUESTED" && r.user?.login === login).map((r) => r.id);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * State of the app's latest approval or request for changes on a pull request
+ * (a comment changes neither), "NONE" without one, or null when GitHub cannot
+ * list them.
+ */
+async function latestVerdict(github: Octokit, target: Target, login: string): Promise<string | null> {
+  try {
+    const reviews = await github.paginate(github.pulls.listReviews, { ...target, per_page: 100 });
+    const verdicts = reviews.filter((r) =>
+      r.user?.login === login && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)
+    );
+    return verdicts.at(-1)?.state ?? "NONE";
   } catch {
     return null;
   }
@@ -310,9 +329,19 @@ export async function reviewPullRequest(
   if (deps.publish && blocking && fresh.length === 0 && !notice && !uncertain && deps.appLogin) {
     reissue = (await changeRequests(github, target, deps.appLogin))?.length === 0;
   }
+  // Nothing confirmed at a head reviewed in full: the review approves, like a
+  // reviewer would. Without anything else to post, a short review approves
+  // again when the app's latest verdict is not an approval (changes requested
+  // earlier, approval dismissed by a push). Never on the app's own pull request.
+  const approving = deps.approve !== false && !own && report.findings.length === 0 && reviewedInFull(report);
+  let reapprove = false;
+  if (deps.publish && approving && fresh.length === 0 && !notice && !uncertain && deps.appLogin) {
+    const latest = await latestVerdict(github, target, deps.appLogin);
+    reapprove = latest !== null && latest !== "APPROVED";
+  }
   let inline = fresh.length > 0;
-  let event: "REQUEST_CHANGES" | "COMMENT" = blocking ? "REQUEST_CHANGES" : "COMMENT";
-  if (deps.publish && (fresh.length > 0 || notice || reissue)) {
+  let event: "REQUEST_CHANGES" | "APPROVE" | "COMMENT" = blocking ? "REQUEST_CHANGES" : approving ? "APPROVE" : "COMMENT";
+  if (deps.publish && (fresh.length > 0 || notice || reissue || reapprove)) {
     // Persist the intent to publish BEFORE the API call. If the process
     // crashes here, recovery will not blindly repost.
     deps.beforePublish?.(headSha, baseSha);
@@ -347,11 +376,11 @@ export async function reviewPullRequest(
         // GitHub validates a review as a whole: after a 422, nothing was
         // posted. The usual cause is an inline comment GitHub cannot place, so
         // the findings are sent once more in the body, without inline comment.
-        // GitHub refuses a request for changes on the app's own pull request:
-        // the review is sent once more as a comment, and that is the only case
-        // of a third call.
+        // GitHub refuses a request for changes or an approval on the app's own
+        // pull request: the review is sent once more as a comment, and that is
+        // the only case of a third call.
         const own = (e: unknown) =>
-          httpStatus(e) === 422 && event === "REQUEST_CHANGES" && /own pull request/i.test(String((e as Error)?.message));
+          httpStatus(e) === 422 && event !== "COMMENT" && /own pull request/i.test(String((e as Error)?.message));
         if (own(error)) {
           event = "COMMENT";
         } else {
@@ -403,7 +432,7 @@ export async function reviewPullRequest(
   if (!deps.publish) {
     return { status: "dry-run", report };
   }
-  if (notice || reissue) {
+  if (notice || reissue || reapprove) {
     return { status: "published", reason: "no new confirmed finding", report, comments: [] };
   }
   if (!fresh.length) return { status: "ok", reason: "no confirmed finding to publish", report };

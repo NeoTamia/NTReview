@@ -528,17 +528,46 @@ export function reviewedInFull(report: ReviewReport): boolean {
     !(report.verification?.verdicts ?? []).some((v) => v.verdict === "unverified");
 }
 
+/** Changed lines up to which a pull request with no confirmed issue is level 1. */
+export const SMALL_CHANGE_LINES = 200;
+
+/** Risk of merging, on a scale of 1 to 5, or null when the review was partial. */
+export interface Risk {
+  level: 1 | 2 | 3 | 4 | 5 | null;
+  label: "Minimal" | "Low" | "Moderate" | "High" | "Critical" | "Unknown";
+  /** Short justification, from counts only: never model text. */
+  why: string;
+}
+
 /**
  * Risk of merging, from the confirmed findings still present (new or reported
- * earlier): High with a critical one, Moderate with a major one or one of an
- * older report without severity, Low otherwise. Without a finding, a review
- * that did not settle everything cannot say the risk is low.
+ * earlier): 5 Critical with a critical one, 4 High with a major one or one of
+ * an older report without severity, 3 Moderate with minor ones only. Without a
+ * finding, 1 Minimal up to SMALL_CHANGE_LINES changed lines and 2 Low beyond,
+ * but only for a review that settled everything: otherwise it is Unknown.
  */
-export function riskOf(report: ReviewReport, listed: Finding[] = []): "High" | "Moderate" | "Low" | "Unknown" {
-  const all = [...(report.findings ?? []), ...listed];
-  if (all.some((f) => f.severity === "critical")) return "High";
-  if (all.some((f) => f.severity !== "minor")) return "Moderate";
-  return all.length || reviewedInFull(report) ? "Low" : "Unknown";
+export function riskOf(report: ReviewReport, listed: Finding[] = []): Risk {
+  const all = [...new Map([...(report.findings ?? []), ...listed].map((f) => [`${f.file}:${f.line}`, f])).values()];
+  const count = (severity: Severity) => all.filter((f) => f.severity === severity).length;
+  const unrated = all.filter((f) => !f.severity || !Object.hasOwn(SEVERITY_LABEL, f.severity)).length;
+  const why = [
+    [count("critical"), "critical"],
+    [count("major"), "major"],
+    [unrated, "without severity"],
+    [count("minor"), "minor"],
+  ].filter(([n]) => (n as number) > 0).map(([n, name]) => `${n} ${name}`).join(", ");
+  if (count("critical")) return { level: 5, label: "Critical", why };
+  if (count("major") || unrated) return { level: 4, label: "High", why };
+  if (all.length) return { level: 3, label: "Moderate", why };
+  if (!reviewedInFull(report)) return { level: null, label: "Unknown", why: "partial review" };
+  const lines = report.review?.routing?.changedLines ?? 0;
+  const size = `no confirmed issue in ${plural(lines, "changed line")}`;
+  return lines <= SMALL_CHANGE_LINES ? { level: 1, label: "Minimal", why: size } : { level: 2, label: "Low", why: size };
+}
+
+/** "Risk: 4/5 High (1 major)", or "Risk: Unknown (partial review)". */
+export function riskText(risk: Risk): string {
+  return risk.level === null ? `Risk: ${risk.label} (${risk.why})` : `Risk: ${risk.level}/5 ${risk.label} (${risk.why})`;
 }
 
 /** First line of the body: how many issues this review posts, and the risk. */
@@ -547,8 +576,7 @@ function verdictLine(report: ReviewReport, findings: Finding[]): string {
   const posted = (report.findings ?? []).filter((f) => !shown.has(`${f.file}:${f.line}`)).length;
   const fresh = posted ? "new confirmed issue" : "confirmed issue";
   const count = findings.length ? `**${plural(findings.length, fresh)}**` : `**No ${fresh}**`;
-  const level = riskOf(report, findings);
-  const risk = `Risk: ${level}${level === "Unknown" ? " (partial review)" : ""}`;
+  const risk = riskText(riskOf(report, findings));
   return posted ? `${count} (${posted} reported earlier) · ${risk}` : `${count} · ${risk}`;
 }
 

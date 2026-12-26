@@ -69,6 +69,7 @@ Chaque passe dispose de son propre budget. Une analyse approfondie peut donc mob
 | `NTREVIEW_WEBHOOK_SECRET` | Secret partagé du webhook, obligatoire |
 | `NTREVIEW_GITHUB_APP_ID` | Identifiant de l’application, obligatoire |
 | `NTREVIEW_REQUEST_CHANGES` | `0` pour ne jamais demander de modifications, activé par défaut |
+| `NTREVIEW_APPROVE` | `0` pour ne jamais approuver une PR sans alerte confirmée, activé par défaut |
 | `NTREVIEW_GITHUB_APP_SLUG` | Nom de l’application mentionné par les [commandes](#commandes-facultatives-ntreview-et-review), `ntreview` par défaut |
 | `NTREVIEW_GITHUB_PRIVATE_KEY_PATH` | Chemin du fichier PEM, ou contenu dans `NTREVIEW_GITHUB_PRIVATE_KEY` |
 | `NTREVIEW_HOST` et `NTREVIEW_PORT` | Écoute sur `127.0.0.1:8787` par défaut |
@@ -116,7 +117,7 @@ Reproduced: `retryAfterMs(4, 0)` returns 2, so the wait is 2000 ms.
 Le texte de la review résume l’analyse, en une vingtaine de lignes pour une review courante :
 
 ```markdown
-**3 confirmed issues** · Risk: Moderate
+**3 confirmed issues** · Risk: 4/5 High (2 major, 1 minor)
 
 - **Major** [`src/rate-limit.ts:61`](https://github.com/…/blob/<sha>/src/rate-limit.ts#L61): retryAfterMs returns seconds, not milliseconds.
 - …
@@ -128,7 +129,7 @@ Not posted: 1 rejected by verification, 1 set aside as invalid.
 Full review of 4 files at [`37ef90a`](https://github.com/…/commit/<sha>), by `mistral-5-0-flash`, verified by `zai-glm-5-3`.
 ```
 
-- D’abord le verdict : le nombre d’alertes confirmées, ou `No confirmed issue`, celui des alertes déjà publiées sur une révision précédente, et le risque de fusion. Il vaut `High` avec une alerte `critical` encore présente, `Moderate` avec une alerte `major` ou sans gravité (rapport antérieur au champ), `Low` sinon. Sans alerte, il ne vaut `Low` que pour une review complète, et `Unknown (partial review)` quand un fichier a été reporté, qu’une candidate est restée invérifiée ou au-delà du plafond, qu’une vérification a échoué ou qu’une seconde passe prévue a été sautée.
+- D’abord le verdict : le nombre d’alertes confirmées, ou `No confirmed issue`, celui des alertes déjà publiées sur une révision précédente, et le risque de fusion sur une échelle de 1 à 5, suivi de sa justification (nombres d’alertes par gravité, ou lignes modifiées). Il vaut `5/5 Critical` avec une alerte `critical` encore présente, `4/5 High` avec une alerte `major` ou sans gravité (rapport antérieur au champ), `3/5 Moderate` avec des alertes `minor` seulement. Sans alerte, il vaut `1/5 Minimal` jusqu’à 200 lignes modifiées et `2/5 Low` au-delà, mais seulement pour une review complète : il vaut `Unknown (partial review)` quand un fichier a été reporté, qu’une candidate est restée invérifiée ou au-delà du plafond, qu’une vérification a échoué ou qu’une seconde passe prévue a été sautée.
 - Puis dix alertes au plus, suivies de `and N more` : la gravité, `fichier:ligne`, lié à la ligne dans la révision relue, et le titre.
 - Une ligne compte ce qui n’est pas publié, quand ce n’est pas nul : rejets de la vérification, vérifications impossibles, risques de compatibilité, soumissions écartées (`review.invalid`) et candidates au-delà du plafond de vérification.
 - Enfin les fichiers non relus et la portée : review complète, incrémentale (avec le nombre de fichiers inchangés repris de la révision précédente) ou approfondie, nombre de fichiers, révision et modèles. Le modèle de vérification n’est nommé que si au moins une candidate a été vérifiée.
@@ -137,6 +138,8 @@ Full review of 4 files at [`37ef90a`](https://github.com/…/commit/<sha>), by `
 Tant qu’une alerte confirmée reste présente, nouvelle ou déjà publiée, la review demande des modifications (`REQUEST_CHANGES`). Sinon elle reste un commentaire. Si l’alerte revient sur une ligne déjà commentée alors que l’application n’a plus de demande en cours, une review courte la demande à nouveau. Sur une PR ouverte par l’application elle-même, que GitHub refuse de bloquer, la review est publiée en commentaire.
 
 Quand une review complète (même définition que pour le risque) ne trouve plus aucune alerte confirmée, NTReview écarte (`dismiss`) toutes ses demandes de modifications sur la PR, avec le message `No confirmed issue remains at <sha>.`. Il reconnaît les siennes à l’identité de l’application, lue auprès de GitHub (`GET /app`), jamais au nom configuré. Sur une branche protégée, GitHub peut réserver cette action aux administrateurs : la demande reste alors en place et l’échec n’arrête pas la review. Une demande écartée à la main revient au push suivant si l’alerte est toujours confirmée : pour un faux positif, corrigez le code ou désactivez la demande. `NTREVIEW_REQUEST_CHANGES=0` publie toujours de simples commentaires.
+
+Une review complète sans aucune alerte confirmée approuve la PR (`APPROVE`), comme un relecteur. Sans autre chose à publier, une review courte approuve à nouveau quand le dernier verdict de l’application n’est pas une approbation : modifications demandées plus tôt, ou approbation écartée par un push. Tant que l’approbation tient, un push propre ne publie rien. Une review partielle (risque `Unknown`) et une PR ouverte par l’application elle-même ne sont jamais approuvées. Sur une branche protégée qui exige une approbation, celle de NTReview peut suffire à débloquer la fusion : `NTREVIEW_APPROVE=0` publie alors un simple commentaire à la place.
 
 Ces règles d’écriture s’inspirent du skill [i-have-adhd](https://github.com/ayghri/i-have-adhd) d’Ayoub Ghriss, sous licence MIT : le défaut et l’action d’abord, ni préambule ni rappel de ce que le diff montre déjà, un exemple concret, la correction en code, un ton factuel. Elles sont adaptées aux alertes de review, sans reprendre le texte du skill.
 

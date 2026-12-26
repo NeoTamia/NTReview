@@ -46,6 +46,8 @@ export interface WebhookConfig {
   appSlug?: string;
   /** Request changes while confirmed findings remain (default), or only comment. */
   requestChanges?: boolean;
+  /** Approve a pull request reviewed in full with no confirmed issue (default). */
+  approve?: boolean;
   /** Runner of sandboxed verifier scripts (src/sandbox.ts), when set up. */
   runner?: { socket: string; token: string };
   privateKeyPem: string;
@@ -179,6 +181,7 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
     appId,
     appSlug,
     requestChanges: env.NTREVIEW_REQUEST_CHANGES !== "0",
+    approve: env.NTREVIEW_APPROVE !== "0",
     ...(await runnerFromEnv(env)),
     privateKeyPem,
     cacheDir,
@@ -325,6 +328,7 @@ async function defaultHandleJob(
       // with new requests turned off.
       ...(effectivePublish ? { appLogin: await appLogin(config.appId, config.privateKeyPem) } : {}),
       requestChanges: config.requestChanges !== false,
+      approve: config.approve !== false,
       reviewOptions: {
         model: config.model,
         verifyModel: config.verifyModel,
