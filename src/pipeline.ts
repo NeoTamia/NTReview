@@ -145,6 +145,8 @@ export interface ReviewReport {
     omitted?: string[];
     /** Files of batches not started because every verification slot was taken. */
     deferred?: string[];
+    /** Changed lines of the whole pull request, as counted for the routing, even when incremental. */
+    changedLines?: number;
   };
   snapshot: {
     files: number;
@@ -555,6 +557,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     };
     const routing = report.review.routing;
     routing.changedLines = reviewSize(parsed.changes);
+    report.diff.changedLines = routing.changedLines;
     routing.threshold = threshold;
     if (parsed.files.length === 0) return report; // empty diff or only deleted files
 
