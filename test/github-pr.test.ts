@@ -111,7 +111,7 @@ async function harness(
       createReview: async (params: Record<string, unknown>) => {
         if (overrides.commentError) throw overrides.commentError;
         comments.push(params);
-        const state = params.event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "COMMENTED";
+        const state = params.event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : params.event === "APPROVE" ? "APPROVED" : "COMMENTED";
         onGitHub.push({ id: 100 + onGitHub.length, state, user: { login: "ntreview[bot]" } });
         return { data: {} };
       },
@@ -307,7 +307,7 @@ describe("reviewPullRequest", () => {
     expect((await reviewPullRequest(deps, REF)).status).toBe("published");
     expect(comments).toHaveLength(1);
     const body = comments[0]!.body as string;
-    expect(body).toStartWith("**1 confirmed issue** · Risk: Moderate\n\n- [`src/limits.ts:2`](");
+    expect(body).toStartWith("**1 confirmed issue** · Risk: 4/5 High (1 without severity)\n\n- [`src/limits.ts:2`](");
     expect(body).toContain("Rejects the last seat\n\n**Not reviewed.**");
     expect(body).toContain("- 1 lock file(s) left out of an oversized diff: `bun.lock`");
     expect(body).toContain("- 1 file(s) deferred, every verification slot was already taken: `src/other.ts`");
@@ -537,10 +537,21 @@ describe("requested changes", () => {
     off.deps.requestChanges = false;
     await reviewPullRequest(off.deps, REF);
     expect(off.comments[0]).toMatchObject({ event: "COMMENT" });
-    // No confirmed finding: a comment.
+    // No confirmed finding at a head reviewed in full: an approval, unless turned off.
     const clean = await harness({ publish: true, report: cannedReport({ findings: [] }) });
     await reviewPullRequest(clean.deps, REF);
-    expect(clean.comments[0]).toMatchObject({ event: "COMMENT" });
+    expect(clean.comments[0]).toMatchObject({ event: "APPROVE" });
+    const noApproval = await harness({ publish: true, report: cannedReport({ findings: [] }) });
+    noApproval.deps.approve = false;
+    await reviewPullRequest(noApproval.deps, REF);
+    expect(noApproval.comments[0]).toMatchObject({ event: "COMMENT" });
+    // A partial review never approves.
+    const partial = await harness({
+      publish: true,
+      report: cannedReport({ findings: [], diff: { ...cannedReport().diff, deferred: ["src/other.ts"] } }),
+    });
+    await reviewPullRequest(partial.deps, REF);
+    expect(partial.comments[0]).toMatchObject({ event: "COMMENT" });
   });
 
   test("once no confirmed finding remains, every change request of the app is dismissed", async () => {
@@ -604,19 +615,24 @@ describe("requested changes over successive heads", () => {
     expect((await at(h, data, HEAD)).status).toBe("published");
     expect(h.comments[0]).toMatchObject({ event: "REQUEST_CHANGES" });
 
-    // Head B, read in full, confirms nothing: the request is dismissed.
+    // Head B, read in full, confirms nothing: a short review approves, the request is dismissed.
     report.findings = [];
-    expect((await at(h, data, "b".repeat(40))).status).toBe("ok");
+    expect((await at(h, data, "b".repeat(40))).status).toBe("published");
+    expect(h.comments[1]).toMatchObject({ event: "APPROVE" });
+    expect(h.comments[1]).not.toHaveProperty("comments");
     expect(h.dismissed).toHaveLength(1);
+    // While that approval holds, another clean head posts nothing.
+    expect((await at(h, data, "e".repeat(40))).status).toBe("ok");
+    expect(h.comments).toHaveLength(2);
 
     // Head C confirms the finding again on its posted line: no inline comment, changes asked again.
     report.findings = [finding];
     expect(await at(h, data, "c".repeat(40))).toMatchObject({ status: "published", comments: [] });
-    expect(h.comments[1]).toMatchObject({ event: "REQUEST_CHANGES" });
-    expect(h.comments[1]).not.toHaveProperty("comments");
+    expect(h.comments[2]).toMatchObject({ event: "REQUEST_CHANGES" });
+    expect(h.comments[2]).not.toHaveProperty("comments");
     // While that request holds, a head with the same finding posts nothing.
     expect((await at(h, data, "d".repeat(40))).status).toBe("ok");
-    expect(h.comments).toHaveLength(2);
+    expect(h.comments).toHaveLength(3);
   });
 
   test("a head not read or settled in full dismisses nothing and says the risk is unknown", async () => {
@@ -676,6 +692,25 @@ describe("requested changes over successive heads", () => {
     }) as never;
     expect((await reviewPullRequest(deps, REF)).status).toBe("published");
     expect(calls.map((c) => [c.event, "comments" in c])).toEqual([["REQUEST_CHANGES", true], ["COMMENT", true]]);
+  });
+
+  test("on the app's own pull request, a clean review comments, and a refused approval is sent as a comment", async () => {
+    const data = { ...prData(), user: { login: "ntreview[bot]" } };
+    const mine = await harness({ publish: true, prData: data, report: full(cannedReport({ findings: [] })) });
+    mine.deps.appLogin = "ntreview[bot]";
+    await at(mine, data, HEAD);
+    expect(mine.comments[0]).toMatchObject({ event: "COMMENT" });
+    // Without the app's identity, GitHub's refusal is the only sign.
+    const own = Object.assign(new Error("Unprocessable Entity: Review Can not approve your own pull request"), { status: 422 });
+    const { deps } = await harness({ publish: true, report: full(cannedReport({ findings: [] })) });
+    const calls: Record<string, unknown>[] = [];
+    deps.octokit.pulls.createReview = (async (params: Record<string, unknown>) => {
+      calls.push(params);
+      if (params.event === "APPROVE") throw own;
+      return { data: {} };
+    }) as never;
+    expect((await reviewPullRequest(deps, REF)).status).toBe("published");
+    expect(calls.map((c) => c.event)).toEqual(["APPROVE", "COMMENT"]);
   });
 });
 
