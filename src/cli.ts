@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { configFromEnv, createWebhookServer } from "./github/server.ts";
 import { metering } from "./metering.ts";
 import { quotaConfigFromEnv, UsageMonitor } from "./usage.ts";
-import { runReview, type ReviewReport, type RunReviewOptions } from "./pipeline.ts";
+import { DEFAULT_REVIEW_TIMEOUT_MS, REVIEW_IDLE_MS, runReview, type ReviewReport, type RunReviewOptions } from "./pipeline.ts";
 import type { ReviewProvider, SessionMode } from "./provider.ts";
 import { createDashboardServer } from "./dashboard/server.ts";
 import { defaultDataDir, DashboardStore } from "./dashboard/store.ts";
@@ -47,7 +47,7 @@ Review options:
   --model ALIAS         primary model (default: mistral-5-0-flash)
   --deep                request an independent DeepSeek pass even on small changes
   --verify-model ALIAS  verification model (default: zai-glm-5-3)
-  --review-timeout MS   review session budget (default: 360000)
+  --review-timeout MS   fixed review limit (default: ${REVIEW_IDLE_MS} idle, ${DEFAULT_REVIEW_TIMEOUT_MS} max)
   --verify-timeout MS   per-finding verification budget (default: 240000)
   --max-findings N      maximum candidates to verify (default: 5)
   --config-rev REV      trusted revision holding .ntreview.yml (default: --base)
