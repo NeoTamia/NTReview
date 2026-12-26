@@ -10,6 +10,7 @@ import { configFromEnv, createWebhookServer, publishesTo, type WebhookConfig } f
 import { WebhookQueue } from "../src/github/queue.ts";
 import {
   commandOf,
+  DEFAULT_APP_SLUG,
   parseCommentCommand,
   parsePullRequestEvent,
   verifySignature,
@@ -296,6 +297,19 @@ test("a comment that is only a command mentioning the app, or /review, asks for 
     .not.toHaveProperty("requestedAt");
   expect(commandOf("@my-reviewer review", "my-reviewer")).toBe("rerun");
   expect(commandOf("@ntreview review", "my-reviewer")).toBeNull();
+});
+
+test("the owner of the repository can be mentioned with a verb, since GitHub links it", () => {
+  for (const [body, command] of [
+    ["@neotamia review", "rerun"], ["@NeoTamia  deep", "deep"], ["@neotamia review deep", "deep"],
+    ["@neotamia", null], ["hi @neotamia review", null], ["@neotamia please review", null], ["@other review", null],
+  ] as const) {
+    expect(commandOf(body, DEFAULT_APP_SLUG, "NeoTamia")).toBe(command);
+    const payload = { ...deepPayload, repository: { full_name: "NeoTamia/NTSchema" } };
+    expect(parseCommentCommand({ ...payload, comment: { ...deepPayload.comment, body } })?.action ?? null).toBe(command);
+  }
+  // Another owner's name is not a command.
+  expect(parseCommentCommand({ ...deepPayload, comment: { ...deepPayload.comment, body: "@neotamia review" } })).toBeNull();
 });
 
 test("the runner is set by its socket and token file together", async () => {

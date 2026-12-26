@@ -81,12 +81,20 @@ export const DEFAULT_APP_SLUG = "ntreview";
 /**
  * The command a whole comment holds, case and spacing aside: "/review deep",
  * "@ntreview deep" or "@ntreview review deep" for a deep review, "/review",
- * "@ntreview" or "@ntreview review" for a new review. Null otherwise.
+ * "@ntreview" or "@ntreview review" for a new review. The owner of the
+ * repository works too, as "@neotamia review" or "@neotamia deep": GitHub links
+ * an existing account, never a bare app name. It needs the verb, so that a
+ * comment mentioning only the organization runs nothing. Null otherwise.
  */
-export function commandOf(body: string, slug = DEFAULT_APP_SLUG): "deep" | "rerun" | null {
+export function commandOf(body: string, slug = DEFAULT_APP_SLUG, owner?: string): "deep" | "rerun" | null {
   let text = body.trim().replace(/\s+/g, " ").toLowerCase();
   const mention = `@${slug.toLowerCase()}`;
   text = text.replace(new RegExp(`^${mention}\\[bot\\]`), mention);
+  const org = owner ? `@${owner.toLowerCase()}` : undefined;
+  if (org && org !== mention) {
+    if (text === `${org} deep` || text === `${org} review deep`) return "deep";
+    if (text === `${org} review`) return "rerun";
+  }
   if (text === "/review deep" || text === `${mention} deep` || text === `${mention} review deep`) return "deep";
   if (text === "/review" || text === mention || text === `${mention} review`) return "rerun";
   return null;
@@ -102,11 +110,13 @@ export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): 
     user?: { login?: unknown; type?: unknown };
   };
   const requester = comment?.user?.login;
+  const fullName = (record.repository as { full_name?: unknown })?.full_name;
+  const owner = typeof fullName === "string" ? fullName.split("/")[0] : undefined;
   if (
     record.action !== "created" ||
     !issue?.pull_request ||
     typeof comment?.body !== "string" ||
-    !commandOf(comment.body, slug) ||
+    !commandOf(comment.body, slug, owner) ||
     comment.user?.type !== "User" ||
     typeof requester !== "string" ||
     !requester
@@ -115,6 +125,6 @@ export function parseCommentCommand(payload: unknown, slug = DEFAULT_APP_SLUG): 
   const ref = target(record, issue.number);
   const written = typeof comment.created_at === "string" ? Date.parse(comment.created_at) : NaN;
   return ref
-    ? { ...ref, action: commandOf(comment.body, slug)!, requester, ...(Number.isFinite(written) ? { requestedAt: written } : {}) }
+    ? { ...ref, action: commandOf(comment.body, slug, owner)!, requester, ...(Number.isFinite(written) ? { requestedAt: written } : {}) }
     : null;
 }
