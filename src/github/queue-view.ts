@@ -16,7 +16,7 @@ export interface JobView {
   id: number;
   repo: string | null;
   number: number | null;
-  action: "opened" | "synchronize" | "ready_for_review" | "deep" | "rerun" | null;
+  action: "opened" | "synchronize" | "ready_for_review" | "deep" | "rerun" | "feedback" | null;
   headSha: string | null;
   publish: boolean;
   status: JobStatus;
@@ -46,7 +46,7 @@ export interface QueueView {
 }
 
 const STATUSES: JobStatus[] = ["pending", "running", "publishing", "done", "dead", "quota_wait", "cancelled"];
-const ACTIONS = new Set(["opened", "synchronize", "ready_for_review", "deep", "rerun"]);
+const ACTIONS = new Set(["opened", "synchronize", "ready_for_review", "deep", "rerun", "feedback"]);
 const LABEL = /^[a-z0-9_:.-]{1,64}$/;
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 
@@ -163,5 +163,20 @@ export function readJobState(path: string, id: number): { status: JobStatus; pub
     return { status: row.status, published: row.publication_key !== null || row.status === "publishing" };
   } finally {
     db.close();
+  }
+}
+
+/** Dashboard totals contain no review text, user identities or raw payloads. */
+export function discussionStats(path: string | null) {
+  if (!path || !existsSync(path)) return null;
+  let db: Database | undefined;
+  try {
+    db = new Database(path, { readonly: true });
+    return db.query(`SELECT count(*) AS threads, coalesce(sum(up),0) AS up,
+      coalesce(sum(down),0) AS down, count(lesson) AS verified, count(pending_base) AS pending FROM discussions`).get();
+  } catch {
+    return null; // No table yet on installations predating discussion sync.
+  } finally {
+    db?.close();
   }
 }

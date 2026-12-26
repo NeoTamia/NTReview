@@ -18,7 +18,8 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CommandFeedback, type ReviewSummary } from "./command-feedback.ts";
-import { appLogin, installationOctokit } from "./auth.ts";
+import { finishCheck, prepareCheck, scanDiscussions } from "./discussions.ts";
+import { appLogin, installationOctokit, resolveThread } from "./auth.ts";
 import { releaseRemote } from "../sandbox.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
 import type { ReviewReport } from "../pipeline.ts";
@@ -303,7 +304,7 @@ async function defaultHandleJob(
   // NTREVIEW_PUBLISH_REPOS stops publishing, even for queued jobs.
   const effectivePublish = job.publish && publishesTo(config, event.repoFullName);
   // The token only reaches this repository, read-only unless it publishes.
-  const scope = { repository: repo, publish: effectivePublish };
+  const scope = { repository: repo, publish: effectivePublish && event.action !== "feedback" };
   const { octokit, gitToken } = await installationOctokit(
     config.appId,
     config.privateKeyPem,
@@ -313,10 +314,15 @@ async function defaultHandleJob(
   const store = new ReviewStore(config.statePath);
   const startTime = Date.now() / 1000;
   // One sandbox per job, removed when the job ends.
-  const execution = config.runner ? { ...config.runner, key: `${reviewKey}:job-${job.id}` } : undefined;
+  const execution = event.action !== "feedback" && config.runner
+    ? { ...config.runner, key: `${reviewKey}:job-${job.id}` }
+    : undefined;
   const reportDir = join(config.cacheDir, "reports", owner, repo);
 
-
+  const check = event.action === "feedback" && effectivePublish
+    ? await prepareCheck(octokit, event, head => loadSavedReport(reportDir, event.number, head))
+    : undefined;
+  if (event.action === "feedback" && !check) return "skipped";
   const result = await reviewPullRequest(
     {
       octokit,
@@ -324,6 +330,7 @@ async function defaultHandleJob(
       store,
       cacheDir: config.cacheDir,
       publish: effectivePublish,
+      ...(effectivePublish && !check ? { lessons: (id: string) => queue.discussions.memory(id) } : {}),
       // A publishing review may request changes or dismiss earlier ones, even
       // with new requests turned off.
       ...(effectivePublish ? { appLogin: await appLogin(config.appId, config.privateKeyPem) } : {}),
@@ -336,6 +343,7 @@ async function defaultHandleJob(
         signal: context.signal,
         repoConfig: { allowedModels: config.allowedModels },
         ...(execution ? { execution: { access: execution } } : {}),
+        ...(check ? { recheck: { finding: check.finding, reply: check.reply.text } } : {}),
         deadline,
         ...(plan?.enabled ? planHooks(plan) : {}),
       },
@@ -394,6 +402,11 @@ async function defaultHandleJob(
   // Handle result objects with error status. QuotaExceededError propagates
   // from the pipeline. Classify other failures using the queue retry policy.
   if (result.status === "error") throw reviewFailure(result);
+  if (event.action === "feedback" && check) {
+    const verdict = result.report?.verification.verdicts[0];
+    if (!verdict) return result.status === "stale" ? "stale" : "skipped";
+    return finishCheck(octokit, event, queue.discussions, check, verdict, context.assertActive);
+  }
   context.reviewId = result.reviewId;
   context.report = result.report;
   return result.inline === false ? "published:body" : result.status;
@@ -422,7 +435,49 @@ export function createWebhookServer(
   let adminTimer: ReturnType<typeof setInterval> | null = null;
   const adminPath = config.adminPath;
 
+  // Installation tokens are scoped to one repository. Limit the number of
+  // requests per round and rotate through the backlog.
+  let scanning: Promise<void> | undefined;
+  let scanTimer: ReturnType<typeof setInterval> | undefined;
+  const scanned = new Map<number, number>();
+  const unavailable = new Map<string, number>();
+  async function scan() {
+    const targets = queue.discussionTargets()
+      .filter(({ id, target }) => (scanned.get(id) ?? 0) <= Date.now() && publishesTo(config, target.repoFullName))
+      .sort((a, b) => (scanned.get(a.id) ?? 0) - (scanned.get(b.id) ?? 0));
+    for (const { id, target } of targets.slice(0, 12)) {
+      if (stopped) break;
+      const repo = target.repoFullName.split("/")[1]!;
+      scanned.set(id, Date.now());
+      if ((unavailable.get(target.repoFullName) ?? 0) > Date.now()) continue;
+      try {
+        const { octokit } = await installationOctokit(config.appId, config.privateKeyPem, target.installationId,
+          { repository: repo, publish: false }, AbortSignal.timeout(8000));
+        if (stopped) break;
+        const closed = await scanDiscussions(octokit, target, queue, async (thread, stillCurrent) => {
+          const resolved = await resolveThread(config.appId, config.privateKeyPem, target.installationId,
+            repo, thread, async () => !stopped && await stillCurrent() && !stopped);
+          if (resolved) log(`resolved review thread on ${target.repoFullName}#${target.number}`);
+          return resolved;
+        });
+        if (closed) scanned.set(id, Date.now() + 24 * 3600_000);
+      } catch (error) {
+        if ((error as { status?: number }).status === 422) {
+          unavailable.set(target.repoFullName, Date.now() + 24 * 3600_000);
+        }
+        log(`cannot sync review threads for ${target.repoFullName}#${target.number}`);
+        scanned.set(id, Date.now() + 15 * 60_000);
+      }
+    }
+  }
+  function scheduleDiscussionScan() {
+    if (!scanning && !stopped) scanning = scan().catch(() => log("cannot read discussion targets"))
+      .finally(() => { scanning = undefined; });
+  }
+
   async function dispose() {
+    if (scanTimer) clearInterval(scanTimer);
+    await scanning;
     await feedback.close();
     if (adminTimer) clearInterval(adminTimer);
     admin?.close();
@@ -666,6 +721,11 @@ export function createWebhookServer(
       if (recovered.running > 0) log(`recovered ${recovered.running} interrupted job(s)`);
       if (recovered.publishing > 0)
         log(`${recovered.publishing} job(s) interrupted during publication - manual review needed`);
+      if (!options.handleJob && config.publish) {
+        scanTimer = setInterval(scheduleDiscussionScan, 120_000);
+        scanTimer.unref();
+        scheduleDiscussionScan();
+      }
       pollTimer = setInterval(wake, WORKER_POLL_MS);
       pollTimer.unref?.();
       applyAdminCommands();

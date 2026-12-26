@@ -19,7 +19,7 @@ import {
   type DiffSection,
 } from "./git.ts";
 import { isAddedLine, parseFinding, parseVerdict, type Finding, type Verdict } from "./findings.ts";
-import { buildReviewPrompt, buildVerifyPrompt, excerptAround, loadSkill } from "./prompt.ts";
+import { buildReviewPrompt, buildVerifyPrompt, excerptAround, loadSkill, type ReviewLesson } from "./prompt.ts";
 import {
   DEFAULT_REVIEW_MODEL,
   DEFAULT_VERIFY_MODEL,
@@ -109,6 +109,9 @@ export interface RunReviewOptions {
    * the whole diff is reviewed. Ignored for a deep review.
    */
   previousReport?: ReviewReport | null;
+  lessons?: ReviewLesson[];
+  /** A separate verification of one inline comment. Never a PR review. */
+  recheck?: { finding: Finding; reply: string };
   /** Backoff timer between two attempts of a session (tests). */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
 }
@@ -577,7 +580,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     routing.changedLines = reviewSize(parsed.changes);
     report.diff.changedLines = routing.changedLines;
     routing.threshold = threshold;
-    if (parsed.files.length === 0) return report; // empty diff or only deleted files
+    const recheck = options.recheck;
+    if (recheck && ignored(recheck.finding.file)) return report;
+    if (!recheck && parsed.files.length === 0) return report; // empty diff or only deleted files
 
     // --- Scope: files to send, and how many sessions they need ---------------
     const skill = options.skill ?? loadSkill();
@@ -613,12 +618,12 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       ),
     ]);
     const sections = splitDiff(diff.text);
-    let pending = sections;
-    let carried: Finding[] = [];
+    let pending = recheck ? sections.filter(s => s.path === recheck.finding.file) : sections;
+    let carried: Finding[] = recheck ? [recheck.finding] : [];
     let retained = 0;
     let baseOnly = 0;
     const uncovered = new Set<string>();
-    if (options.previousReport && !routing.deep) {
+    if (!recheck && options.previousReport && !routing.deep) {
       const plan = await planIncremental({
         repo: options.repo,
         base: baseSha,
@@ -683,6 +688,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       prioritize: parsed.files,
       ...(repoConfig?.ignore.length ? { exclude: ignored } : {}),
     });
+    if (recheck && !snapshot.files.has(recheck.finding.file)) return report;
     report.snapshot = {
       files: snapshot.files.size,
       bytes: snapshot.bytes,
@@ -726,7 +732,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     const freshSlots = maxFindings - Math.min(retained, maxFindings - reserved);
     const fresh: Finding[] = [];
     const submitted = new Set(carried.map(anchorOf));
-    const models = model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
+    const models = recheck ? [] : model === SECOND_REVIEW_MODEL ? [model] : [model, SECOND_REVIEW_MODEL];
     const planned: PlannedSession[] = [
       ...models
         .filter((_, index) => index === 0 || routing.deep || routing.changedLines >= threshold)
@@ -776,6 +782,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
                 ...part,
                 maxFindings: routing.deep ? maxFindings : freshSlots - fresh.length,
                 diffTruncated: diff.truncated,
+                lessons: options.lessons?.filter(l => paths.has(l.file)),
                 known: carried.filter((f) => paths.has(f.file)),
                 base: baseSha,
                 head: headSha,
@@ -842,7 +849,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
     const dropped = report.review.candidates.filter((f) => !capped.includes(f)).map(anchorOf);
     report.review.droppedByCap = dropped.length;
     if (dropped.length) report.review.dropped = dropped;
-    report.coverage = {
+    if (!recheck) report.coverage = {
       contract,
       files: sections.map((s) => s.path).filter((path) => path !== "" && !uncovered.has(path)),
     };
@@ -860,6 +867,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         ...part,
         finding,
         excerpt: excerptAround(snapshot.files, finding.file, finding.line),
+        reply: recheck?.reply,
+        lessons: options.lessons?.filter(l => l.file === finding.file),
         head: headSha,
         rules: repoConfig?.rules,
         execution: execution !== undefined,

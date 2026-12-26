@@ -42,7 +42,7 @@ import {
   type RouteKind,
 } from "./admin.ts";
 import { QueueAdminChannel, type AdminActor } from "../github/queue-admin.ts";
-import { isJobStatus, readJobState, readQueueView } from "../github/queue-view.ts";
+import { discussionStats, isJobStatus, readJobState, readQueueView } from "../github/queue-view.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const LOGO_PATH = fileURLToPath(new URL("../../assets/logo.svg", import.meta.url));
@@ -465,6 +465,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       }
 
       sendJson(res, 200, {
+        discussions: discussionStats(queuePath),
         totalReviews: reviews.length,
         totalConfirmed,
         totalRisks,

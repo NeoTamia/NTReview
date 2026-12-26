@@ -13,6 +13,7 @@
 // applied here with guarded transitions: complete/fail/park only update a job
 // that is still active, so a cancellation can never be overwritten, and a
 // job in 'publishing' can be neither cancelled nor retried.
+import { DiscussionStore } from "./discussions.ts";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -286,6 +287,7 @@ export function msUntilUtcMidnight(now: number = Date.now()): number {
 
 export class WebhookQueue {
   private readonly db: Database;
+  readonly discussions: DiscussionStore;
   private readonly maxAttempts: number;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -305,6 +307,7 @@ export class WebhookQueue {
     this.baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
     this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
     this.migrate();
+    this.discussions = new DiscussionStore(this.db);
   }
 
   // Separate SQLite file so the OS releases ownership on process death
@@ -389,6 +392,15 @@ export class WebhookQueue {
       return true;
     });
     return tx();
+  }
+
+  /** Last inline publication per PR, from accepted, signed deliveries only. */
+  discussionTargets() {
+    return this.db.query<{id:number; event_json:string},[]>(`
+      SELECT max(id) AS id, event_json FROM jobs
+      WHERE publish=1 AND status='done' AND result='published'
+      GROUP BY json_extract(event_json,'$.repoFullName'), json_extract(event_json,'$.number')
+      ORDER BY id DESC`).all().map(row => ({ id: row.id, target: JSON.parse(row.event_json) as PullRequestEvent }));
   }
 
   /**

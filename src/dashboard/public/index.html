@@ -1059,6 +1059,12 @@ async function renderSynthesis(epoch) {
     html += statCard("Confirmées", fmtNum(stats.totalConfirmed), "green", "régressions selon GLM");
     html += statCard("Risques", fmtNum(stats.totalRisks), "yellow", "compatibilité");
     html += statCard("Faux positifs", fmtNum(stats.totalFalsePositives), "", "signalés manuellement");
+    if (stats.discussions && stats.discussions.threads) {
+      const d = stats.discussions;
+      html += statCard("Retours GitHub", "👍 " + fmtNum(d.up) + " · 👎 " + fmtNum(d.down), "",
+        fmtNum(d.threads) + " fils · " + fmtNum(d.verified) + " retours vérifiés" +
+        (d.pending ? " · " + fmtNum(d.pending) + " à résoudre" : ""));
+    }
     html += statCard("Rejets GLM", fmtNum(stats.totalRejected), "dim", "propositions écartées");
     html += statCard("Erreurs", fmtNum(stats.totalErrors), stats.totalErrors > 0 ? "red" : "dim", "sessions échouées");
     html += statCard("Tokens (hors cache)",
@@ -1567,6 +1573,7 @@ async function renderQueue(epoch) {
       const st = QUEUE_STATUS_LABELS[job.status] || [job.status, "gray"];
       const pr = job.repo ? job.repo + (job.number ? " #" + job.number : "") : "-";
       const kind = job.action === "deep" ? ' <span class="badge badge-blue">deep</span>'
+        : job.action === "feedback" ? ' <span class="badge badge-blue">retour GitHub</span>'
         : job.action === "rerun" ? ' <span class="badge badge-blue">relance</span>' : "";
       const mode = job.publish ? ' <span class="badge badge-orange">publication</span>' : "";
       let when = job.finishedAt ? fmtEpoch(job.finishedAt) : "-";

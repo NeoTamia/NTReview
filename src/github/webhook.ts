@@ -27,6 +27,7 @@ export type PullRequestEvent = EventTarget &
         baseSha: string;
         draft: boolean;
       }
+    | { action: "feedback"; headSha: string; baseSha: string; thread: string; reply: string }
     // A command from a PR comment: "deep" asks for both models, "rerun" for a
     // new full review of the current head.
     // requestedAt: when the comment was written, in ms, missing from jobs
