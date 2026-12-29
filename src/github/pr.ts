@@ -447,6 +447,12 @@ export async function reviewPullRequest(
         publication: { refused, ...(status !== undefined ? { status } : {}), headers: rateLimitHeaders(error) },
       };
     }
+    // Create a check run on the reviewed commit so branch protection can
+    // require a passing NTReview check before merging. Best-effort: a check
+    // run failure must not lose the review that was already published.
+    if (reviewId !== undefined) {
+      void createCheckRun(github, target, headSha, report, reviewId, repository).catch(() => {});
+    }
   }
   if (deps.publish) for (const f of fresh) posted.add(anchor(f));
   await deps.store.set(
@@ -491,6 +497,42 @@ export async function reviewPullRequest(
     return { status: "published", reviewId, reason: "inline comments refused, findings posted in the review body", report, comments, inline };
   }
   return { status: "published", reviewId, report, comments };
+}
+
+/** Create a check run on the reviewed commit for branch protection. */
+async function createCheckRun(
+  github: Octokit,
+  target: { owner: string; repo: string; pull_number: number },
+  headSha: string,
+  report: ReviewReport,
+  reviewId: number,
+  repository: { owner: string; repo: string },
+): Promise<void> {
+  const critical = (report.findings ?? []).filter(
+    (f) => (f as { severity?: string }).severity === "critical",
+  ).length;
+  const total = report.findings?.length ?? 0;
+  const conclusion = critical > 0 ? "failure" : total > 0 ? "neutral" : "success";
+  const title = critical > 0
+    ? `${critical} critical issue${critical === 1 ? "" : "s"}`
+    : total > 0
+      ? `${total} confirmed issue${total === 1 ? "" : "s"}`
+      : "No confirmed issue";
+  const reviewUrl = `https://github.com/${repository.owner}/${repository.repo}/pull/${target.pull_number}#pullrequestreview-${reviewId}`;
+
+  await github.checks.create({
+    owner: target.owner,
+    repo: target.repo,
+    name: "NTReview",
+    head_sha: headSha,
+    status: "completed",
+    conclusion: conclusion as "success" | "failure" | "neutral",
+    completed_at: new Date().toISOString(),
+    output: {
+      title,
+      summary: `[View review](${reviewUrl})`,
+    },
+  });
 }
 
 /**
