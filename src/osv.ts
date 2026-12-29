@@ -37,9 +37,9 @@ const MANIFEST_PATTERNS: { pattern: RegExp; ecosystem: string; parse: (addedLine
     parse: parseGoMod,
   },
   {
-    pattern: /(^|\/)(pom\.xml|build\.gradle|build\.gradle\.kts)$/,
+    pattern: /(^|\/)(build\.gradle|build\.gradle\.kts)$/,
     ecosystem: "Maven",
-    parse: parseMavenDeps,
+    parse: parseGradleDeps,
   },
   {
     pattern: /(^|\/)Gemfile$/,
@@ -132,12 +132,10 @@ function parseGoMod(addedLines: string[]): DepRef[] {
   return deps;
 }
 
-function parseMavenDeps(addedLines: string[]): DepRef[] {
+function parseGradleDeps(addedLines: string[]): DepRef[] {
   const deps: DepRef[] = [];
-  // pom.xml: <groupId>x</groupId> followed by <artifactId>y</artifactId> and <version>z</version>
-  // We need context, so this is a simplified single-line parser.
   // build.gradle: implementation 'group:artifact:version'
-  const gradleRe = /^\s*(?:implementation|api|compile|runtimeOnly|testImplementation)\s*['"]([^:'"]+):([^:'"]+):([^'"]+)['"]/;
+  const gradleRe = /^\s*(?:implementation|api|compile|runtimeOnly|testImplementation|kapt|annotationProcessor)\s*['"]([^:'"]+):([^:'"]+):([^'"]+)['"]/;
   for (const line of addedLines) {
     const m = line.match(gradleRe);
     if (m) {
