@@ -39,6 +39,7 @@ import {
   type RepoConfig,
 } from "./repo-config.ts";
 import { contractOf, isLockFile, planBatches, planIncremental } from "./scope.ts";
+import { scanDependencies } from "./osv.ts";
 
 export interface RunReviewOptions {
   repo: string;
@@ -49,6 +50,8 @@ export interface RunReviewOptions {
   model?: string;
   verifyModel?: string;
   reviewTimeoutMs?: number;
+  /** Idle timeout for review sessions. Default: REVIEW_IDLE_MS (6 min). */
+  reviewIdleMs?: number;
   verifyTimeoutMs?: number;
   maxFindings?: number;
   /** Provider factory, injectable for tests. Defaults to Vibe ACP. */
@@ -146,6 +149,8 @@ export interface ReviewReport {
     batches?: number;
     /** Lock files left out of an oversized diff: no model read them. */
     omitted?: string[];
+    /** Single files exceeding the per-session character limit, too large to review. */
+    oversized?: string[];
     /** Files of batches not started because every verification slot was taken. */
     deferred?: string[];
     /** Changed lines of the whole pull request, as counted for the routing, even when incremental. */
@@ -227,6 +232,11 @@ export interface ReviewReport {
      * files were not read again against them. At most 20 names are kept.
      */
     baseChanges?: { count: number; files: string[] };
+  };
+  /** OSV.dev dependency vulnerability scan results. Absent when no manifest changed. */
+  osv?: {
+    scanned: { file: string; deps: number; vulnerabilities: number }[];
+    error?: string;
   };
   /**
    * Measured token usage aggregated from all ACP sessions in this review.
@@ -465,9 +475,10 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       const timeout = AbortSignal.timeout(timeoutMs);
       // An explicit CLI time budget remains a fixed limit. Only default
       // review sessions can earn extra time by making progress.
+      const idleMs = options.reviewIdleMs ?? REVIEW_IDLE_MS;
       const idle = new AbortController();
       const timer = req.mode === "review" && options.reviewTimeoutMs === undefined
-        ? setTimeout(() => idle.abort(), REVIEW_IDLE_MS)
+        ? setTimeout(() => idle.abort(), idleMs)
         : undefined;
       const stops = [options.signal, options.deadline].filter((s) => s !== undefined);
       const signal = AbortSignal.any([...stops, timeout, idle.signal]);
@@ -486,7 +497,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
         // Our own signals first: they kill the child, and the provider may then
         // report anything, a closed connection most of the time.
         assertOpen();
-        if (idle.signal.aborted) throw new ReviewStoppedError("session_timeout", `session idle timeout after ${REVIEW_IDLE_MS} ms`);
+        if (idle.signal.aborted) throw new ReviewStoppedError("session_timeout", `session idle timeout after ${idleMs} ms`);
         if (timeout.aborted) throw new ReviewStoppedError("session_timeout", `session timeout after ${timeoutMs} ms`);
         if (!isTransportFailure(error)) throw error;
         const delay = SESSION_RETRY_DELAYS_MS[attempt];
@@ -618,6 +629,42 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       ),
     ]);
     const sections = splitDiff(diff.text);
+
+    // OSV.dev dependency vulnerability scan: deterministic, no LLM quota.
+    // Runs on the full diff (not just pending) so dependency changes are
+    // always checked, even in incremental reviews.
+    if (!recheck) {
+      try {
+        const osvResult = await scanDependencies(sections);
+        if (osvResult.findings.length > 0) {
+          // OSV findings are deterministic: pre-confirmed, bypass GLM verification.
+          for (const f of osvResult.findings) {
+            report.findings.push({
+              ...f,
+              verification: `OSV.dev advisory: ${f.example}`,
+            });
+            report.verification.verdicts.push({
+              file: f.file,
+              line: f.line,
+              verdict: "confirm",
+              reason: `OSV.dev: ${f.example}`,
+              evidence: "direct",
+              severity: f.severity,
+            });
+            report.verification.attempted++;
+            report.verification.confirmed++;
+          }
+          report.osv = {
+            scanned: osvResult.scanned,
+            ...(osvResult.error ? { error: osvResult.error } : {}),
+          };
+        }
+      } catch (error) {
+        // OSV scan failure is non-fatal: the LLM review continues.
+        report.osv = { scanned: [], error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+
     let pending = recheck ? sections.filter(s => s.path === recheck.finding.file) : sections;
     let carried: Finding[] = recheck ? [recheck.finding] : [];
     let retained = 0;
@@ -650,7 +697,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       }
     }
     let incremental = report.incremental?.mode === "incremental";
-    let { batches, omitted } = planBatches(pending, incremental);
+    let { batches, omitted, oversized } = planBatches(pending, incremental);
     if (incremental && batches.length === 0 && baseOnly > 0) {
       // Without any session nobody would check the pull request against the new
       // base, for example a changed signature: read it again in full.
@@ -662,11 +709,12 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewReport
       carried = [];
       retained = 0;
       uncovered.clear();
-      ({ batches, omitted } = planBatches(sections));
+      ({ batches, omitted, oversized } = planBatches(sections));
     }
     if (batches.length > 1) report.diff.batches = batches.length;
     if (omitted.length) report.diff.omitted = omitted;
-    const unread = new Set(omitted);
+    if (oversized.length) report.diff.oversized = oversized;
+    const unread = new Set([...omitted, ...oversized]);
     if (incremental) {
       // Only the lines sent to the models count for the automatic second pass.
       const sent = new Set(batches.flat().map((s) => s.path));

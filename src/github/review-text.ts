@@ -121,6 +121,7 @@ export interface UnreviewedGroup {
 export function unreviewedFiles(report: ReviewReport): UnreviewedGroup[] {
   const groups: UnreviewedGroup[] = [
     { label: "lock file(s) left out of an oversized diff", files: report.diff.omitted ?? [] },
+    { label: "file(s) too large to review (exceeds the per-session limit)", files: report.diff.oversized ?? [] },
     { label: "file(s) deferred, every verification slot was already taken", files: report.diff.deferred ?? [] },
     {
       label: "file(s) with only deletions or binary data, no added line to review",

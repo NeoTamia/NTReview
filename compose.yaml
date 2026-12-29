@@ -69,9 +69,10 @@ services:
       - ./.ntreview/cache:/app/.ntreview/cache:ro
       - ./.ntreview/dashboard:/app/.ntreview/dashboard
     ports:
-      # Loopback only, port chosen by Docker; Nook routes to it through Caddy.
+      # Bind on all interfaces for LAN access (192.168.1.0/24).
+      # Nook still routes https://dashboard.ntreview.localhost through Caddy.
       - target: 8788
-        host_ip: "127.0.0.1"
+        host_ip: "0.0.0.0"
         protocol: tcp
     labels:
       re.neotamia.nook.route.web.port: "8788"

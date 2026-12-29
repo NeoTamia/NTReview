@@ -40,13 +40,15 @@ test("an ambiguous verifier response cannot produce a confirmed finding", async 
   expect(result.findings).toEqual([]);
 });
 
-test("a truncated diff is never marked reviewed", async () => {
-  const { dir, base, head } = await makeRepo({ old: "a" }, { large: "a".repeat(400001) });
+test("an oversized file is omitted, not marked reviewed, and the review continues", async () => {
+  const { dir, base, head } = await makeRepo({ old: "a" }, { large: "a".repeat(400001), ok: "fine\n" });
   const provider = new FakeProvider();
   const result = await runReview({ repo: dir, base, head, providerFactory: () => provider });
-  expect(result.status).toBe("error");
-  expect(result.diff.truncated).toBe(true);
-  expect(provider.requests).toHaveLength(0);
+  // The oversized file is listed in diff.oversized, not reviewed, but the
+  // review continues with the remaining file.
+  expect(result.status).toBe("ok");
+  expect(result.diff.oversized).toEqual(["large"]);
+  expect(result.diff.truncated).toBe(false);
 });
 
 test("the Vibe child has no environment credentials or unapproved model", () => {
