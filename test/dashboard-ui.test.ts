@@ -213,20 +213,20 @@ describe("queue error labels", () => {
   test("a refused publication says that nothing was posted, unlike an uncertain one", async () => {
     const { queueErrorLabel } = await loadRenderDetail();
     expect(queueErrorLabel("publication_refused:http_4xx:422"))
-      .toBe("publication refusée par GitHub, rien n’a été publié (requête refusée)");
+      .toBe("publication refused by GitHub, nothing was posted (request refused)");
     expect(queueErrorLabel("publication_refused:rate_limit:403"))
-      .toBe("publication refusée par GitHub, rien n’a été publié (limitation de débit)");
-    expect(queueErrorLabel("publishing_uncertain:http_5xx:502")).toBe("publication incertaine (erreur serveur)");
+      .toBe("publication refused by GitHub, nothing was posted (rate limit)");
+    expect(queueErrorLabel("publishing_uncertain:http_5xx:502")).toBe("uncertain publication (server error)");
   });
 });
 
 describe("queue error detail", () => {
   test("names the new categories", async () => {
     const { queueErrorLabel } = await loadRenderDetail();
-    expect(queueErrorLabel("invalid_submission")).toBe("propositions du modèle invalides");
-    expect(queueErrorLabel("git")).toBe("erreur Git");
-    expect(queueErrorLabel("review_failed")).toBe("review en échec (voir le rapport)");
-    expect(queueErrorLabel("publication_refused:acp_protocol")).toContain("erreur du protocole Vibe");
+    expect(queueErrorLabel("invalid_submission")).toBe("invalid model submissions");
+    expect(queueErrorLabel("git")).toBe("Git error");
+    expect(queueErrorLabel("review_failed")).toBe("review failed (see report)");
+    expect(queueErrorLabel("publication_refused:acp_protocol")).toContain("Vibe protocol error");
   });
 
   test("shows the detail of the last failure as escaped text only", async () => {
@@ -243,10 +243,10 @@ describe("queue error detail", () => {
         cause: "RequestError (-32603)",
       },
     });
-    expect(html).toContain("review en échec (voir le rapport)");
+    expect(html).toContain("review failed (see report)");
     expect(html).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &lt;/details&gt;&lt;script&gt;");
     expect(html).toContain("code x&quot;&gt;&lt;b&gt;, HTTP 502");
-    expect(html).toContain("cause : RequestError (-32603)");
+    expect(html).toContain("cause: RequestError (-32603)");
     expect(html).not.toContain("<img");
     expect(html).not.toContain("<script");
     expect(html).not.toContain("<b>");
@@ -262,7 +262,7 @@ describe("queue error detail", () => {
       expect(queueErrorCell({ id: 4, status, error: "quota:day", errorDetail: detail })).not.toContain("<details");
     }
     // Nothing to show: the category alone, no empty disclosure.
-    expect(queueErrorCell({ id: 1, error: "unknown", errorDetail: null })).toBe("erreur inconnue");
-    expect(queueErrorCell({ id: 2, error: null, result: "dry-run" })).toBe("résultat : dry-run");
+    expect(queueErrorCell({ id: 1, error: "unknown", errorDetail: null })).toBe("unknown error");
+    expect(queueErrorCell({ id: 2, error: null, result: "dry-run" })).toBe("result: dry-run");
   });
 });

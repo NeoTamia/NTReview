@@ -1640,7 +1640,7 @@ function queueErrorDetailText(detail) {
   if (detail.code != null) extras.push("code " + detail.code);
   if (detail.status != null) extras.push("HTTP " + detail.status);
   let text = String(detail.name || "Error") + (extras.length ? " (" + extras.join(", ") + ")" : "") + " : " + String(detail.message || "");
-  if (detail.cause) text += " · cause : " + String(detail.cause);
+  if (detail.cause) text += " · cause: " + String(detail.cause);
   return text;
 }
 
@@ -1673,7 +1673,7 @@ function queueErrorCell(job, openIds) {
   const text = QUEUE_DETAIL_STATUSES[job.status] ? queueErrorDetailText(job.errorDetail) : "";
   if (text) {
     const open = openIds && openIds.has(String(job.id)) ? " open" : "";
-    html += '<details class="queue-detail" data-job-id="' + esc(job.id) + '"' + open + '><summary class="cell-faint">Détail du dernier échec</summary>' +
+    html += '<details class="queue-detail" data-job-id="' + esc(job.id) + '"' + open + '><summary class="cell-faint">Last failure detail</summary>' +
       '<div class="mono" style="font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-width:42em">' + esc(text) + "</div></details>";
   }
   return html;
