@@ -453,6 +453,8 @@ export async function reviewPullRequest(
     if (reviewId !== undefined) {
       void createCheckRun(github, target, headSha, report, reviewId, repository).catch(() => {});
     }
+    // Apply automatic labels based on review results and changed files.
+    void applyAutoLabels(github, target, report).catch(() => {});
   }
   if (deps.publish) for (const f of fresh) posted.add(anchor(f));
   await deps.store.set(
@@ -532,6 +534,73 @@ async function createCheckRun(
       title,
       summary: `[View review](${reviewUrl})`,
     },
+  });
+}
+
+/**
+ * Apply automatic labels to the PR based on review results and changed files.
+ * Only adds labels that already exist on the repository. Best-effort.
+ */
+async function applyAutoLabels(
+  github: Octokit,
+  target: { owner: string; repo: string; pull_number: number },
+  report: ReviewReport,
+): Promise<void> {
+  const labels: string[] = [];
+  const files = report.diff?.files ?? [];
+
+  // Security: OSV vulnerabilities or critical findings.
+  const hasCritical = (report.findings ?? []).some(
+    (f) => (f as { severity?: string }).severity === "critical",
+  );
+  const hasOsvVulns = (report.osv?.scanned ?? []).some((s) => s.vulnerabilities > 0);
+  if (hasCritical || hasOsvVulns) labels.push("security");
+
+  // Bug: confirmed non-critical findings.
+  const hasNonCritical = (report.findings ?? []).some(
+    (f) => (f as { severity?: string }).severity !== "critical",
+  );
+  if (hasNonCritical) labels.push("bug");
+
+  // Dependencies: manifest files changed.
+  const MANIFEST_RE = /(^|\/)(package\.json|requirements[^/]*\.txt|pyproject\.toml|Cargo\.toml|go\.mod|build\.gradle|build\.gradle\.kts|Gemfile|Pipfile)$/;
+  if (files.some((f) => MANIFEST_RE.test(f))) labels.push("dependencies");
+
+  // Documentation: only doc files changed.
+  const DOC_RE = /\.(md|mdx|rst|adoc|txt)$|(^|\/)(docs?|documentation)\//i;
+  if (files.length > 0 && files.every((f) => DOC_RE.test(f))) labels.push("documentation");
+
+  // Tests: test files changed.
+  const TEST_RE = /\.(test|spec)\.[a-z]+$|(^|\/)(__tests__|tests?|specs?)\//i;
+  if (files.some((f) => TEST_RE.test(f))) labels.push("tests");
+
+  // Breaking change: compatibility risks.
+  if ((report.compatibilityRisks?.length ?? 0) > 0) labels.push("breaking-change");
+
+  // Partial review: not all files were read.
+  const unreviewed = (report.diff?.omitted?.length ?? 0)
+    + (report.diff?.oversized?.length ?? 0)
+    + (report.diff?.deferred?.length ?? 0)
+    + (report.incremental?.unanchoredFiles?.length ?? 0);
+  if (unreviewed > 0) labels.push("partial-review");
+
+  if (labels.length === 0) return;
+
+  // Only add labels that exist on the repository.
+  const { data: existing } = await github.issues.listLabelsForRepo({
+    owner: target.owner,
+    repo: target.repo,
+    per_page: 100,
+  });
+  const existingNames = new Set(existing.map((l) => l.name.toLowerCase()));
+  const toAdd = labels.filter((l) => existingNames.has(l.toLowerCase()));
+  if (toAdd.length === 0) return;
+
+  await github.issues.addLabels({
+    owner: target.owner,
+    repo: target.repo,
+    issue_number: target.pull_number,
+    labels: toAdd,
   });
 }
 
