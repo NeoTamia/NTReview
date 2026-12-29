@@ -1237,3 +1237,17 @@ describe("successive pushes", () => {
     expect((await store.get("octo/demo", 42))?.deep).toBe(false);
   });
 });
+
+test("an inline recheck at an already reviewed head never publishes or overwrites the review", async () => {
+  const {deps,comments,reviewCalls,store,dismissed} = await harness({publish:true});
+  await store.set("octo/demo",42,HEAD,BASE,true,true,["file:1"]);
+  const before = await store.get("octo/demo",42);
+  deps.saveReport = async () => { throw new Error("overwriting a PR report"); };
+  deps.reviewOptions = {recheck:{finding:VALID_FINDING,reply:"False positive"}};
+  const result = await reviewPullRequest(deps,REF);
+  expect(result.status).toBe("ok");
+  expect(reviewCalls).toHaveLength(1);
+  expect(await store.get("octo/demo",42)).toEqual(before);
+  expect(comments).toEqual([]);
+  expect(dismissed).toEqual([]);
+});

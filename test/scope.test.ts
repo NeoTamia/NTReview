@@ -231,9 +231,16 @@ describe("oversized diffs", () => {
     expect(report.findings.map((f) => f.file)).toEqual(["src/a.ts"]);
   });
 
-  test("a diff that does not fit is refused as diff_too_large without any session", async () => {
+  test("a single oversized file is omitted and listed, not refused", async () => {
+    const repo = await makeRepo({}, { "one.ts": bulk("one", MAX_SESSION_DIFF_CHARS + 1000), "ok.ts": "fine\n" });
+    const { report, reviews } = await review({ repo: repo.dir, base: repo.base, head: repo.head }, {});
+    expect(report.status).toBe("ok");
+    expect(report.diff.oversized).toEqual(["one.ts"]);
+    expect(report.diff.truncated).toBe(false);
+  });
+
+  test("a diff needing too many batches is refused as diff_too_large without any session", async () => {
     const cases: Record<string, string>[] = [
-      { "one.ts": bulk("one", MAX_SESSION_DIFF_CHARS + 1000) },
       { "bun.lock": bulk("lock", MAX_SESSION_DIFF_CHARS + 1000) },
       Object.fromEntries(Array.from({ length: MAX_DIFF_BATCHES + 1 }, (_, i) => [`f${i}.ts`, bulk(`f${i}`, 250_000)])),
     ];

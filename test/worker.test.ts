@@ -192,8 +192,9 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   expect(reviews.map((r) => "comments" in r)).toEqual([true, false]);
   // A token lasts one hour: the calls after the review use a second one.
   expect(tokens).toEqual(["GET token t1", "GET token t2", "POST token t2", "POST token t2"]);
-  // A publishing job keeps the App's permissions, on this repository only.
-  expect(mints).toEqual([{ repositories: ["demo"] }, { repositories: ["demo"] }]);
+  // A publishing job must never receive the thread resolver's Contents:write.
+  const publishing = { repositories: ["demo"], permissions: { contents: "read", metadata: "read", pull_requests: "write" } };
+  expect(mints).toEqual([publishing, publishing]);
   expect(await state.pendingPublication("octo/demo", 1)).toBeUndefined();
 
   // The revision stays free: a new delivery publishes it, findings in the body.
@@ -277,4 +278,46 @@ test("a recovered command reacts, posts once and edits with the actual review li
   expect(feedback[1]).toContain("Risk: 1/5");
   expect(feedback[1]).toContain("#pullrequestreview-1");
   expect(feedback[1]).toContain(head.slice(0, 7));
+});
+
+test("only the resolver requests Contents:write, scoped to one repository and revoked even if stale", async () => {
+  const { resolveThread } = await import("../src/github/auth.ts");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const key = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const initial = globalThis.fetch;
+  const calls: string[] = [];
+  let grant = "read";
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const { pathname } = new URL(input instanceof Request ? input.url : input);
+    calls.push(pathname);
+    if (pathname === "/app/installations/7") {
+      return Response.json({ permissions: { contents: grant, pull_requests:"write" } });
+    }
+    if (pathname === "/app/installations/7/access_tokens") {
+      expect(JSON.parse(String(init?.body))).toEqual({
+        repositories: ["demo"], permissions: { contents:"write",pull_requests:"write" }
+      });
+      return Response.json({token:"resolver-token"},{status:201});
+    }
+    expect(new Headers(init?.headers).get("authorization")).toBe("token resolver-token");
+    if (pathname === "/installation/token" && init?.method==="DELETE") return new Response(null,{status:204});
+    if (pathname === "/graphql") {
+      expect(JSON.parse(String(init?.body)).variables).toEqual({thread:"T1"});
+      return Response.json({data:{resolveReviewThread:{thread:{isResolved:true}}}});
+    }
+    throw new Error("unexpected request");
+  }) as typeof fetch;
+  try {
+    const resolve = (current:boolean) => resolveThread("1",key,7,"demo","T1",async()=>current);
+    expect(await resolve(true)).toBe(false);
+    expect(calls).toEqual(["/app/installations/7"]);
+    grant="write";
+    expect(await resolve(false)).toBe(false);
+    expect(calls.at(-1)).toBe("/installation/token");
+    expect(calls).not.toContain("/graphql");
+    expect(await resolve(true)).toBe(true);
+    expect(calls.slice(-2)).toEqual(["/graphql","/installation/token"]);
+  } finally {
+    globalThis.fetch=initial;
+  }
 });

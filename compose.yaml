@@ -70,6 +70,8 @@ services:
       - ./.ntreview/dashboard:/app/.ntreview/dashboard
     ports:
       # Loopback only, port chosen by Docker; Nook routes to it through Caddy.
+      # LAN/Tailscale access goes through `nook run` (nook.local.toml), never
+      # through direct port publication: the dashboard has no read auth.
       - target: 8788
         host_ip: "127.0.0.1"
         protocol: tcp

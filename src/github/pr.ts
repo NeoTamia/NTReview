@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import type { Octokit } from "@octokit/rest";
 import { gitEnv, survivingLines } from "../git.ts";
 import { runReview, type ReviewErrorCode, type ReviewReport, type RunReviewOptions } from "../pipeline.ts";
+import { loadSkill } from "../prompt.ts";
 import { formatComment, reviewBody, reviewedInFull } from "./review-text.ts";
 import type { ReviewStore } from "./store.ts";
 
@@ -34,6 +35,7 @@ export interface GitHubReviewDeps {
   publish: boolean;
   runReview?: (options: RunReviewOptions) => Promise<ReviewReport>;
   reviewOptions?: Partial<RunReviewOptions>;
+  lessons?: (repositoryId: string) => RunReviewOptions["lessons"];
   ensureMirror?: (cacheDir: string, fullName: string) => Promise<string>;
   fetchRefs?: (mirror: string, refspecs: string[], url: string, token?: string) => Promise<void>;
   hasObject?: (mirror: string, sha: string) => Promise<boolean>;
@@ -202,7 +204,7 @@ export async function reviewPullRequest(
   deps: GitHubReviewDeps,
   ref:
     | PullRequestRef
-    | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string; deep?: boolean; requestedAt?: number }),
+    | (Omit<PullRequestRef, "headSha" | "baseSha"> & { requester: string; deep?: boolean; sast?: boolean; requestedAt?: number }),
 ): Promise<PullRequestResult> {
   const fullName = `${ref.owner}/${ref.repo}`;
   const runReviewFn = deps.runReview ?? runReview;
@@ -211,10 +213,12 @@ export async function reviewPullRequest(
   const hasObject = deps.hasObject ?? defaultHasObject;
 
   // A command from a PR comment reviews the current head in full: "deep" with
-  // both models, otherwise again, even a head already reviewed.
+  // both models, "sast" with the security skill, otherwise again, even a head
+  // already reviewed.
   const command = "requester" in ref;
-  const deep = command && ref.deep !== false;
-  const rerun = command && !deep;
+  const sast = command && ref.sast === true;
+  const deep = command && !sast && ref.deep !== false;
+  const rerun = command && !deep && !sast;
   if (command) {
     const { data } = await deps.octokit.repos.getCollaboratorPermissionLevel({
       owner: ref.owner,
@@ -241,7 +245,7 @@ export async function reviewPullRequest(
 
   const previous = await deps.store.get(fullName, ref.number);
   const sameRevision = previous?.headSha === headSha && previous.baseSha === baseSha;
-  if (sameRevision && !rerun && (!deep || previous.deep) && (!deps.publish || previous.publish)) {
+  if (!deps.reviewOptions?.recheck && sameRevision && !rerun && (!deep || previous.deep) && (!deps.publish || previous.publish)) {
     return { status: "skipped", reason: `head ${headSha} already reviewed` };
   }
   // A review of this head that ended after the comment was written, and
@@ -296,8 +300,10 @@ export async function reviewPullRequest(
   const fork = pr.data.head.repo?.full_name?.toLowerCase() !== fullName.toLowerCase();
   const report = await runReviewFn({
     ...deps.reviewOptions,
+    ...(deps.lessons && pr.data.base.repo?.node_id ? { lessons: deps.lessons(pr.data.base.repo.node_id) } : {}),
     execution: fork ? undefined : deps.reviewOptions?.execution,
     ...(previousReport ? { previousReport } : {}),
+    ...(sast ? { skill: loadSkill("sast") } : {}),
     repoConfig,
     deep,
     repo: mirror,
@@ -306,6 +312,11 @@ export async function reviewPullRequest(
   });
   // A cancelled job must not overwrite a successful report with an abort error.
   deps.assertActive?.();
+  // An isolated check must never replace a report, count as an approval,
+  // dismiss a review, or update the incremental review reference.
+  if (deps.reviewOptions?.recheck) return report.status === "ok"
+    ? { status: "ok", report }
+    : { status: "error", reason: report.error ?? "verification failed", report };
   await deps.saveReport?.(report);
   if (report.status !== "ok") {
     return { status: "error", reason: report.error ?? "review failed", report };

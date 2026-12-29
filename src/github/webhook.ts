@@ -27,11 +27,12 @@ export type PullRequestEvent = EventTarget &
         baseSha: string;
         draft: boolean;
       }
+    | { action: "feedback"; headSha: string; baseSha: string; thread: string; reply: string }
     // A command from a PR comment: "deep" asks for both models, "rerun" for a
-    // new full review of the current head.
+    // new full review of the current head, "sast" for a security-focused pass.
     // requestedAt: when the comment was written, in ms, missing from jobs
     // queued before the field.
-    | { action: "deep" | "rerun"; requester: string; requestedAt?: number; commentId?: number }
+    | { action: "deep" | "rerun" | "sast"; requester: string; requestedAt?: number; commentId?: number }
   );
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -86,16 +87,18 @@ export const DEFAULT_APP_SLUG = "ntreview";
  * GitHub links an existing account, never a bare app name. It needs the verb,
  * so that a comment mentioning only the organization runs nothing. Null otherwise.
  */
-export function commandOf(body: string, slug = DEFAULT_APP_SLUG, owner?: string): "deep" | "rerun" | null {
+export function commandOf(body: string, slug = DEFAULT_APP_SLUG, owner?: string): "deep" | "rerun" | "sast" | null {
   let text = body.trim().replace(/\s+/g, " ").toLowerCase();
   const mention = `@${slug.toLowerCase()}`;
   text = text.replace(new RegExp(`^${mention}\\[bot\\]`), mention);
   const org = owner ? `@${owner.toLowerCase()}` : undefined;
   if (org && org !== mention) {
     if (text === `${org} deep` || text === `${org} review deep`) return "deep";
+    if (text === `${org} sast` || text === `${org} review sast`) return "sast";
     if (text === `${org} review`) return "rerun";
   }
   if (text === "/review deep" || text === `${mention} deep` || text === `${mention} review deep`) return "deep";
+  if (text === "/review sast" || text === `${mention} sast` || text === `${mention} review sast`) return "sast";
   if (text === "/review" || text === mention || text === `${mention} review`) return "rerun";
   return null;
 }

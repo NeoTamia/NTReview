@@ -53,32 +53,38 @@ export interface BatchPlan {
   batches: DiffSection[][];
   /** Lock files of an oversized diff. */
   omitted: string[];
+  /** Single files exceeding the per-session limit, too large to review. */
+  oversized: string[];
 }
 
 /**
  * Group sections into batches. Throws DiffTooLargeError when they cannot fit.
  * An incremental review may end up with no batch: the rest of the pull request
  * is already covered, so skipping a lock file is not an empty review.
+ * Single files exceeding the per-session limit are collected in `oversized`
+ * and omitted from review, listed in the report and the published review.
  */
 export function planBatches(sections: DiffSection[], incremental = false): BatchPlan {
   const size = (list: DiffSection[]) => list.reduce((sum, s) => sum + s.text.length, 0);
-  if (sections.length === 0) return { batches: [], omitted: [] };
-  if (size(sections) <= MAX_SESSION_DIFF_CHARS) return { batches: [sections], omitted: [] };
+  if (sections.length === 0) return { batches: [], omitted: [], oversized: [] };
+  if (size(sections) <= MAX_SESSION_DIFF_CHARS) return { batches: [sections], omitted: [], oversized: [] };
   const omitted = sections.filter((s) => isLockFile(s.path)).map((s) => s.path);
-  const rest = sections.filter((s) => !isLockFile(s.path));
+  const oversized = sections
+    .filter((s) => !isLockFile(s.path) && s.text.length > MAX_SESSION_DIFF_CHARS)
+    .map((s) => s.path);
+  const rest = sections.filter((s) => !isLockFile(s.path) && s.text.length <= MAX_SESSION_DIFF_CHARS);
   if (!rest.some(hasAddedLine)) {
-    if (incremental) return { batches: [], omitted };
+    if (incremental) return { batches: [], omitted, oversized };
+    if (oversized.length > 0 && omitted.length === 0) {
+      // Only oversized files: nothing reviewable remains.
+      return { batches: [], omitted, oversized };
+    }
     throw new DiffTooLargeError("Diff too large: only lock files, nothing to review");
   }
   // First fit, largest first: 150K x3 + 250K x3 fits in three batches.
   const order = new Map(rest.map((section, index) => [section, index]));
   const batches: DiffSection[][] = [];
   for (const section of [...rest].sort((a, b) => b.text.length - a.text.length || order.get(a)! - order.get(b)!)) {
-    if (section.text.length > MAX_SESSION_DIFF_CHARS) {
-      throw new DiffTooLargeError(
-        `Diff too large: ${JSON.stringify(section.path)} alone exceeds ${MAX_SESSION_DIFF_CHARS} characters`,
-      );
-    }
     const batch = batches.find((b) => size(b) + section.text.length <= MAX_SESSION_DIFF_CHARS);
     if (batch) batch.push(section);
     else batches.push([section]);
@@ -91,7 +97,7 @@ export function planBatches(sections: DiffSection[], incremental = false): Batch
   // Back to the order of the diff, inside and between batches.
   for (const batch of batches) batch.sort((a, b) => order.get(a)! - order.get(b)!);
   batches.sort((a, b) => order.get(a[0]!)! - order.get(b[0]!)!);
-  return { batches, omitted };
+  return { batches, omitted, oversized };
 }
 
 export type IncrementalPlan =

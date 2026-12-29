@@ -22,7 +22,7 @@
 //   read-only. The free-text error detail of a job is returned only to an
 //   admin actor or a local request; other readers keep the category.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { readFile, realpath } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { join, normalize, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -42,7 +42,7 @@ import {
   type RouteKind,
 } from "./admin.ts";
 import { QueueAdminChannel, type AdminActor } from "../github/queue-admin.ts";
-import { isJobStatus, readJobState, readQueueView } from "../github/queue-view.ts";
+import { discussionStats, isJobStatus, readJobState, readQueueView } from "../github/queue-view.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const LOGO_PATH = fileURLToPath(new URL("../../assets/logo.svg", import.meta.url));
@@ -164,6 +164,86 @@ export function createDashboardServer(config: DashboardConfig): Server {
   let scanTimer: ReturnType<typeof setInterval> | null = null;
   let scanning = false;
 
+  // --- SSE: real-time change notifications --------------------------------
+  // Clients connect to GET /api/events and receive `change` events whenever
+  // a watched file's mtime changes. The client re-fetches the affected data.
+  // A heartbeat comment keeps proxies from closing idle connections.
+  const sseClients = new Set<ServerResponse>();
+  const watchedFiles = new Map<string, number>(); // path -> last mtimeMs
+  let watchTimer: ReturnType<typeof setInterval> | null = null;
+
+  function sseBroadcast(event: string, data: unknown): void {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(payload);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }
+
+  async function mtimeOf(path: string | null): Promise<number> {
+    if (!path) return 0;
+    try {
+      const s = await stat(path);
+      return s.mtimeMs;
+    } catch {
+      return 0;
+    }
+  }
+
+  function watchPaths(): (string | null)[] {
+    const usagePath = config.usagePath ??
+      (config.githubCacheDir ? joinPath(config.githubCacheDir, "usage.db") : null);
+    return [
+      joinPath(config.dataDir, "reviews.json"),
+      joinPath(config.dataDir, "annotations.json"),
+      queuePath,
+      usagePath,
+    ];
+  }
+
+  async function checkWatchFiles(): Promise<void> {
+    if (sseClients.size === 0) return;
+    const paths = watchPaths();
+    for (const p of paths) {
+      if (!p) continue;
+      const mtime = await mtimeOf(p);
+      const prev = watchedFiles.get(p) ?? -1;
+      if (prev === -1) {
+        watchedFiles.set(p, mtime);
+        continue;
+      }
+      if (mtime !== prev && mtime > 0) {
+        watchedFiles.set(p, mtime);
+        const name = p.endsWith("reviews.json") ? "reviews"
+          : p.endsWith("annotations.json") ? "annotations"
+          : p.endsWith("queue.db") ? "queue"
+          : "usage";
+        sseBroadcast("change", { target: name, at: Date.now() });
+      }
+    }
+  }
+
+  // Poll watched files every 2 seconds while SSE clients are connected.
+  watchTimer = setInterval(() => {
+    void checkWatchFiles().catch(() => {});
+  }, 2_000);
+  watchTimer.unref?.();
+
+  // Heartbeat every 25s to keep connections alive through proxies.
+  const heartbeatTimer = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.write(": heartbeat\n\n");
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }, 25_000);
+  heartbeatTimer.unref?.();
+
   // Periodically pick up new GitHub cache reports so they appear without a
   // manual re-import. Skip if already scanning or no cache dir configured.
   if (config.githubCacheDir && scanIntervalMs > 0) {
@@ -171,7 +251,12 @@ export function createDashboardServer(config: DashboardConfig): Server {
       if (scanning) return;
       scanning = true;
       try {
+        const before = (await store.listReviews()).length;
         await importGithubCache({ cacheDir: config.githubCacheDir!, store });
+        const after = (await store.listReviews()).length;
+        if (after > before && sseClients.size > 0) {
+          sseBroadcast("change", { target: "reviews", at: Date.now(), newCount: after - before });
+        }
       } catch {
         // Best-effort: a failed scan must not crash the server.
       } finally {
@@ -465,6 +550,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
       }
 
       sendJson(res, 200, {
+        discussions: discussionStats(queuePath),
         totalReviews: reviews.length,
         totalConfirmed,
         totalRisks,
@@ -518,6 +604,28 @@ export function createDashboardServer(config: DashboardConfig): Server {
       } catch {
         sendJson(res, 503, { error: "Usage database unavailable" });
       }
+      return;
+    }
+
+    // --- GET /api/events - SSE stream for real-time updates ---------------
+    if (req.method === "GET" && path === "/api/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.write(": connected\n\n");
+      sseClients.add(res);
+      // Initialize watched file mtimes on first client connect.
+      if (watchedFiles.size === 0) {
+        for (const p of watchPaths()) {
+          if (p) watchedFiles.set(p, await mtimeOf(p));
+        }
+      }
+      req.on("close", () => {
+        sseClients.delete(res);
+      });
       return;
     }
 
@@ -761,6 +869,14 @@ export function createDashboardServer(config: DashboardConfig): Server {
   // Stop the scan timer when the server closes.
   server.on("close", () => {
     if (scanTimer) clearInterval(scanTimer);
+    if (watchTimer) clearInterval(watchTimer);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {}
+    }
+    sseClients.clear();
   });
 
   return server;

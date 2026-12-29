@@ -14,11 +14,13 @@
 // Vibe plan guard (plan.ts) pauses jobs before any spending and resumes them
 // after the plan renews.
 import { createServer, type Server } from "node:http";
+import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CommandFeedback, type ReviewSummary } from "./command-feedback.ts";
-import { appLogin, installationOctokit } from "./auth.ts";
+import { finishCheck, prepareCheck, scanDiscussions } from "./discussions.ts";
+import { appLogin, installationOctokit, resolveThread } from "./auth.ts";
 import { releaseRemote } from "../sandbox.ts";
 import { reviewPullRequest, type PullRequestResult } from "./pr.ts";
 import type { ReviewReport } from "../pipeline.ts";
@@ -32,6 +34,8 @@ import { metering, QuotaExceededError } from "../metering.ts";
 import { PlanGate, planHooks, PlanPausedError } from "../plan.ts";
 import { readBudgetWithoutPrompt } from "../acp.ts";
 import { allowedModelsFromEnv } from "../repo-config.ts";
+import { BOT_PR_COMMENT, extractPrAuthor, isBotAuthor } from "./bot-detector.ts";
+import { SqliteErrorCommentStore, upsertErrorComment, clearErrorComment } from "./error-comment.ts";
 import {
   DEFAULT_APP_SLUG,
   parseCommentCommand,
@@ -81,6 +85,14 @@ export interface WebhookConfig {
   allowedModels?: string[];
   /** Time limit of one job (NTREVIEW_JOB_TIMEOUT_MINUTES). Default: 90 minutes. */
   jobTimeoutMs?: number;
+  /** Total session timeout in ms (NTREVIEW_REVIEW_TIMEOUT_MS). Default: 10 min. */
+  reviewTimeoutMs?: number;
+  /** Idle session timeout in ms (NTREVIEW_REVIEW_IDLE_MS). Default: 6 min. */
+  reviewIdleMs?: number;
+  /** Post a comment on the PR when an automatic review fails terminally. Default: true. */
+  errorComments?: boolean;
+  /** Base URL of the dashboard, used in error comments for the details link. */
+  dashboardUrl?: string;
 }
 
 /** Per-job context handed to the job handler. */
@@ -115,6 +127,17 @@ export function jobTimeoutFromEnv(env: NodeJS.ProcessEnv): number {
     throw new Error("NTREVIEW_JOB_TIMEOUT_MINUTES must be an integer between 10 and 1440");
   }
   return minutes * 60_000;
+}
+
+/** Parse an optional integer env var in milliseconds. Returns undefined when unset. */
+function intFromEnv(env: NodeJS.ProcessEnv, key: string): number | undefined {
+  const raw = env[key];
+  if (raw === undefined || raw === "") return undefined;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${key} must be a positive integer (milliseconds)`);
+  }
+  return value;
 }
 
 /**
@@ -200,6 +223,10 @@ export async function configFromEnv(env: NodeJS.ProcessEnv = process.env): Promi
       join(env.NTREVIEW_DASHBOARD_DATA ?? join(process.cwd(), ".ntreview", "dashboard"), "queue-admin.db"),
     allowedModels: allowedModelsFromEnv(env),
     jobTimeoutMs: jobTimeoutFromEnv(env),
+    reviewTimeoutMs: intFromEnv(env, "NTREVIEW_REVIEW_TIMEOUT_MS"),
+    reviewIdleMs: intFromEnv(env, "NTREVIEW_REVIEW_IDLE_MS"),
+    errorComments: env.NTREVIEW_ERROR_COMMENTS !== "0",
+    dashboardUrl: env.NTREVIEW_DASHBOARD_URL,
   };
 }
 
@@ -266,6 +293,67 @@ export async function loadSavedReport(dir: string, number: number, head: string)
 }
 
 /**
+ * Post a comment on a bot-authored PR explaining that automatic review was
+ * skipped, with instructions to trigger manually. Uses the installation token.
+ */
+async function postBotComment(
+  config: WebhookConfig,
+  repoFullName: string,
+  number: number,
+  installationId: number,
+): Promise<void> {
+  const [owner, repo] = repoFullName.split("/");
+  const { octokit } = await installationOctokit(config.appId, config.privateKeyPem, installationId, {
+    repository: repoFullName,
+    publish: true,
+  });
+  await octokit.issues.createComment({
+    owner,
+    repo,
+    issue_number: number,
+    body: BOT_PR_COMMENT,
+  });
+}
+
+/** Post or update the error comment on a PR after a terminal review failure. */
+async function postErrorComment(
+  job: QueuedJob,
+  config: WebhookConfig,
+  store: SqliteErrorCommentStore,
+  category: string,
+): Promise<void> {
+  const event = job.event;
+  if (!("headSha" in event)) return;
+  const { octokit } = await installationOctokit(config.appId, config.privateKeyPem, event.installationId, {
+    repository: event.repoFullName,
+    publish: true,
+  });
+  await upsertErrorComment(
+    octokit,
+    store,
+    event.repoFullName,
+    event.number,
+    category,
+    event.headSha,
+    config.dashboardUrl,
+  );
+}
+
+/** Clear the error comment on a PR after a successful review. */
+async function clearErrorCommentOnSuccess(
+  job: QueuedJob,
+  config: WebhookConfig,
+  store: SqliteErrorCommentStore,
+): Promise<void> {
+  const event = job.event;
+  const { octokit } = await installationOctokit(config.appId, config.privateKeyPem, event.installationId, {
+    repository: event.repoFullName,
+    publish: true,
+  });
+  await clearErrorComment(octokit, store, event.repoFullName, event.number);
+}
+
+/**
  * Process one queued job. Returns a compact result label for persistence.
  * Handles result objects with status="error" (not just thrown exceptions).
  * Checks quota before starting; parks until UTC midnight when exhausted.
@@ -303,7 +391,7 @@ async function defaultHandleJob(
   // NTREVIEW_PUBLISH_REPOS stops publishing, even for queued jobs.
   const effectivePublish = job.publish && publishesTo(config, event.repoFullName);
   // The token only reaches this repository, read-only unless it publishes.
-  const scope = { repository: repo, publish: effectivePublish };
+  const scope = { repository: repo, publish: effectivePublish && event.action !== "feedback" };
   const { octokit, gitToken } = await installationOctokit(
     config.appId,
     config.privateKeyPem,
@@ -313,10 +401,15 @@ async function defaultHandleJob(
   const store = new ReviewStore(config.statePath);
   const startTime = Date.now() / 1000;
   // One sandbox per job, removed when the job ends.
-  const execution = config.runner ? { ...config.runner, key: `${reviewKey}:job-${job.id}` } : undefined;
+  const execution = event.action !== "feedback" && config.runner
+    ? { ...config.runner, key: `${reviewKey}:job-${job.id}` }
+    : undefined;
   const reportDir = join(config.cacheDir, "reports", owner, repo);
 
-
+  const check = event.action === "feedback" && effectivePublish
+    ? await prepareCheck(octokit, event, head => loadSavedReport(reportDir, event.number, head))
+    : undefined;
+  if (event.action === "feedback" && !check) return "skipped";
   const result = await reviewPullRequest(
     {
       octokit,
@@ -324,6 +417,7 @@ async function defaultHandleJob(
       store,
       cacheDir: config.cacheDir,
       publish: effectivePublish,
+      ...(effectivePublish && !check ? { lessons: (id: string) => queue.discussions.memory(id) } : {}),
       // A publishing review may request changes or dismiss earlier ones, even
       // with new requests turned off.
       ...(effectivePublish ? { appLogin: await appLogin(config.appId, config.privateKeyPem) } : {}),
@@ -332,10 +426,13 @@ async function defaultHandleJob(
       reviewOptions: {
         model: config.model,
         verifyModel: config.verifyModel,
+        ...(config.reviewTimeoutMs !== undefined ? { reviewTimeoutMs: config.reviewTimeoutMs } : {}),
+        ...(config.reviewIdleMs !== undefined ? { reviewIdleMs: config.reviewIdleMs } : {}),
         ...metering(usage, reviewKey),
         signal: context.signal,
         repoConfig: { allowedModels: config.allowedModels },
         ...(execution ? { execution: { access: execution } } : {}),
+        ...(check ? { recheck: { finding: check.finding, reply: check.reply.text } } : {}),
         deadline,
         ...(plan?.enabled ? planHooks(plan) : {}),
       },
@@ -344,7 +441,7 @@ async function defaultHandleJob(
         (await installationOctokit(config.appId, config.privateKeyPem, event.installationId, scope)).octokit,
       saveReport: async (report) => {
         await mkdir(reportDir, { recursive: true, mode: 0o700 });
-        const suffix = event.action === "deep" ? "-deep" : "";
+        const suffix = event.action === "deep" ? "-deep" : event.action === "sast" ? "-sast" : "";
         const output = join(reportDir, `${event.number}-${report.head}${suffix}.json`);
         // A failed rerun keeps the report of the review it repeats: the next
         // push reuses it, the dashboard shows it. The queue keeps the failure.
@@ -383,6 +480,7 @@ async function defaultHandleJob(
         ? {
           requester: event.requester,
           deep: event.action === "deep",
+          sast: event.action === "sast",
           ...(event.requestedAt !== undefined ? { requestedAt: event.requestedAt } : {}),
         }
         : { headSha: event.headSha, baseSha: event.baseSha }),
@@ -394,6 +492,11 @@ async function defaultHandleJob(
   // Handle result objects with error status. QuotaExceededError propagates
   // from the pipeline. Classify other failures using the queue retry policy.
   if (result.status === "error") throw reviewFailure(result);
+  if (event.action === "feedback" && check) {
+    const verdict = result.report?.verification.verdicts[0];
+    if (!verdict) return result.status === "stale" ? "stale" : "skipped";
+    return finishCheck(octokit, event, queue.discussions, check, verdict, context.assertActive);
+  }
   context.reviewId = result.reviewId;
   context.report = result.report;
   return result.inline === false ? "published:body" : result.status;
@@ -409,6 +512,13 @@ export function createWebhookServer(
   const feedback = new CommandFeedback(queue, (repo) => publishesTo(config, repo),
     async (installation, repo) => (await installationOctokit(config.appId, config.privateKeyPem, installation,
       { repository: repo, publish: true }, AbortSignal.timeout(5000))).octokit, log);
+  // Error comments on failed automatic reviews. Separate SQLite connection
+  // to the same queue database: SQLite handles concurrent readers fine.
+  // Only active when publishing is enabled: dry-run never writes to GitHub.
+  const errorCommentsEnabled = config.errorComments !== false && config.publish;
+  const errorCommentStore = errorCommentsEnabled
+    ? new SqliteErrorCommentStore(new Database(config.queuePath ?? join(config.cacheDir, "queue.db")))
+    : null;
   let usage = options.usageMonitor;
   let plan: PlanGate | undefined;
   let releaseWorker: (() => void) | undefined;
@@ -422,7 +532,49 @@ export function createWebhookServer(
   let adminTimer: ReturnType<typeof setInterval> | null = null;
   const adminPath = config.adminPath;
 
+  // Installation tokens are scoped to one repository. Limit the number of
+  // requests per round and rotate through the backlog.
+  let scanning: Promise<void> | undefined;
+  let scanTimer: ReturnType<typeof setInterval> | undefined;
+  const scanned = new Map<number, number>();
+  const unavailable = new Map<string, number>();
+  async function scan() {
+    const targets = queue.discussionTargets()
+      .filter(({ id, target }) => (scanned.get(id) ?? 0) <= Date.now() && publishesTo(config, target.repoFullName))
+      .sort((a, b) => (scanned.get(a.id) ?? 0) - (scanned.get(b.id) ?? 0));
+    for (const { id, target } of targets.slice(0, 12)) {
+      if (stopped) break;
+      const repo = target.repoFullName.split("/")[1]!;
+      scanned.set(id, Date.now());
+      if ((unavailable.get(target.repoFullName) ?? 0) > Date.now()) continue;
+      try {
+        const { octokit } = await installationOctokit(config.appId, config.privateKeyPem, target.installationId,
+          { repository: repo, publish: false }, AbortSignal.timeout(8000));
+        if (stopped) break;
+        const closed = await scanDiscussions(octokit, target, queue, async (thread, stillCurrent) => {
+          const resolved = await resolveThread(config.appId, config.privateKeyPem, target.installationId,
+            repo, thread, async () => !stopped && await stillCurrent() && !stopped);
+          if (resolved) log(`resolved review thread on ${target.repoFullName}#${target.number}`);
+          return resolved;
+        });
+        if (closed) scanned.set(id, Date.now() + 24 * 3600_000);
+      } catch (error) {
+        if ((error as { status?: number }).status === 422) {
+          unavailable.set(target.repoFullName, Date.now() + 24 * 3600_000);
+        }
+        log(`cannot sync review threads for ${target.repoFullName}#${target.number}`);
+        scanned.set(id, Date.now() + 15 * 60_000);
+      }
+    }
+  }
+  function scheduleDiscussionScan() {
+    if (!scanning && !stopped) scanning = scan().catch(() => log("cannot read discussion targets"))
+      .finally(() => { scanning = undefined; });
+  }
+
   async function dispose() {
+    if (scanTimer) clearInterval(scanTimer);
+    await scanning;
     await feedback.close();
     if (adminTimer) clearInterval(adminTimer);
     admin?.close();
@@ -511,8 +663,13 @@ export function createWebhookServer(
         try {
           void feedback.update(job);
           const result = await handleJob(job, config, context);
-          if (queue.complete(job.id, result)) log(`job ${job.id} (${job.deliveryId}): ${result}`);
-          else log(`job ${job.id}: cancelled, result discarded`);
+          if (queue.complete(job.id, result)) {
+            log(`job ${job.id} (${job.deliveryId}): ${result}`);
+            // A successful review clears any previous error comment on the PR.
+            if (errorCommentStore && result === "published" && !("requester" in job.event) && publishesTo(config, job.event.repoFullName)) {
+              void clearErrorCommentOnSuccess(job, config, errorCommentStore).catch(() => {});
+            }
+          } else log(`job ${job.id}: cancelled, result discarded`);
         } catch (error) {
           if (queue.status(job.id) !== "running" && queue.status(job.id) !== "publishing") {
             log(`job ${job.id}: cancelled`);
@@ -529,11 +686,22 @@ export function createWebhookServer(
               // that needs more than a whole day would restart every day.
               const { detail } = queue.fail(job.id, error);
               log(`job ${job.id}: ${error.scope} quota too small for this review (${error.key}), terminal${why(detail)}`);
+              if (errorCommentStore && !("requester" in job.event) && publishesTo(config, job.event.repoFullName)) {
+                void postErrorComment(job, config, errorCommentStore, "quota_exhausted").catch(() => {});
+              }
             }
           } else {
             const { retry, dead, category, refused, detail } = queue.fail(job.id, error);
             const cause = refused ? `publication refused by GitHub, ${category}` : category;
-            if (dead) log(`job ${job.id}: dead (${cause})${why(detail)}`);
+            if (dead) {
+              log(`job ${job.id}: dead (${cause})${why(detail)}`);
+              // Post an error comment on the PR for terminal failures of
+              // automatic reviews. Command-triggered reviews already have
+              // their tracking comment updated by CommandFeedback.
+              if (errorCommentStore && !refused && !("requester" in job.event) && publishesTo(config, job.event.repoFullName)) {
+                void postErrorComment(job, config, errorCommentStore, category).catch(() => {});
+              }
+            }
             else if (retry) log(`job ${job.id}: retry scheduled (${cause})${why(detail)}`);
             else log(`job ${job.id}: check publication manually (${category})${why(detail)}`);
           }
@@ -609,13 +777,38 @@ export function createWebhookServer(
         return;
       }
 
-      // Persist BEFORE responding 202. Deduplicate by X-GitHub-Delivery.
+      // Validate delivery ID first: bot skips must also deduplicate redeliveries.
       const deliveryId = req.headers["x-github-delivery"];
       if (typeof deliveryId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(deliveryId)) {
         res.writeHead(400);
         res.end("missing or invalid delivery id");
         return;
       }
+
+      // Skip automatic reviews for bot-authored PRs (renovate, dependabot, etc.).
+      // Post a comment inviting a human to trigger a review manually.
+      // The delivery is recorded (without a job) so redeliveries are deduplicated.
+      if (kind === "pull_request" && event.action !== "feedback" && !("requester" in event)) {
+        const author = extractPrAuthor(payload);
+        if (author && isBotAuthor(author.login, author.type)) {
+          const recorded = queue.recordSkippedDelivery(deliveryId, event.action);
+          if (!recorded) {
+            res.writeHead(202);
+            res.end("duplicate");
+            return;
+          }
+          log(`bot PR detected: ${author.login} on ${event.repoFullName}#${event.number}, skipping auto-review`);
+          // Post the bot comment asynchronously; don't block the webhook response.
+          void postBotComment(config, event.repoFullName, event.number, event.installationId).catch((err) => {
+            log(`bot comment failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+          res.writeHead(202);
+          res.end("bot-skipped");
+          return;
+        }
+      }
+
+      // Persist BEFORE responding 202. Deduplicate by X-GitHub-Delivery.
       const enqueued = queue.enqueue(deliveryId, event, publishesTo(config, event.repoFullName));
       if (!enqueued) {
         res.writeHead(202);
@@ -666,6 +859,11 @@ export function createWebhookServer(
       if (recovered.running > 0) log(`recovered ${recovered.running} interrupted job(s)`);
       if (recovered.publishing > 0)
         log(`${recovered.publishing} job(s) interrupted during publication - manual review needed`);
+      if (!options.handleJob && config.publish) {
+        scanTimer = setInterval(scheduleDiscussionScan, 120_000);
+        scanTimer.unref();
+        scheduleDiscussionScan();
+      }
       pollTimer = setInterval(wake, WORKER_POLL_MS);
       pollTimer.unref?.();
       applyAdminCommands();
