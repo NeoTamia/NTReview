@@ -27,6 +27,14 @@ export function createAppJwt(appId: string, privateKeyPem: string, now = Date.no
 /** Read-only permissions of a token for a job that will not publish. */
 export const READ_ONLY_PERMISSIONS = { contents: "read", metadata: "read", pull_requests: "read" } as const;
 
+/** Write permissions added when the job publishes: PR review, check runs, labels. */
+const PUBLISH_PERMISSIONS = {
+  ...READ_ONLY_PERMISSIONS,
+  pull_requests: "write",
+  checks: "write",
+  issues: "write",
+} as const;
+
 type TokenScope = { repository: string; publish: boolean };
 
 /**
@@ -37,7 +45,7 @@ type TokenScope = { repository: string; publish: boolean };
 export function tokenRequestBody(scope: TokenScope): Record<string, unknown> {
   return {
     repositories: [scope.repository],
-    permissions: scope.publish ? { ...READ_ONLY_PERMISSIONS, pull_requests: "write" } : READ_ONLY_PERMISSIONS,
+    permissions: scope.publish ? PUBLISH_PERMISSIONS : READ_ONLY_PERMISSIONS,
   };
 }
 

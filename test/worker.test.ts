@@ -193,7 +193,7 @@ test("a publication refused by GitHub ends the job, an unknown outcome never doe
   // A token lasts one hour: the calls after the review use a second one.
   expect(tokens).toEqual(["GET token t1", "GET token t2", "POST token t2", "POST token t2"]);
   // A publishing job must never receive the thread resolver's Contents:write.
-  const publishing = { repositories: ["demo"], permissions: { contents: "read", metadata: "read", pull_requests: "write" } };
+  const publishing = { repositories: ["demo"], permissions: { contents: "read", metadata: "read", pull_requests: "write", checks: "write", issues: "write" } };
   expect(mints).toEqual([publishing, publishing]);
   expect(await state.pendingPublication("octo/demo", 1)).toBeUndefined();
 
