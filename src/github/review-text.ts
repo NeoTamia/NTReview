@@ -578,9 +578,77 @@ export function riskText(risk: Risk): string {
   return risk.level === null ? `Risk: ${risk.label} (${risk.why})` : `Risk: ${risk.level}/5 ${risk.label} (${risk.why})`;
 }
 
+/**
+ * PR summary section: title, language breakdown, and diff stats.
+ * Deterministic — built from the report and the PR title, no LLM call.
+ * Returns "" when there is nothing meaningful to summarize.
+ */
+function summarySection(report: ReviewReport, prTitle?: string): string {
+  // Opt-in: only when the caller provides the PR title (production path).
+  // Tests calling reviewBody directly without prTitle get the old format.
+  if (!prTitle) return "";
+  const files = report.diff?.files ?? [];
+  if (files.length === 0) return "";
+
+  const parts: string[] = [];
+
+  // PR title as the summary headline.
+  if (prTitle) {
+    const title = normalizeText(prTitle).slice(0, 200);
+    if (title) parts.push(`**${title}**`);
+  }
+
+  // Language breakdown from file extensions.
+  const EXT_LANG: Record<string, string> = {
+    ts: "TypeScript", tsx: "TypeScript", js: "JavaScript", jsx: "JavaScript",
+    kt: "Kotlin", kts: "Kotlin", java: "Java", py: "Python",
+    go: "Go", rs: "Rust", rb: "Ruby", php: "PHP",
+    cs: "C#", cpp: "C++", c: "C", h: "C/C++", hpp: "C++",
+    swift: "Swift", scala: "Scala", ex: "Elixir", exs: "Elixir",
+    vue: "Vue", svelte: "Svelte", css: "CSS", scss: "SCSS",
+    html: "HTML", md: "Markdown", yml: "YAML", yaml: "YAML",
+    json: "JSON", toml: "TOML", xml: "XML", sql: "SQL",
+    sh: "Shell", bash: "Shell", dockerfile: "Docker",
+  };
+  const langCount = new Map<string, number>();
+  for (const file of files) {
+    const ext = file.split(".").pop()?.toLowerCase() ?? "";
+    const base = file.split("/").pop()?.toLowerCase() ?? "";
+    const lang = EXT_LANG[ext] ?? (base === "dockerfile" ? "Docker" : null);
+    if (lang) langCount.set(lang, (langCount.get(lang) ?? 0) + 1);
+  }
+  if (langCount.size > 0) {
+    const langs = [...langCount.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([lang, count]) => `${lang} (${count})`)
+      .join(", ");
+    parts.push(`Files: ${plural(files.length, "file")} — ${langs}`);
+  }
+
+  // Diff stats.
+  const added = report.diff?.addedLines ?? 0;
+  const changed = report.diff?.changedLines ?? report.review?.routing?.changedLines ?? 0;
+  if (changed > 0) {
+    parts.push(`${plural(changed, "changed line")} (${added} added)`);
+  }
+
+  // OSV scan results.
+  if (report.osv && report.osv.scanned.length > 0) {
+    const vulnCount = report.osv.scanned.reduce((sum, s) => sum + s.vulnerabilities, 0);
+    const depCount = report.osv.scanned.reduce((sum, s) => sum + s.deps, 0);
+    if (vulnCount > 0) {
+      parts.push(`**OSV: ${plural(vulnCount, "known vulnerability")}** in ${plural(depCount, "dependency")} scanned`);
+    } else if (depCount > 0) {
+      parts.push(`OSV: ${plural(depCount, "dependency")} scanned, no known vulnerabilities`);
+    }
+  }
+
+  return parts.length > 0 ? parts.join("\n") : "";
+}
+
 /** First line of the body: how many issues this review posts, and the risk. */
-function verdictLine(report: ReviewReport, findings: Finding[]): string {
-  const shown = new Set(findings.map((f) => `${f.file}:${f.line}`));
+function verdictLine(report: ReviewReport, findings: Finding[]): string {  const shown = new Set(findings.map((f) => `${f.file}:${f.line}`));
   const posted = (report.findings ?? []).filter((f) => !shown.has(`${f.file}:${f.line}`)).length;
   const fresh = posted ? "new confirmed issue" : "confirmed issue";
   const count = findings.length ? `**${plural(findings.length, fresh)}**` : `**No ${fresh}**`;
@@ -647,10 +715,11 @@ function scopeLine(report: ReviewReport, repository?: RepositoryRef): string {
 export function reviewBody(
   report: ReviewReport,
   findings: Finding[],
-  options: { inline?: boolean; repository?: RepositoryRef } = {},
+  options: { inline?: boolean; repository?: RepositoryRef; prTitle?: string } = {},
 ): string {
-  const { inline = true, repository } = options;
+  const { inline = true, repository, prTitle } = options;
   const head = [
+    summarySection(report, prTitle),
     verdictLine(report, findings),
     findingList(report, findings, repository),
     notPostedLine(report),

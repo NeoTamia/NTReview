@@ -394,7 +394,7 @@ export async function reviewPullRequest(
         ...target,
         commit_id: headSha,
         event,
-        body: reviewBody(report, fresh, { inline, repository }),
+        body: reviewBody(report, fresh, { inline, repository, prTitle: current.title }),
         ...(inline
           ? {
             comments: fresh.map((f) => ({
