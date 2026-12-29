@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>NTReview - Tableau de bord</title>
+<title>NTReview - Dashboard</title>
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
 <style>
   :root {
@@ -714,9 +714,9 @@
         <span id="live-label">Connecting…</span>
       </div>
       <nav>
-        <button id="nav-synthesis" class="active" data-view="synthesis">Synthèse</button>
-        <button id="nav-history" data-view="history">Historique</button>
-        <button id="nav-queue" data-view="queue">File</button>
+        <button id="nav-synthesis" class="active" data-view="synthesis">Overview</button>
+        <button id="nav-history" data-view="history">History</button>
+        <button id="nav-queue" data-view="queue">Queue</button>
       </nav>
     </div>
   </header>
@@ -726,7 +726,7 @@
 <div class="modal-overlay" id="annotation-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal">
     <h3 id="modal-title">Annoter</h3>
-    <textarea id="modal-note" placeholder="Note (optionnel) - pourquoi ce faux positif ?" maxlength="2000" aria-label="Note d'annotation"></textarea>
+    <textarea id="modal-note" placeholder="Note (optional) - why is this a false positive?" maxlength="2000" aria-label="Note d'annotation"></textarea>
     <div class="modal-actions">
       <button class="btn" id="modal-cancel">Annuler</button>
       <button class="btn btn-primary" id="modal-submit">Confirmer</button>
@@ -755,37 +755,37 @@ let queueStatus = "";
 let queueTimer = null;
 const QUEUE_REFRESH_MS = 10000;
 const QUEUE_STATUS_LABELS = {
-  pending: ["En attente", "gray"],
-  running: ["En cours", "blue"],
-  publishing: ["Publication incertaine", "orange"],
-  done: ["Terminé", "green"],
-  dead: ["Échec", "red"],
-  quota_wait: ["Reporté", "yellow"],
-  cancelled: ["Annulé", "gray"],
+  pending: ["Pending", "gray"],
+  running: ["Running", "blue"],
+  publishing: ["Uncertain publication", "orange"],
+  done: ["Done", "green"],
+  dead: ["Failed", "red"],
+  quota_wait: ["Deferred", "yellow"],
+  cancelled: ["Cancelled", "gray"],
 };
 const QUEUE_ERROR_LABELS = {
-  network: "réseau", http_429: "limitation HTTP 429", http_5xx: "erreur serveur", http_4xx: "requête refusée",
-  github_auth: "authentification GitHub", github_not_found: "introuvable sur GitHub", vibe_acp: "connexion Vibe",
-  timeout: "délai dépassé", rate_limit: "limitation de débit", quota_exhausted: "quota épuisé",
-  diff_too_large: "diff trop volumineux", session_timeout: "session trop longue", review_deadline: "durée maximale du job atteinte", terminal: "erreur définitive", unknown: "erreur inconnue", interrupted: "interrompu",
-  invalid_submission: "propositions du modèle invalides", missing_submission: "aucune proposition du modèle",
-  invalid_verdict: "verdict de vérification invalide", model_stopped: "session arrêtée par le modèle",
-  repo_config: "configuration du dépôt invalide", git: "erreur Git", acp_protocol: "erreur du protocole Vibe",
-  parse_error: "réponse JSON illisible", filesystem: "erreur de fichier", review_failed: "review en échec (voir le rapport)",
-  "cancelled:admin": "annulé par un administrateur", "quota:day": "quota quotidien",
-  "plan:reserve": "réserve du forfait", "plan:plan_exhausted": "forfait épuisé",
-  "plan:deep_cutoff": "passes approfondies suspendues", "plan:budget_missing": "relevé du forfait absent",
-  "plan:budget_stale": "relevé du forfait périmé", "plan:budget_pre_reset": "relevé antérieur au renouvellement",
+  network: "network", http_429: "HTTP 429 rate limit", http_5xx: "server error", http_4xx: "request refused",
+  github_auth: "GitHub authentication", github_not_found: "not found on GitHub", vibe_acp: "Vibe connection",
+  timeout: "timeout", rate_limit: "rate limit", quota_exhausted: "quota exhausted",
+  diff_too_large: "diff too large", session_timeout: "session too long", review_deadline: "job deadline reached", terminal: "terminal error", unknown: "unknown error", interrupted: "interrupted",
+  invalid_submission: "invalid model submissions", missing_submission: "no model submission",
+  invalid_verdict: "invalid verification verdict", model_stopped: "model stopped the session",
+  repo_config: "invalid repo configuration", git: "Git error", acp_protocol: "Vibe protocol error",
+  parse_error: "unreadable JSON response", filesystem: "filesystem error", review_failed: "review failed (see report)",
+  "cancelled:admin": "cancelled by an administrator", "quota:day": "daily quota",
+  "plan:reserve": "plan reserve", "plan:plan_exhausted": "plan exhausted",
+  "plan:deep_cutoff": "deep passes suspended", "plan:budget_missing": "plan snapshot missing",
+  "plan:budget_stale": "stale plan snapshot", "plan:budget_pre_reset": "snapshot predates renewal",
 };
 const COMMAND_LABELS = {
-  requested: ["Transmise au worker", "blue"], applied: ["Appliquée", "green"],
-  rejected: ["Refusée", "red"], expired: ["Expirée", "gray"],
+  requested: ["Sent to worker", "blue"], applied: ["Applied", "green"],
+  rejected: ["Refused", "red"], expired: ["Expired", "gray"],
 };
 const COMMAND_REASONS = {
-  publishing: "publication en cours ou incertaine", not_cancellable: "état non annulable",
-  not_retryable: "état non relançable", retry_limit: "limite de relances atteinte",
-  not_found: "job introuvable", still_running: "annulation encore en cours", expired: "worker indisponible",
-  invalid: "requête invalide",
+  publishing: "publication in progress or uncertain", not_cancellable: "status not cancellable",
+  not_retryable: "status not retryable", retry_limit: "retry limit reached",
+  not_found: "job not found", still_running: "cancellation still in progress", expired: "worker unavailable",
+  invalid: "invalid request",
 };
 let filterRepo = "";
 let filterStatus = "";
@@ -806,7 +806,7 @@ function esc(text) {
 
 function fmtNum(n) {
   if (n == null) return "-";
-  return n.toLocaleString("fr-FR");
+  return n.toLocaleString("en-US");
 }
 
 function modelName(id) {
@@ -822,7 +822,7 @@ function modelName(id) {
 }
 
 function fmtDuration(seconds) {
-  if (seconds == null) return "indisponible";
+  if (seconds == null) return "unavailable";
   if (seconds < 60) return seconds.toFixed(1).replace(".", ",") + " s";
   const m = Math.floor(Math.round(seconds) / 60);
   const s = Math.round(seconds) % 60;
@@ -833,7 +833,7 @@ function fmtDate(iso) {
   if (!iso) return "-";
   try {
     const d = new Date(iso);
-    return d.toLocaleDateString("fr-FR", {
+    return d.toLocaleDateString("en-US", {
       day: "2-digit", month: "2-digit", year: "numeric",
       hour: "2-digit", minute: "2-digit",
     });
@@ -884,7 +884,7 @@ async function initCsrf() {
     const data = await api("/api/csrf");
     csrfToken = data.csrfToken;
   } catch (e) {
-    showToast("Impossible d'initialiser la session: " + e.message, "error");
+    showToast("Failed to initialize session: " + e.message, "error");
   }
 }
 
@@ -1232,26 +1232,26 @@ async function renderSynthesis(epoch) {
 
     let html = "";
     html += '<div class="stats-grid">';
-    html += statCard("Analyses", fmtNum(stats.totalReviews), "", "tous dépôts confondus");
-    html += statCard("Confirmées", fmtNum(stats.totalConfirmed), "green", "régressions selon GLM");
-    html += statCard("Risques", fmtNum(stats.totalRisks), "yellow", "compatibilité");
-    html += statCard("Faux positifs", fmtNum(stats.totalFalsePositives), "", "signalés manuellement");
+    html += statCard("Reviews", fmtNum(stats.totalReviews), "", "across all repositories");
+    html += statCard("Confirmed", fmtNum(stats.totalConfirmed), "green", "regressions per GLM");
+    html += statCard("Risks", fmtNum(stats.totalRisks), "yellow", "compatibility");
+    html += statCard("False positives", fmtNum(stats.totalFalsePositives), "", "reported manually");
     if (stats.discussions && stats.discussions.threads) {
       const d = stats.discussions;
-      html += statCard("Retours GitHub", "👍 " + fmtNum(d.up) + " · 👎 " + fmtNum(d.down), "",
-        fmtNum(d.threads) + " fils · " + fmtNum(d.verified) + " retours vérifiés" +
-        (d.pending ? " · " + fmtNum(d.pending) + " à résoudre" : ""));
+      html += statCard("GitHub Feedback", "👍 " + fmtNum(d.up) + " · 👎 " + fmtNum(d.down), "",
+        fmtNum(d.threads) + " threads · " + fmtNum(d.verified) + " verified replies" +
+        (d.pending ? " · " + fmtNum(d.pending) + " to resolve" : ""));
     }
-    html += statCard("Rejets GLM", fmtNum(stats.totalRejected), "dim", "propositions écartées");
-    html += statCard("Erreurs", fmtNum(stats.totalErrors), stats.totalErrors > 0 ? "red" : "dim", "sessions échouées");
-    html += statCard("Tokens (hors cache)",
-      tokensAvailable ? fmtNum(stats.totalTokens) : "indisponible",
+    html += statCard("GLM rejections", fmtNum(stats.totalRejected), "dim", "discarded proposals");
+    html += statCard("Errors", fmtNum(stats.totalErrors), stats.totalErrors > 0 ? "red" : "dim", "failed sessions");
+    html += statCard("Tokens (uncached)",
+      tokensAvailable ? fmtNum(stats.totalTokens) : "unavailable",
       tokensAvailable ? "blue" : "dim",
-      tokensAvailable ? stats.reviewsWithTokens + "/" + stats.totalReviews + " analyses" : "non mesuré");
-    html += statCard("Durée totale",
-      durationAvailable ? fmtDuration(stats.totalDurationSeconds) : "indisponible",
+      tokensAvailable ? stats.reviewsWithTokens + "/" + stats.totalReviews + " analyses" : "not measured");
+    html += statCard("Total duration",
+      durationAvailable ? fmtDuration(stats.totalDurationSeconds) : "unavailable",
       durationAvailable ? "blue" : "dim",
-      durationAvailable ? stats.reviewsWithDuration + "/" + stats.totalReviews + " analyses" : "non mesuré");
+      durationAvailable ? stats.reviewsWithDuration + "/" + stats.totalReviews + " analyses" : "not measured");
     html += "</div>";
 
     // Quota state and Vibe plan budget (only when data exists - no fake measures).
@@ -1264,8 +1264,8 @@ async function renderSynthesis(epoch) {
 
     if (stats.totalReviews > 0) {
       html += '<div class="charts-row">';
-      html += barChart("Analyses par dépôt", stats.byRepo, "var(--accent)");
-      html += barChart("Passes de review par modèle", stats.byModel, "var(--blue)");
+      html += barChart("Reviews by repository", stats.byRepo, "var(--accent)");
+      html += barChart("Review passes by model", stats.byModel, "var(--blue)");
       html += "</div>";
     }
 
@@ -1306,14 +1306,14 @@ function renderQuotas(quotas, reviewKey) {
     const pct = Math.round(b.usagePercentage * 10) / 10;
     const pctClass = pct >= 90 ? "red" : pct >= 70 ? "yellow" : "green";
     html += '<div class="stats-grid" style="margin-bottom:12px">';
-    html += statCard("Forfait Vibe", pct + " %", pctClass,
-      "utilisé - observé le " + fmtDate(b.snapshotsAt));
+    html += statCard("Vibe plan", pct + " %", pctClass,
+      "used - observed on " + fmtDate(b.snapshotsAt));
     if (b.resetAt) {
-      html += statCard("Renouvellement", fmtDate(b.resetAt), "dim",
-        b.paygEnabled ? "dépassement payant activé" : "pas de dépassement payant");
+      html += statCard("Renewal", fmtDate(b.resetAt), "dim",
+        b.paygEnabled ? "pay-as-you-go enabled" : "no pay-as-you-go");
     } else {
-      html += statCard("Renouvellement", "inconnu", "dim",
-        b.paygEnabled ? "dépassement payant activé" : "pas de dépassement payant");
+      html += statCard("Renewal", "unknown", "dim",
+        b.paygEnabled ? "pay-as-you-go enabled" : "no pay-as-you-go");
     }
     html += "</div>";
   }
@@ -1325,9 +1325,9 @@ function renderQuotas(quotas, reviewKey) {
       if (q.kind === "pr" && !reviewKey) continue;
       // Skip PR-scoped quotas that don't match the current review.
       if (q.kind === "pr" && reviewKey && q.key !== reviewKey) continue;
-      const label = q.kind === "day" ? "Journée UTC du " + q.period : "PR " + q.key;
+      const label = q.kind === "day" ? "UTC day " + q.period : "PR " + q.key;
       const pct = q.usedTokens === null ? null : Math.round(q.usedTokens / q.limitTokens * 100);
-      const text = pct === null ? "Mesure incomplète · suspendu"
+      const text = pct === null ? "Incomplete measurement · suspended"
         : fmtNum(q.usedTokens) + " / " + fmtNum(q.limitTokens) + " hors cache (" + pct + " %)";
       html += '<p>' + esc(label) + ' · ' + esc(text) + '</p>';
     }
@@ -1339,15 +1339,15 @@ function renderQuotas(quotas, reviewKey) {
 }
 
 const PLAN_ACTIONS = {
-  allow: ["Reviews autorisées", "green"],
-  no_deep: ["Passes approfondies suspendues", "yellow"],
-  pause: ["Reviews automatiques en pause", "red"],
+  allow: ["Reviews allowed", "green"],
+  no_deep: ["Deep passes suspended", "yellow"],
+  pause: ["Automatic reviews paused", "red"],
 };
 const PLAN_REASONS = {
-  ok: "forfait sous les seuils", deep_cutoff: "seuil des passes approfondies atteint",
-  reserve: "réserve personnelle atteinte", plan_exhausted: "forfait épuisé",
-  budget_missing: "aucun relevé du forfait", budget_stale: "relevé trop ancien",
-  budget_pre_reset: "relevé antérieur au renouvellement", disabled: "garde-fou désactivé",
+  ok: "plan under thresholds", deep_cutoff: "deep pass threshold reached",
+  reserve: "personal reserve reached", plan_exhausted: "plan exhausted",
+  budget_missing: "no plan snapshot", budget_stale: "snapshot too old",
+  budget_pre_reset: "snapshot predates renewal", disabled: "guard disabled",
 };
 
 /** Plan guard policy and latest decisions (all values escaped). */
@@ -1482,7 +1482,7 @@ async function renderHistory(epoch) {
 
     let html = "";
     html += '<div class="filters">';
-    html += '<input type="search" id="filter-search" placeholder="Rechercher (dépôt, PR, SHA, modèle…)" value="' + esc(filterSearch) + '" aria-label="Rechercher">';
+    html += '<input type="search" id="filter-search" placeholder="Search (repo, PR, SHA, model…)" value="' + esc(filterSearch) + '" aria-label="Rechercher">';
     html += '<select id="filter-repo" aria-label="Filtrer par dépôt">';
     html += '<option value="">Tous les dépôts</option>';
     for (const repo of repos) {
@@ -1628,8 +1628,8 @@ function queueErrorLabel(code) {
   if (QUEUE_ERROR_LABELS[code]) return QUEUE_ERROR_LABELS[code];
   const base = code.replace(/^(publishing_uncertain|publication_refused):/, "").split(":")[0];
   const label = QUEUE_ERROR_LABELS[base] || code;
-  if (code.startsWith("publishing_uncertain:")) return "publication incertaine (" + label + ")";
-  if (code.startsWith("publication_refused:")) return "publication refusée par GitHub, rien n’a été publié (" + label + ")";
+  if (code.startsWith("publishing_uncertain:")) return "uncertain publication (" + label + ")";
+  if (code.startsWith("publication_refused:")) return "publication refused by GitHub, nothing was posted (" + label + ")";
   return label;
 }
 
@@ -1649,7 +1649,7 @@ function queueErrorDetailText(detail) {
  * request is local: only the administrator secret shows them.
  */
 function queueDetailsHint(admin) {
-  const base = "Le détail des échecs est réservé à la machine locale et aux administrateurs.";
+  const base = "Failure details are reserved for the local machine and administrators.";
   if (admin && admin.mode === "off") {
     return base + " Le mode administrateur est désactivé (NTREVIEW_DASHBOARD_ADMIN=off) : réglez-le sur local ou token pour l’afficher.";
   }
@@ -1669,7 +1669,7 @@ const QUEUE_DETAIL_STATUSES = { dead: true, pending: true, publishing: true };
  * demand. `openIds` keeps a detail open across the automatic refresh.
  */
 function queueErrorCell(job, openIds) {
-  let html = esc(queueErrorLabel(job.error) || (job.result ? "résultat : " + job.result : ""));
+  let html = esc(queueErrorLabel(job.error) || (job.result ? "result: " + job.result : ""));
   const text = QUEUE_DETAIL_STATUSES[job.status] ? queueErrorDetailText(job.errorDetail) : "";
   if (text) {
     const open = openIds && openIds.has(String(job.id)) ? " open" : "";
@@ -1689,7 +1689,7 @@ function renderAdminBox(admin) {
     html += '<p>Session administrateur active. <button class="btn" id="admin-logout">Se déconnecter</button></p>';
   } else if (admin.tokenLogin) {
     html += '<p class="text-dim">Lecture seule. Saisissez le secret administrateur dédié pour annuler ou relancer des jobs.</p>';
-    html += '<div class="filters"><input type="password" id="admin-token" autocomplete="off" aria-label="Secret administrateur" placeholder="Secret administrateur">';
+    html += '<div class="filters"><input type="password" id="admin-token" autocomplete="off" aria-label="Admin secret" placeholder="Admin secret">';
     html += '<button class="btn btn-primary" id="admin-login-submit">Se connecter</button></div>';
   } else if (admin.tokenConfigured && !admin.secureTransport) {
     html += '<p class="text-dim">Lecture seule. Sur le réseau local en HTTP, la connexion administrateur est refusée. Utilisez l’adresse HTTPS Tailscale ou la machine elle-même.</p>';
@@ -1808,9 +1808,9 @@ async function queueAction(jobId, action) {
   if (!window.confirm(question)) return;
   try {
     await api("/api/queue/jobs/" + encodeURIComponent(jobId) + "/" + action, { method: "POST", body: {} });
-    showToast("Demande transmise au worker", "success");
+    showToast("Request sent to worker", "success");
   } catch (e) {
-    showToast("Refusé : " + e.message, "error");
+    showToast("Refused: " + e.message, "error");
   }
   renderRoute();
 }
@@ -1823,9 +1823,9 @@ async function adminLogin() {
   try {
     const data = await api("/api/admin/login", { method: "POST", body: { token: token } });
     csrfToken = data.csrfToken;
-    showToast("Session administrateur ouverte pour 30 minutes", "success");
+    showToast("Admin session opened for 30 minutes", "success");
   } catch (e) {
-    showToast("Connexion refusée : " + e.message, "error");
+    showToast("Login refused: " + e.message, "error");
   }
   renderRoute();
 }
@@ -1886,14 +1886,14 @@ function renderDetail(detail, quotas) {
   html += "</div></div>";
 
   html += '<div class="detail-grid">';
-  html += statCard("Statut", entry.status === "ok" ? "OK" : "Erreur", entry.status === "ok" ? "green" : "red", "");
-  html += statCard("Confirmées", fmtNum(entry.summary.confirmed), entry.summary.confirmed > 0 ? "green" : "dim", "régressions");
-  html += statCard("Risques", fmtNum(entry.summary.risks), entry.summary.risks > 0 ? "yellow" : "dim", "compatibilité");
-  html += statCard("Rejets GLM", fmtNum(entry.summary.rejected), "dim", "propositions écartées");
-  html += statCard("Candidats", fmtNum(entry.summary.candidates), "dim", "propositions reçues");
-  html += statCard("Durée", entry.durationSeconds != null ? fmtDuration(entry.durationSeconds) : "indisponible", entry.durationSeconds != null ? "blue" : "dim", "");
-  html += statCard("Tokens (hors cache)", entry.tokens ? fmtNum(entry.tokens.total) : "indisponible", entry.tokens ? "blue" : "dim", entry.tokens ? "M:" + fmtNum(entry.tokens.mistral) + " D:" + fmtNum(entry.tokens.deepseek) + " G:" + fmtNum(entry.tokens.glm) : "non mesuré");
-  html += statCard("Lignes changées", fmtNum(entry.diff.changedLines), "dim", entry.diff.files + " fichier(s), +" + entry.diff.addedLines);
+  html += statCard("Status", entry.status === "ok" ? "OK" : "Error", entry.status === "ok" ? "green" : "red", "");
+  html += statCard("Confirmed", fmtNum(entry.summary.confirmed), entry.summary.confirmed > 0 ? "green" : "dim", "regressions");
+  html += statCard("Risks", fmtNum(entry.summary.risks), entry.summary.risks > 0 ? "yellow" : "dim", "compatibility");
+  html += statCard("GLM rejections", fmtNum(entry.summary.rejected), "dim", "discarded proposals");
+  html += statCard("Candidates", fmtNum(entry.summary.candidates), "dim", "proposals received");
+  html += statCard("Duration", entry.durationSeconds != null ? fmtDuration(entry.durationSeconds) : "unavailable", entry.durationSeconds != null ? "blue" : "dim", "");
+  html += statCard("Tokens (uncached)", entry.tokens ? fmtNum(entry.tokens.total) : "unavailable", entry.tokens ? "blue" : "dim", entry.tokens ? "M:" + fmtNum(entry.tokens.mistral) + " D:" + fmtNum(entry.tokens.deepseek) + " G:" + fmtNum(entry.tokens.glm) : "not measured");
+  html += statCard("Changed lines", fmtNum(entry.diff.changedLines), "dim", entry.diff.files + " fichier(s), +" + entry.diff.addedLines);
   html += "</div>";
 
   const noAlerts = entry.status === "ok" && report &&
@@ -2089,7 +2089,7 @@ function renderFinding(f, type, reviewId, annMap) {
   }
   if (ann) {
     const noteClass = ann.kind === "confirmed" ? "confirmed" : "";
-    const label = ann.kind === "false-positive" ? "Faux positif" : "Confirmé manuellement";
+    const label = ann.kind === "false-positive" ? "False positive" : "Manually confirmed";
     html += '<div class="annotation-note ' + noteClass + '"><strong>' + label + "</strong> - " + esc(ann.note || "(sans note)") + ' <span class="text-faint">' + esc(fmtDate(ann.createdAt)) + "</span></div>";
   }
   html += "</div>";
@@ -2105,12 +2105,12 @@ function annotateFinding(reviewId, file, line, kind) {
   const note = document.getElementById("modal-note");
   note.value = "";
   if (kind === "false-positive") {
-    title.textContent = "Marquer comme faux positif";
-    submit.textContent = "Marquer faux positif";
+    title.textContent = "Mark as false positive";
+    submit.textContent = "Mark false positive";
     submit.className = "btn btn-danger";
   } else {
-    title.textContent = "Restaurer le constat";
-    submit.textContent = "Restaurer";
+    title.textContent = "Restore finding";
+    submit.textContent = "Restore";
     submit.className = "btn btn-success";
   }
   modal.classList.add("open");
@@ -2140,10 +2140,10 @@ async function submitAnnotation() {
         note: note,
       },
     });
-    showToast(kind === "false-positive" ? "Marqué comme faux positif" : "Constat restauré", "success");
+    showToast(kind === "false-positive" ? "Marked as false positive" : "Finding restored", "success");
     if (epoch === renderEpoch) renderRoute();
   } catch (e) {
-    showToast("Erreur: " + e.message, "error");
+    showToast("Error: " + e.message, "error");
   }
 }
 
@@ -2151,10 +2151,10 @@ async function cancelAnnotation(annotationId) {
   const epoch = renderEpoch;
   try {
     await api("/api/annotations/" + encodeURIComponent(annotationId), { method: "DELETE" });
-    showToast("Annotation annulée", "success");
+    showToast("Annotation cancelled", "success");
     if (epoch === renderEpoch) renderRoute();
   } catch (e) {
-    showToast("Erreur: " + e.message, "error");
+    showToast("Error: " + e.message, "error");
   }
 }
 
