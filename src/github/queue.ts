@@ -394,6 +394,25 @@ export class WebhookQueue {
     return tx();
   }
 
+  /**
+   * Record a delivery without creating a job. Used for bot-authored PRs that
+   * are skipped: the delivery is deduplicated but no review job is enqueued.
+   * Returns false if this delivery was already recorded.
+   */
+  recordSkippedDelivery(deliveryId: string, eventType: string): boolean {
+    const tx = this.db.transaction(() => {
+      const existing = this.db
+        .query("SELECT delivery_id FROM deliveries WHERE delivery_id = ?")
+        .get(deliveryId);
+      if (existing) return false;
+      this.db
+        .query("INSERT INTO deliveries (delivery_id, received_at, event_type) VALUES (?, ?, ?)")
+        .run(deliveryId, Date.now(), eventType);
+      return true;
+    });
+    return tx();
+  }
+
   /** Last inline publication per PR, from accepted, signed deliveries only. */
   discussionTargets() {
     return this.db.query<{id:number; event_json:string},[]>(`

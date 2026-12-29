@@ -777,11 +777,26 @@ export function createWebhookServer(
         return;
       }
 
+      // Validate delivery ID first: bot skips must also deduplicate redeliveries.
+      const deliveryId = req.headers["x-github-delivery"];
+      if (typeof deliveryId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(deliveryId)) {
+        res.writeHead(400);
+        res.end("missing or invalid delivery id");
+        return;
+      }
+
       // Skip automatic reviews for bot-authored PRs (renovate, dependabot, etc.).
       // Post a comment inviting a human to trigger a review manually.
+      // The delivery is recorded (without a job) so redeliveries are deduplicated.
       if (kind === "pull_request" && event.action !== "feedback" && !("requester" in event)) {
         const author = extractPrAuthor(payload);
         if (author && isBotAuthor(author.login, author.type)) {
+          const recorded = queue.recordSkippedDelivery(deliveryId, event.action);
+          if (!recorded) {
+            res.writeHead(202);
+            res.end("duplicate");
+            return;
+          }
           log(`bot PR detected: ${author.login} on ${event.repoFullName}#${event.number}, skipping auto-review`);
           // Post the bot comment asynchronously; don't block the webhook response.
           void postBotComment(config, event.repoFullName, event.number, event.installationId).catch((err) => {
@@ -794,12 +809,6 @@ export function createWebhookServer(
       }
 
       // Persist BEFORE responding 202. Deduplicate by X-GitHub-Delivery.
-      const deliveryId = req.headers["x-github-delivery"];
-      if (typeof deliveryId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(deliveryId)) {
-        res.writeHead(400);
-        res.end("missing or invalid delivery id");
-        return;
-      }
       const enqueued = queue.enqueue(deliveryId, event, publishesTo(config, event.repoFullName));
       if (!enqueued) {
         res.writeHead(202);

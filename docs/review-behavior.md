@@ -9,7 +9,8 @@ A diff over 400,000 characters is split by whole files into **at most three batc
 - In an automatic review, when all verification slots are taken, subsequent batches are not launched. Their files appear in `diff.deferred`, in the published review, and are reviewed on the next push. Findings without verdicts appear in `review.dropped` and return to verification on the next push.
 - `/review deep` and `--deep` do not apply this stop: both models read all batches. The `max_findings` ceiling remains shared.
 - Dependency lockfiles (`*.lock`, `bun.lockb`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `gradle.lockfile`, `go.sum`, `packages.lock.json`) are removed from an oversized diff. **No model reviews them then.** They appear in `diff.omitted`, the CLI summary, the dashboard, and the published review. A normal-size diff keeps them.
-- If a single file exceeds the limit, more than three batches are needed, or only lockfiles remain in a complete review, the review fails without calling a model, with `errorCode: "diff_too_large"`. The job goes to `dead` with this category, without retry. An `ignore` pattern in [`.ntreview.yml`](configuration.md#per-repository-ntreviewyml) can exclude generated files.
+- A single file exceeding the 400,000-character per-session limit is **omitted from review** and listed in `diff.oversized`, the CLI summary, the dashboard, and the published review's "Not reviewed" section. The review continues with the remaining files. An `ignore` pattern in [`.ntreview.yml`](configuration.md#per-repository-ntreviewyml) can exclude generated files proactively.
+- If more than three batches are needed, or only lockfiles remain in a complete review, the review fails without calling a model, with `errorCode: "diff_too_large"`. The job goes to `dead` with this category, without retry.
 
 ## Incremental Reviews
 

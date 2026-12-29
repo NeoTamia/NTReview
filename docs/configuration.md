@@ -51,7 +51,7 @@ The plan guard preserves a personal reserve of the real Vibe subscription. It pa
 | `NTREVIEW_PLAN_RESERVE_PERCENT` | Reserve percentage. Reviews pause when usage exceeds `100 - reserve` |
 | `NTREVIEW_PLAN_DEEP_CUTOFF_PERCENT` | Usage percentage above which DeepSeek passes are disabled |
 | `NTREVIEW_PLAN_MAX_AGE_SECONDS` | Max age of the cached plan snapshot before re-reading (default 900) |
-| `NTREVIEW_PLAN_ON_UNKNOWN` | Behavior when the plan status cannot be read: `pause` or `ignore` |
+| `NTREVIEW_PLAN_ON_UNKNOWN` | Behavior when the plan status cannot be read: `pause` or `continue` |
 
 The guard is **inactive when no threshold is set**. A stale snapshot is re-read through `_account/read` without any prompt. The dashboard shows the effective policy and recorded decisions.
 
