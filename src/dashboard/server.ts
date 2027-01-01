@@ -501,7 +501,21 @@ export function createDashboardServer(config: DashboardConfig): Server {
 
     // --- GET /api/stats - aggregate metrics -------------------------------
     if (req.method === "GET" && path === "/api/stats") {
-      const reviews = await store.listReviews();
+      const url = new URL(req.url ?? "/", "https://localhost");
+      const fromParam = url.searchParams.get("from");
+      const toParam = url.searchParams.get("to");
+
+      let reviews = await store.listReviews();
+      // Optional period filter: ?from=YYYY-MM-DD&to=YYYY-MM-DD (inclusive).
+      if (fromParam || toParam) {
+        const from = fromParam ? new Date(fromParam + "T00:00:00Z").getTime() : 0;
+        const to = toParam ? new Date(toParam + "T23:59:59Z").getTime() : Infinity;
+        reviews = reviews.filter((r) => {
+          const t = new Date(r.reviewedAt).getTime();
+          return t >= from && t <= to;
+        });
+      }
+
       const annotations = await store.listAnnotations();
       const activeFp = annotations.filter((a) => !a.cancelledAt && a.kind === "false-positive");
 
@@ -549,6 +563,24 @@ export function createDashboardServer(config: DashboardConfig): Server {
         if (r.status === "error" && r.summary.errors === 0) totalErrors += 1;
       }
 
+      // Group tokens by month (YYYY-MM) for period-based reporting.
+      const tokensByMonth = new Map<string, { total: number; byModel: Map<string, number>; reviews: number }>();
+      for (const r of reviews) {
+        if (!r.tokens) continue;
+        const month = r.reviewedAt.slice(0, 7); // "YYYY-MM"
+        let entry = tokensByMonth.get(month);
+        if (!entry) {
+          entry = { total: 0, byModel: new Map(), reviews: 0 };
+          tokensByMonth.set(month, entry);
+        }
+        entry.total += r.tokens.total;
+        entry.reviews += 1;
+        const resolved = resolveTokensByModel(r);
+        for (const [id, count] of resolved.byModel) {
+          entry.byModel.set(id, (entry.byModel.get(id) ?? 0) + count);
+        }
+      }
+
       sendJson(res, 200, {
         discussions: discussionStats(queuePath),
         totalReviews: reviews.length,
@@ -567,6 +599,17 @@ export function createDashboardServer(config: DashboardConfig): Server {
         reviewsWithTokensResolved,
         byRepo: Object.fromEntries(byRepo),
         byModel: Object.fromEntries(byModel),
+        tokensByMonth: withTokens > 0
+          ? Object.fromEntries(
+              [...tokensByMonth.entries()]
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([month, e]) => [month, {
+                  total: e.total,
+                  reviews: e.reviews,
+                  byModel: Object.fromEntries(e.byModel),
+                }])
+            )
+          : null,
       });
       return;
     }

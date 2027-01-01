@@ -792,6 +792,7 @@ let filterStatus = "";
 let filterSearch = "";
 let sortKey = "reviewedAt";
 let sortDesc = true;
+let statsPeriod = "all"; // "all" | "month" | "last-month" | "quarter"
 
 // ---------- Helpers ----------
 function esc(text) {
@@ -1212,13 +1213,43 @@ window.addEventListener("popstate", onLocationChange);
 window.addEventListener("hashchange", onLocationChange);
 
 // ---------- Synthesis view ----------
+function periodRange(period) {
+  const now = new Date();
+  const fmt = function(d) { return d.toISOString().slice(0, 10); };
+  if (period === "month") {
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    return { from: fmt(from), to: fmt(now) };
+  }
+  if (period === "last-month") {
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+    const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
+    return { from: fmt(from), to: fmt(to) };
+  }
+  if (period === "quarter") {
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 3, 1));
+    return { from: fmt(from), to: fmt(now) };
+  }
+  return null; // "all"
+}
+
+function periodLabel(period) {
+  if (period === "month") return "This month";
+  if (period === "last-month") return "Last month";
+  if (period === "quarter") return "Last 3 months";
+  return "All time";
+}
+
 async function renderSynthesis(epoch) {
   const main = document.getElementById("main");
   main.innerHTML = '<div class="empty"><div class="empty-title">Chargement…</div></div>';
 
   try {
+    const range = periodRange(statsPeriod);
+    const statsPath = range
+      ? "/api/stats?from=" + range.from + "&to=" + range.to
+      : "/api/stats";
     const results = await Promise.all([
-      api("/api/stats"),
+      api(statsPath),
       api("/api/reviews"),
       api("/api/quotas").catch(function() { return null; }), // dashboard works without quotas
     ]);
@@ -1231,6 +1262,18 @@ async function renderSynthesis(epoch) {
     const durationAvailable = stats.totalDurationSeconds !== null;
 
     let html = "";
+
+    // Period selector.
+    html += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:16px">';
+    html += '<span class="text-dim" style="font-size:13px">Period:</span>';
+    html += '<select id="stats-period" style="padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px">';
+    for (const p of ["all", "month", "last-month", "quarter"]) {
+      html += '<option value="' + p + '"' + (statsPeriod === p ? " selected" : "") + ">" + periodLabel(p) + "</option>";
+    }
+    html += "</select>";
+    html += '<span class="text-faint" style="font-size:12px">' + fmtNum(stats.totalReviews) + " reviews in period</span>";
+    html += "</div>";
+
     html += '<div class="stats-grid">';
     html += statCard("Reviews", fmtNum(stats.totalReviews), "", "across all repositories");
     html += statCard("Confirmed", fmtNum(stats.totalConfirmed), "green", "regressions per GLM");
@@ -1257,6 +1300,11 @@ async function renderSynthesis(epoch) {
     // Quota state and Vibe plan budget (only when data exists - no fake measures).
     html += renderQuotas(quotas);
 
+    // Monthly token breakdown (always shown when not filtered to a single period).
+    if (stats.tokensByMonth && statsPeriod === "all") {
+      html += renderTokensByMonth(stats.tokensByMonth);
+    }
+
     // Per-model token breakdown.
     if (stats.tokensByModel) {
       html += renderTokensByModel(stats);
@@ -1270,7 +1318,7 @@ async function renderSynthesis(epoch) {
     }
 
     html += '<div class="detail-section">';
-    html += "<h3>Analyses récentes</h3>";
+    html += "<h3>Recent reviews</h3>";
     if (reviewsCache.length === 0) {
       html += emptyState();
     } else {
@@ -1279,6 +1327,15 @@ async function renderSynthesis(epoch) {
     html += "</div>";
 
     main.innerHTML = html;
+
+    // Period selector change handler.
+    const periodSelect = document.getElementById("stats-period");
+    if (periodSelect) {
+      periodSelect.addEventListener("change", function() {
+        statsPeriod = this.value;
+        renderSynthesis(renderEpoch);
+      });
+    }
   } catch (e) {
     if (epoch !== renderEpoch) return;
     main.innerHTML = '<div class="empty"><div class="empty-title">Erreur</div><div class="empty-hint">' + esc(e.message) + "</div></div>";
@@ -1292,13 +1349,13 @@ async function renderSynthesis(epoch) {
  * @param reviewKey Optional PR key for per-PR quota display (detail page).
  */
 function renderQuotas(quotas, reviewKey) {
-  if (!quotas) return '<p class="dim">Suivi des quotas indisponible</p>';
+  if (!quotas) return '<p class="dim">Quota tracking unavailable</p>';
   const hasBudget = quotas.budget != null;
   const hasQuotas = quotas.enabled && quotas.quotas && quotas.quotas.length > 0;
   const plan = quotas.plan || { enabled: false, decisions: [] };
   if (!hasBudget && !hasQuotas && !plan.enabled) return "";
 
-  let html = '<div class="detail-section"><h3>Quotas et forfait</h3>';
+  let html = '<div class="detail-section"><h3>Quotas and plan</h3>';
 
   // Vibe plan budget snapshot (only when recorded).
   if (hasBudget) {
@@ -1377,6 +1434,46 @@ function renderPlanGuard(plan) {
 }
 
 /** Render the per-model token KPI section. */
+function renderTokensByMonth(tokensByMonth) {
+  const entries = Object.entries(tokensByMonth).sort(function(a, b) { return a[0].localeCompare(b[0]); });
+  if (entries.length === 0) return "";
+
+  const monthName = function(ym) {
+    const parts = ym.split("-");
+    const d = new Date(Date.UTC(+parts[0], +parts[1] - 1, 1));
+    return d.toLocaleString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+  };
+
+  const max = Math.max(...entries.map(function(e) { return e[1].total; }), 1);
+
+  let html = '<div class="detail-section">';
+  html += "<h3>Tokens by month</h3>";
+  html += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px">';
+  html += "<thead><tr>";
+  html += '<th style="text-align:left;padding:6px 12px 6px 0;color:var(--text-faint);font-weight:500">Month</th>';
+  html += '<th style="text-align:right;padding:6px 12px;color:var(--text-faint);font-weight:500">Reviews</th>';
+  html += '<th style="text-align:right;padding:6px 12px;color:var(--text-faint);font-weight:500">Tokens</th>';
+  html += '<th style="padding:6px 0 6px 12px;width:40%"></th>';
+  html += "</tr></thead><tbody>";
+
+  for (const entry of entries) {
+    const ym = entry[0];
+    const data = entry[1];
+    const pct = max > 0 ? (data.total / max) * 100 : 0;
+    const isCurrent = ym === new Date().toISOString().slice(0, 7);
+    html += "<tr" + (isCurrent ? ' style="color:var(--accent)"' : "") + ">";
+    html += '<td style="padding:6px 12px 6px 0;font-weight:' + (isCurrent ? "600" : "400") + '">' + esc(monthName(ym)) + "</td>";
+    html += '<td style="text-align:right;padding:6px 12px">' + fmtNum(data.reviews) + "</td>";
+    html += '<td style="text-align:right;padding:6px 12px;font-variant-numeric:tabular-nums">' + fmtNum(data.total) + "</td>";
+    html += '<td style="padding:6px 0 6px 12px"><div class="bar-track" style="height:8px"><div class="bar-fill" style="width:' + pct + '%;background:var(--accent)"></div></div></td>';
+    html += "</tr>";
+  }
+
+  html += "</tbody></table></div>";
+  html += "</div>";
+  return html;
+}
+
 function renderTokensByModel(stats) {
   const entries = Object.entries(stats.tokensByModel).sort(function(a, b) { return b[1] - a[1]; });
   const unattributed = stats.tokensUnattributed || 0;
@@ -1385,7 +1482,7 @@ function renderTokensByModel(stats) {
   const totalCount = stats.totalReviews;
 
   let html = '<div class="detail-section">';
-  html += "<h3>Tokens hors cache par modèle</h3>";
+  html += "<h3>Uncached tokens by model</h3>";
 
   if (entries.length === 0 && unattributed === 0) {
     html += '<div class="text-faint" style="font-size:13px">0 token hors cache.</div>';
@@ -1407,7 +1504,7 @@ function renderTokensByModel(stats) {
 
   if (partial) {
     html += '<div class="bar-row">' +
-      '<div class="bar-label" style="color:var(--text-faint)">Non attribué</div>' +
+      '<div class="bar-label" style="color:var(--text-faint)">Unattributed</div>' +
       '<div class="bar-track"><div class="bar-fill" style="width:' + (max > 0 ? (unattributed / max) * 100 : 0) + '%;background:var(--text-faint)"></div></div>' +
       '<div class="bar-value" style="width:auto;min-width:80px;color:var(--text-faint)">' + fmtNum(unattributed) + "</div>" +
       "</div>";
@@ -1416,11 +1513,11 @@ function renderTokensByModel(stats) {
   // Data completeness hint.
   if (resolvedCount < totalCount) {
     html += '<div class="stat-sub" style="margin-top:8px">' +
-      esc(resolvedCount + "/" + totalCount + " analyses avec ventilation complète") +
-      (partial ? " - le reste n'a pas pu être attribué à un modèle unique" : "") +
+      esc(resolvedCount + "/" + totalCount + " reviews with full breakdown") +
+      (partial ? " - the rest could not be attributed to a single model" : "") +
       "</div>";
   } else if (partial) {
-    html += '<div class="stat-sub" style="margin-top:8px">Part des tokens non attribuable à un modèle unique.</div>';
+    html += '<div class="stat-sub" style="margin-top:8px">Share of tokens not attributable to a single model.</div>';
   }
 
   html += "</div>";
